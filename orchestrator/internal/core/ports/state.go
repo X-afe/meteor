@@ -4,9 +4,13 @@ package ports
 
 import (
 	"context"
+	"errors"
 
 	"github.com/X-afe/meteor/orchestrator/internal/core/domain"
 )
+
+// ErrNotFound is returned when a requested range record does not exist in StatePort.
+var ErrNotFound = errors.New("state: record not found")
 
 // RangeState captures persisted metadata for a deployed simulation range.
 type RangeState struct {

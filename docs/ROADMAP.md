@@ -5,19 +5,19 @@
 ### Phase 1: Foundation, Monorepo & Schemas
 - [x] Initialize polyglot monorepo (`/orchestrator`, `/agent`, `/proto`, `/schemas`, `/templates`), agent docs, and quality gate
 - [x] Define initial Hexagonal Ports (`HypervisorPort`, `ProvisionerPort`, `TelemetryPort`, `StatePort`), `/proto` C2 contract, and `/schemas`
-- [ ] Wire Cobra + Viper CLI (`image`, `init`, `apply`, `load`, `stop`, `destroy`) and JSON Schema validation
-- [ ] Implement `StatePort` with GORM + Pure-Go SQLite (`.meteor.db`, `CGO_ENABLED=0`)
+- [x] Wire Cobra + Viper CLI (`image`, `init`, `apply`, `load`, `stop`, `destroy`) and JSON Schema validation
+- [x] Implement `StatePort` with GORM + Pure-Go SQLite (`.meteor.db`, `CGO_ENABLED=0`)
 
 ### Phase 2: Two-Tier Image Pipeline & HypervisorPort
-- [ ] Implement `~/.meteor/images/` golden cache and pure-Go ISO generation (`kdomanski/iso9660`) for Linux `CIDATA` and Windows Server 2022 (`autounattend.xml` + `virtio-win.iso`)
-- [ ] Implement `HypervisorPort` with `digitalocean/go-libvirt`, QCOW2 CoW overlays, and snapshot create/revert
-- [ ] Automate isolated Linux bridges, `vEth`, VLANs, and default-deny outbound rules
+- [x] Implement `~/.meteor/images/` golden cache and pure-Go ISO generation (`kdomanski/iso9660`) for Linux `CIDATA` and Windows Server 2022 (`autounattend.xml` + `virtio-win.iso`)
+- [x] Implement `HypervisorPort` with `digitalocean/go-libvirt`, QCOW2 CoW overlays, and snapshot create/revert
+- [x] Automate isolated Linux bridges, `vEth`, VLANs, and default-deny outbound rules
 
 ### Phase 3: ProvisionerPort, Ephemeral HTTP Staging & PKI
-- [ ] Implement `SSHAdapter` (`crypto/ssh` + `sftp`) and `WinRMAdapter` (`masterzen/winrm` with NTLM/Kerberos)
-- [ ] Implement `RebootAndWait` and mid-playbook `SwitchAuthContext` (Workgroup -> AD Domain)
-- [ ] Implement Ephemeral HTTP Staging (management-bridge bound, random high port, per-deploy bearer token, immediate teardown) + `~/.meteor/cache/artifacts/`
-- [ ] Implement Ephemeral Per-Range PKI (`crypto/x509` disposable Root CA + mTLS certs delivered via SSH/WinRM)
+- [x] Implement `SSHAdapter` (`crypto/ssh` + `sftp`) and `WinRMAdapter` (`masterzen/winrm` with NTLM/Kerberos)
+- [x] Implement `RebootAndWait` and mid-playbook `SwitchAuthContext` (Workgroup -> AD Domain)
+- [x] Implement Ephemeral HTTP Staging (management-bridge bound, random high port, per-deploy bearer token, immediate teardown) + `~/.meteor/cache/artifacts/`
+- [x] Implement Ephemeral Per-Range PKI (`crypto/x509` disposable Root CA + mTLS certs delivered via SSH/WinRM)
 
 ### Phase 4: Rust `meteor-bot` & Attack Engine
 - [ ] Implement `meteor-bot` gRPC + mTLS client (`tokio` + `tonic` v0.14.9 + `rustls` + `windows-rs`)

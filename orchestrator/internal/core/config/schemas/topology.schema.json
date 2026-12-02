@@ -1,0 +1,87 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://meteor.x-afe.org/schemas/topology.schema.json",
+  "title": "METEOR Topology",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["apiVersion", "kind", "metadata", "networks", "nodes", "telemetry"],
+  "properties": {
+    "apiVersion": {
+      "type": "string",
+      "const": "meteor.x-afe.org/v1alpha1"
+    },
+    "kind": {
+      "type": "string",
+      "const": "Topology"
+    },
+    "metadata": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "license"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "description": { "type": "string" },
+        "author": { "type": "string" },
+        "license": { "type": "string", "minLength": 1 }
+      }
+    },
+    "networks": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "cidr", "egress"],
+        "properties": {
+          "name": { "type": "string", "minLength": 1 },
+          "cidr": { "type": "string", "minLength": 7 },
+          "vlan_id": { "type": "integer", "minimum": 1, "maximum": 4094 },
+          "management": { "type": "boolean" },
+          "egress": { "type": "string", "enum": ["deny"] }
+        }
+      }
+    },
+    "nodes": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "image", "vcpu", "ram_mb", "interfaces", "roles"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "image": { "type": "string", "minLength": 1 },
+          "vcpu": { "type": "integer", "minimum": 1 },
+          "ram_mb": { "type": "integer", "minimum": 256 },
+          "interfaces": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["network", "ip"],
+              "properties": {
+                "network": { "type": "string", "minLength": 1 },
+                "ip": { "type": "string", "format": "ipv4" }
+              }
+            }
+          },
+          "roles": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "type": "string", "minLength": 1 }
+          }
+        }
+      }
+    },
+    "telemetry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["provider", "webhook_port"],
+      "properties": {
+        "provider": { "type": "string", "enum": ["wazuh", "elk", "custom"] },
+        "webhook_port": { "type": "integer", "minimum": 1024, "maximum": 65535 }
+      }
+    }
+  }
+}
