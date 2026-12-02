@@ -1,0 +1,29 @@
+# Quality & Verification Gate (.no-mistakes.yaml)
+version: 1
+
+agent:
+  command: "agy -p --dangerously-skip-permissions"
+
+pipeline:
+  rebase:
+    enabled: true
+    base: origin/main
+  review:
+    enabled: true
+    adversarial: true
+    escalate_ambiguous_product_decisions: true
+  test:
+    enabled: true
+    require_e2e_evidence: true
+    evidence_dir: ".no-mistakes/evidence"
+  docs:
+    enabled: true
+    agent_override: "omp -p --approval-mode yolo"
+  lint:
+    enabled: true
+    command: "make lint"
+    agent_override: "omp -p --smol --approval-mode yolo"
+  pr:
+    auto_open: true
+    include_risk_assessment: true
+    babysit_ci: true

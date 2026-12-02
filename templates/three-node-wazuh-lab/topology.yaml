@@ -1,0 +1,54 @@
+apiVersion: meteor.x-afe.org/v1alpha1
+kind: Topology
+metadata:
+  name: three-node-wazuh-lab
+  description: v0.1 3-node reference lab (Target VM + Wazuh SIEM + meteor-bot)
+  license: MIT
+networks:
+  - name: mgmt-net
+    cidr: 10.250.0.0/24
+    management: true
+    egress: deny
+  - name: corp-vlan10
+    cidr: 192.168.10.0/24
+    vlan_id: 10
+    egress: deny
+nodes:
+  - id: target-win01
+    image: win2022-base
+    vcpu: 2
+    ram_mb: 4096
+    interfaces:
+      - network: mgmt-net
+        ip: 10.250.0.10
+      - network: corp-vlan10
+        ip: 192.168.10.10
+    roles:
+      - target
+      - sysmon
+      - wazuh-agent
+  - id: siem-wazuh
+    image: ubuntu-24.04-base
+    vcpu: 4
+    ram_mb: 8192
+    interfaces:
+      - network: mgmt-net
+        ip: 10.250.0.20
+      - network: corp-vlan10
+        ip: 192.168.10.20
+    roles:
+      - siem-wazuh
+  - id: attacker-bot
+    image: ubuntu-24.04-base
+    vcpu: 1
+    ram_mb: 1024
+    interfaces:
+      - network: mgmt-net
+        ip: 10.250.0.30
+      - network: corp-vlan10
+        ip: 192.168.10.30
+    roles:
+      - meteor-bot
+telemetry:
+  provider: wazuh
+  webhook_port: 8443

@@ -1,0 +1,38 @@
+apiVersion: meteor.x-afe.org/v1alpha1
+kind: Scenario
+metadata:
+  name: basic-ad-discovery
+  description: Minimal Atomic Red Team discovery chain with multi-key MTTD expectations
+  license: MIT
+  mitre_tactics:
+    - Discovery
+selectors:
+  executor_node:
+    role: meteor-bot
+  primary_target:
+    role: target
+    os: windows
+steps:
+  - id: step-whoami
+    technique_id: T1033
+    art_test: "System Owner/User Discovery"
+    target_ref: primary_target
+    executor: powershell
+    command: "whoami /all"
+    delay_sec: 5
+  - id: step-net-users
+    technique_id: T1087.002
+    art_test: "Domain Account Discovery"
+    target_ref: primary_target
+    executor: powershell
+    command: "net user /domain"
+    depends_on:
+      - step-whoami
+    delay_sec: 10
+expectations:
+  mttd_window_sec: 120
+  match_keys:
+    - target_ip
+    - mitre_technique_id
+    - time_window
+    - command_hash

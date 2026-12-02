@@ -1,0 +1,154 @@
+// SPDX-License-Identifier: MPL-2.0
+
+package domain
+
+import "time"
+
+// Topology defines the infrastructure, network isolation, and telemetry targets for a range.
+type Topology struct {
+	APIVersion string        `yaml:"apiVersion" json:"apiVersion"`
+	Kind       string        `yaml:"kind" json:"kind"`
+	Metadata   Metadata      `yaml:"metadata" json:"metadata"`
+	Networks   []Network     `yaml:"networks" json:"networks"`
+	Nodes      []Node        `yaml:"nodes" json:"nodes"`
+	Telemetry  TelemetrySpec `yaml:"telemetry" json:"telemetry"`
+}
+
+// Metadata holds descriptive information for a topology or scenario template.
+type Metadata struct {
+	Name        string   `yaml:"name" json:"name"`
+	Description string   `yaml:"description,omitempty" json:"description,omitempty"`
+	Author      string   `yaml:"author,omitempty" json:"author,omitempty"`
+	License     string   `yaml:"license" json:"license"`
+	MitreTactic []string `yaml:"mitre_tactics,omitempty" json:"mitre_tactics,omitempty"`
+}
+
+// Network describes an isolated virtual bridge or VLAN segment.
+type Network struct {
+	Name       string `yaml:"name" json:"name"`
+	CIDR       string `yaml:"cidr" json:"cidr"`
+	VLANID     int    `yaml:"vlan_id,omitempty" json:"vlan_id,omitempty"`
+	Management bool   `yaml:"management,omitempty" json:"management,omitempty"`
+	Egress     string `yaml:"egress" json:"egress"`
+}
+
+// Node describes a virtual machine inside a topology.
+type Node struct {
+	ID         string          `yaml:"id" json:"id"`
+	Image      string          `yaml:"image" json:"image"`
+	VCPU       int             `yaml:"vcpu" json:"vcpu"`
+	RAMMB      int             `yaml:"ram_mb" json:"ram_mb"`
+	Interfaces []NodeInterface `yaml:"interfaces" json:"interfaces"`
+	Roles      []string        `yaml:"roles" json:"roles"`
+}
+
+// NodeInterface binds a node NIC to a named Network.
+type NodeInterface struct {
+	Network string `yaml:"network" json:"network"`
+	IP      string `yaml:"ip" json:"ip"`
+}
+
+// TelemetrySpec configures external SIEM webhook ingestion.
+type TelemetrySpec struct {
+	Provider    string `yaml:"provider" json:"provider"`
+	WebhookPort int    `yaml:"webhook_port" json:"webhook_port"`
+}
+
+// Scenario defines offensive actions and detection expectations decoupled from topology IPs.
+type Scenario struct {
+	APIVersion   string                  `yaml:"apiVersion" json:"apiVersion"`
+	Kind         string                  `yaml:"kind" json:"kind"`
+	Metadata     Metadata                `yaml:"metadata" json:"metadata"`
+	Selectors    map[string]NodeSelector `yaml:"selectors" json:"selectors"`
+	Steps        []ScenarioStep          `yaml:"steps" json:"steps"`
+	Expectations Expectations            `yaml:"expectations" json:"expectations"`
+}
+
+// NodeSelector matches nodes in the active topology by role or OS.
+type NodeSelector struct {
+	Role string `yaml:"role" json:"role"`
+	OS   string `yaml:"os,omitempty" json:"os,omitempty"`
+}
+
+// ScenarioStep maps an Atomic Red Team or custom step to a target selector.
+type ScenarioStep struct {
+	ID          string   `yaml:"id" json:"id"`
+	TechniqueID string   `yaml:"technique_id" json:"technique_id"`
+	ArtTest     string   `yaml:"art_test,omitempty" json:"art_test,omitempty"`
+	TargetRef   string   `yaml:"target_ref" json:"target_ref"`
+	Executor    string   `yaml:"executor" json:"executor"`
+	Command     string   `yaml:"command" json:"command"`
+	DelaySec    int      `yaml:"delay_sec,omitempty" json:"delay_sec,omitempty"`
+	TimeoutSec  int      `yaml:"timeout_sec,omitempty" json:"timeout_sec,omitempty"`
+	Priority    int      `yaml:"priority,omitempty" json:"priority,omitempty"`
+	DependsOn   []string `yaml:"depends_on,omitempty" json:"depends_on,omitempty"`
+}
+
+// Expectations configures multi-key MTTD correlation windows.
+type Expectations struct {
+	MTTDWindowSec int      `yaml:"mttd_window_sec" json:"mttd_window_sec"`
+	MatchKeys     []string `yaml:"match_keys" json:"match_keys"`
+}
+
+// VMHandle uniquely identifies a VM managed by HypervisorPort.
+type VMHandle struct {
+	ID     string
+	Name   string
+	NodeID string
+}
+
+// VMMetrics captures runtime hypervisor telemetry for a VM.
+type VMMetrics struct {
+	VMID      string
+	State     string
+	CPUPct    float64
+	MemoryMB  uint64
+	UptimeSec uint64
+}
+
+// ExecResult captures remote command execution output from ProvisionerPort.
+type ExecResult struct {
+	ExitCode int
+	Stdout   string
+	Stderr   string
+}
+
+// AlertEvent represents a normalized SIEM webhook alert.
+type AlertEvent struct {
+	AlertID        string
+	Provider       string
+	Timestamp      time.Time
+	SourceIP       string
+	AgentName      string
+	RuleID         string
+	Description    string
+	MitreIDs       []string
+	CommandLine    string
+	CommandHash    string
+	RawPayloadJSON []byte
+}
+
+// MTTDRecord stores correlated attack-to-alert timing and future v0.2+ triage hooks.
+type MTTDRecord struct {
+	RangeID          string
+	TaskID           string
+	TargetHost       string
+	MitreTechniqueID string
+	CommandHash      string
+	StartedAt        time.Time
+	AlertedAt        *time.Time
+	TriagedAt        *time.Time
+	ContainedAt      *time.Time
+}
+
+// TimeToAlert returns the duration between attack execution start and SIEM alert.
+func (r MTTDRecord) TimeToAlert() (time.Duration, bool) {
+	if r.AlertedAt == nil {
+		return 0, false
+	}
+	d := r.AlertedAt.Sub(r.StartedAt)
+	if d < 0 {
+		return 0, false
+	}
+	return d, true
+}

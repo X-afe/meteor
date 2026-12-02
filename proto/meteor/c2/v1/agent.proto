@@ -1,0 +1,107 @@
+// SPDX-License-Identifier: MPL-2.0
+syntax = "proto3";
+
+package meteor.c2.v1;
+
+option go_package = "github.com/X-afe/meteor/orchestrator/pkg/c2v1;c2v1";
+
+service AgentService {
+  rpc Register(RegisterRequest) returns (RegisterResponse);
+  rpc ControlStream(stream AgentEvent) returns (stream CoreCommand);
+}
+
+message RegisterRequest {
+  string agent_id = 1;
+  string hostname = 2;
+  string os = 3;
+  string arch = 4;
+  repeated string ip_addresses = 5;
+  string privilege_level = 6;
+  string proto_version = 7;
+}
+
+message RegisterResponse {
+  bool accepted = 1;
+  string reason = 2;
+}
+
+enum ControlActionType {
+  CONTROL_ACTION_TYPE_UNSPECIFIED = 0;
+  CONTROL_ACTION_TYPE_PAUSE = 1;
+  CONTROL_ACTION_TYPE_RESUME = 2;
+  CONTROL_ACTION_TYPE_PRIORITIZE = 3;
+  CONTROL_ACTION_TYPE_ABORT = 4;
+}
+
+enum ExecutorType {
+  EXECUTOR_TYPE_UNSPECIFIED = 0;
+  EXECUTOR_TYPE_POWERSHELL = 1;
+  EXECUTOR_TYPE_BASH = 2;
+  EXECUTOR_TYPE_PYTHON = 3;
+}
+
+message ExecuteTask {
+  string task_id = 1;
+  string mitre_technique_id = 2;
+  string target_host = 3;
+  ExecutorType executor = 4;
+  string payload = 5;
+  int32 timeout_sec = 6;
+  int32 priority = 7;
+}
+
+message ControlAction {
+  ControlActionType action = 1;
+  string task_id = 2;
+  bool global_kill_switch = 3;
+}
+
+message Ping {
+  int64 timestamp_unix_ms = 1;
+}
+
+message CoreCommand {
+  oneof kind {
+    ExecuteTask execute_task = 1;
+    ControlAction control_action = 2;
+    Ping ping = 3;
+  }
+}
+
+message Heartbeat {
+  double cpu_pct = 1;
+  uint64 memory_mb = 2;
+  uint32 active_workers = 3;
+  uint32 queue_depth = 4;
+}
+
+message TaskStarted {
+  string task_id = 1;
+  string started_at_rfc3339 = 2;
+  string target_host = 3;
+  string mitre_technique_id = 4;
+  string process_cmd_hash = 5;
+}
+
+message TaskLog {
+  string task_id = 1;
+  string stream = 2;
+  string chunk = 3;
+}
+
+message TaskCompleted {
+  string task_id = 1;
+  int32 exit_code = 2;
+  string finished_at_rfc3339 = 3;
+  string error_message = 4;
+}
+
+message AgentEvent {
+  string agent_id = 1;
+  oneof kind {
+    Heartbeat heartbeat = 2;
+    TaskStarted task_started = 3;
+    TaskLog task_log = 4;
+    TaskCompleted task_completed = 5;
+  }
+}
