@@ -23,7 +23,7 @@ proto: ## Generate Go protobuf stubs from proto/
 	@command -v protoc >/dev/null || (echo "protoc not found"; exit 1)
 	@command -v protoc-gen-go >/dev/null || (echo "protoc-gen-go not found"; exit 1)
 	@command -v protoc-gen-go-grpc >/dev/null || (echo "protoc-gen-go-grpc not found"; exit 1)
-	protoc -I proto \
+	protoc -I proto/meteor/c2/v1 \
 		--go_out=orchestrator/pkg/c2v1 --go_opt=paths=source_relative \
 		--go-grpc_out=orchestrator/pkg/c2v1 --go-grpc_opt=paths=source_relative \
 		proto/meteor/c2/v1/agent.proto
