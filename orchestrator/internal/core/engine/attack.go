@@ -218,13 +218,32 @@ func nodeMatchesSelector(node domain.Node, sel domain.NodeSelector) bool {
 	if !roleMatch {
 		return false
 	}
-	if sel.OS != "" {
-		img := strings.ToLower(node.Image)
-		if !strings.Contains(img, strings.ToLower(sel.OS)) {
-			return false
-		}
+	if sel.OS != "" && !imageMatchesOS(node.Image, sel.OS) {
+		return false
 	}
 	return true
+}
+
+func imageMatchesOS(image, osName string) bool {
+	img := strings.ToLower(strings.TrimSpace(image))
+	want := strings.ToLower(strings.TrimSpace(osName))
+	if want == "" {
+		return true
+	}
+	if strings.Contains(img, want) {
+		return true
+	}
+	switch want {
+	case "windows", "win":
+		return strings.Contains(img, "win")
+	case "linux":
+		for _, distro := range []string{"ubuntu", "debian", "kali", "rhel", "centos", "rocky", "alma", "fedora", "alpine"} {
+			if strings.Contains(img, distro) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func topoSortSteps(steps []domain.ScenarioStep) ([]domain.ScenarioStep, error) {

@@ -220,7 +220,7 @@ func (s *SQLiteStore) DeleteRange(ctx context.Context, rangeID string) error {
 	})
 }
 
-// RecordMTTD inserts a correlated attack-to-detection timing record.
+// RecordMTTD upserts a correlated attack-to-detection timing record keyed by (range_id, task_id).
 func (s *SQLiteStore) RecordMTTD(ctx context.Context, record domain.MTTDRecord) error {
 	if strings.TrimSpace(record.RangeID) == "" {
 		return fmt.Errorf("state: mttd range_id must not be empty")
@@ -229,21 +229,45 @@ func (s *SQLiteStore) RecordMTTD(ctx context.Context, record domain.MTTDRecord) 
 		return fmt.Errorf("state: mttd task_id must not be empty")
 	}
 
-	row := mttdRecordModel{
-		RangeID:          record.RangeID,
-		TaskID:           record.TaskID,
-		TargetHost:       record.TargetHost,
-		MitreTechniqueID: record.MitreTechniqueID,
-		CommandHash:      record.CommandHash,
-		StartedAt:        record.StartedAt.UTC(),
-		AlertedAt:        normalizeUTCPtr(record.AlertedAt),
-		TriagedAt:        normalizeUTCPtr(record.TriagedAt),
-		ContainedAt:      normalizeUTCPtr(record.ContainedAt),
-	}
-	if err := s.db.WithContext(ctx).Create(&row).Error; err != nil {
-		return fmt.Errorf("state: record mttd for range %q: %w", record.RangeID, err)
-	}
-	return nil
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var existing mttdRecordModel
+		err := tx.Where("range_id = ? AND task_id = ?", record.RangeID, record.TaskID).First(&existing).Error
+		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			return fmt.Errorf("state: lookup mttd for range %q task %q: %w", record.RangeID, record.TaskID, err)
+		}
+
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			row := mttdRecordModel{
+				RangeID:          record.RangeID,
+				TaskID:           record.TaskID,
+				TargetHost:       record.TargetHost,
+				MitreTechniqueID: record.MitreTechniqueID,
+				CommandHash:      record.CommandHash,
+				StartedAt:        record.StartedAt.UTC(),
+				AlertedAt:        normalizeUTCPtr(record.AlertedAt),
+				TriagedAt:        normalizeUTCPtr(record.TriagedAt),
+				ContainedAt:      normalizeUTCPtr(record.ContainedAt),
+			}
+			if err := tx.Create(&row).Error; err != nil {
+				return fmt.Errorf("state: record mttd for range %q: %w", record.RangeID, err)
+			}
+			return nil
+		}
+
+		updates := map[string]any{
+			"target_host":        record.TargetHost,
+			"mitre_technique_id": record.MitreTechniqueID,
+			"command_hash":       record.CommandHash,
+			"started_at":         record.StartedAt.UTC(),
+			"alerted_at":         normalizeUTCPtr(record.AlertedAt),
+			"triaged_at":         normalizeUTCPtr(record.TriagedAt),
+			"contained_at":       normalizeUTCPtr(record.ContainedAt),
+		}
+		if err := tx.Model(&existing).Updates(updates).Error; err != nil {
+			return fmt.Errorf("state: update mttd for range %q task %q: %w", record.RangeID, record.TaskID, err)
+		}
+		return nil
+	})
 }
 
 // ListMTTD returns all MTTD records for a given rangeID ordered by start time.

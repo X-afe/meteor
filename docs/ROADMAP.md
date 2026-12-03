@@ -25,10 +25,10 @@
 - [x] Wire cross-compilation (`x86_64-unknown-linux-musl` and Windows PE)
 
 ### Phase 5: Telemetry, Multi-Key MTTD & Bubble Tea v2 TUI
-- [ ] Implement Wazuh webhook listener and alert normalizer (`TelemetryPort`)
-- [ ] Implement Multi-Key MTTD Correlation `(Target Host/IP + MITRE Technique ID + Time Window + Process/Command Hash)`
-- [ ] Build Bubble Tea v2 + Lip Gloss v2 command center TUI
-- [ ] Validate end-to-end 3-node reference topology (`templates/three-node-wazuh-lab/`)
+- [x] Implement Wazuh webhook listener and alert normalizer (`TelemetryPort`)
+- [x] Implement Multi-Key MTTD Correlation `(Target Host/IP + MITRE Technique ID + Time Window + Process/Command Hash)`
+- [x] Build Bubble Tea v2 + Lip Gloss v2 command center TUI
+- [x] Validate end-to-end 3-node reference topology (`templates/three-node-wazuh-lab/`)
 
 ---
 

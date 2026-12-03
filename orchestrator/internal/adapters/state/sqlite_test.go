@@ -208,6 +208,19 @@ func TestSQLiteStoreMTTDAndCascadeDelete(t *testing.T) {
 	if records[0].AlertedAt != nil || records[0].TaskID != "step-whoami" {
 		t.Fatalf("unexpected first MTTD record: %+v", records[0])
 	}
+
+	// Upsert rec1 with AlertedAt and verify no duplicate row is created.
+	rec1.AlertedAt = &alerted
+	if err := store.RecordMTTD(ctx, rec1); err != nil {
+		t.Fatalf("RecordMTTD(upsert rec1) failed: %v", err)
+	}
+	upserted, err := store.ListMTTD(ctx, "range-mttd")
+	if err != nil {
+		t.Fatalf("ListMTTD after upsert failed: %v", err)
+	}
+	if len(upserted) != 2 || upserted[0].AlertedAt == nil || !upserted[0].AlertedAt.Equal(alerted) {
+		t.Fatalf("expected rec1 upsert in place, got %+v", upserted)
+	}
 	if records[1].AlertedAt == nil || !records[1].AlertedAt.Equal(alerted) {
 		t.Fatalf("expected AlertedAt=%v, got %v", alerted, records[1].AlertedAt)
 	}
