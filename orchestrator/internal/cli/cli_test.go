@@ -193,3 +193,19 @@ func assertISOLabel(t *testing.T, isoPath, wantLabel string) {
 		t.Fatalf("ISO %q label = %q, want %q", isoPath, strings.TrimSpace(got), wantLabel)
 	}
 }
+
+func TestCLILoadValidatesAndRequiresRange(t *testing.T) {
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, ".meteor.db")
+	root := repoRoot(t)
+	scPath := filepath.Join(root, "templates", "basic-ad-discovery", "scenario.yaml")
+
+	if _, err := executeCLI(t, "init", "--home-dir", filepath.Join(tmp, "home"), "--state-db", dbPath); err != nil {
+		t.Fatalf("init failed: %v", err)
+	}
+
+	_, err := executeCLI(t, "load", "-f", scPath, "--range", "nonexistent", "--state-db", dbPath)
+	if err == nil || !strings.Contains(err.Error(), "not found") {
+		t.Fatalf("expected missing range error, got: %v", err)
+	}
+}

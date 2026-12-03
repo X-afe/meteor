@@ -1,4 +1,4 @@
-.PHONY: help lint test build proto check
+.PHONY: help lint test build build-agent-linux-musl build-agent-windows build-agents proto check
 
 help: ## Show available targets
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  %-14s %s\n", $$1, $$2}'
@@ -18,6 +18,18 @@ build: ## Build static meteor orchestrator and meteor-bot agent
 	@mkdir -p bin
 	cd orchestrator && CGO_ENABLED=0 go build -o ../bin/meteor ./cmd/meteor
 	cd agent && cargo build
+
+build-agent-linux-musl: ## Cross-compile static meteor-bot for x86_64-unknown-linux-musl
+	@mkdir -p bin
+	cd agent && CC_x86_64_unknown_linux_musl=musl-gcc cargo build --release --target x86_64-unknown-linux-musl
+	cp agent/target/x86_64-unknown-linux-musl/release/meteor-bot bin/meteor-bot-linux-amd64
+
+build-agent-windows: ## Cross-compile meteor-bot PE executable for x86_64-pc-windows-gnu
+	@mkdir -p bin
+	cd agent && CC_x86_64_pc_windows_gnu=x86_64-w64-mingw32-gcc cargo build --release --target x86_64-pc-windows-gnu
+	cp agent/target/x86_64-pc-windows-gnu/release/meteor-bot.exe bin/meteor-bot-windows-amd64.exe
+
+build-agents: build-agent-linux-musl build-agent-windows ## Cross-compile Linux musl and Windows PE meteor-bot binaries
 
 proto: ## Generate Go protobuf stubs from proto/
 	@command -v protoc >/dev/null || (echo "protoc not found"; exit 1)

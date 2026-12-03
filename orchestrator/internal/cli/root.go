@@ -46,7 +46,7 @@ func NewRootCmd(version string) *cobra.Command {
 		newValidateCmd(),
 		newImageCmd(v),
 		newApplyCmd(v),
-		newLoadCmd(),
+		newLoadCmd(v),
 		newStopCmd(v),
 		newDestroyCmd(v),
 	)

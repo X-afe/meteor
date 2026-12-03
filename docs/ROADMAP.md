@@ -20,9 +20,9 @@
 - [x] Implement Ephemeral Per-Range PKI (`crypto/x509` disposable Root CA + mTLS certs delivered via SSH/WinRM)
 
 ### Phase 4: Rust `meteor-bot` & Attack Engine
-- [ ] Implement `meteor-bot` gRPC + mTLS client (`tokio` + `tonic` v0.14.9 + `rustls` + `windows-rs`)
-- [ ] Implement bidirectional `ControlStream` (`Pause`, `Resume`, `Prioritize`, `Abort`) and ART YAML payload execution
-- [ ] Wire cross-compilation (`x86_64-unknown-linux-musl` and Windows PE)
+- [x] Implement `meteor-bot` gRPC + mTLS client (`tokio` + `tonic` v0.14.9 + `rustls` + `windows-rs`)
+- [x] Implement bidirectional `ControlStream` (`Pause`, `Resume`, `Prioritize`, `Abort`) and ART YAML payload execution
+- [x] Wire cross-compilation (`x86_64-unknown-linux-musl` and Windows PE)
 
 ### Phase 5: Telemetry, Multi-Key MTTD & Bubble Tea v2 TUI
 - [ ] Implement Wazuh webhook listener and alert normalizer (`TelemetryPort`)
