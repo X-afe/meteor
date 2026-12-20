@@ -255,6 +255,14 @@ func TestSSHAdapterLifecycleExecUploadSwitchAuthAndReboot(t *testing.T) {
 	if err != nil || info.Mode().Perm() != 0o600 {
 		t.Fatalf("expected 0600 permissions, got %o err=%v", info.Mode().Perm(), err)
 	}
+	remoteCert := filepath.Join(t.TempDir(), "nested", "certs", "ca.crt")
+	if err := adapter.Upload(ctx, target, localSrc, remoteCert, 0o644); err != nil {
+		t.Fatalf("Upload(0644) failed: %v", err)
+	}
+	certInfo, err := os.Stat(remoteCert)
+	if err != nil || certInfo.Mode().Perm() != 0o644 {
+		t.Fatalf("expected 0644 permissions, got %o err=%v", certInfo.Mode().Perm(), err)
+	}
 
 	// Test SwitchAuthContext: rotate server key from key1Pub -> key2Pub.
 	srv.mu.Lock()
@@ -484,6 +492,8 @@ func TestWinRMAdapterHTTPSAndAuthClients(t *testing.T) {
 	if _, err := winAd.newClient(target); err != nil {
 		t.Fatalf("newClient(NTLM): %v", err)
 	}
+	winAd.SetKrbKDC("corp.local", "10.250.0.10")
+	defer func() { _ = winAd.Close() }()
 	krbTarget := target
 	krbTarget.Auth.Kind = ports.AuthKerberos
 	krbTarget.Auth.Domain = "corp.local"
@@ -605,5 +615,227 @@ func TestWinRMAdapterSetPostRebootAuthSwitchesBeforeWaitReady(t *testing.T) {
 	}
 	if !sawWorkgroup || !sawDomain {
 		t.Fatalf("expected both workgroup and domain auth transitions, saw users=%v", users)
+	}
+}
+
+func TestWinRMAdapterNTLMWireAuthHeader(t *testing.T) {
+	var mu sync.Mutex
+	var authHeaders []string
+
+	mockWinRM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hdr := r.Header.Get("Authorization")
+		mu.Lock()
+		authHeaders = append(authHeaders, hdr)
+		mu.Unlock()
+		if hdr == "" {
+			w.Header().Set("WWW-Authenticate", "NTLM")
+			http.Error(w, "ntlm auth required", http.StatusUnauthorized)
+			return
+		}
+		// Reject after capturing the real NTLM Type 1 Negotiate wire header.
+		http.Error(w, "challenge stopped in unit test", http.StatusUnauthorized)
+	}))
+	defer mockWinRM.Close()
+
+	host, portStr, _ := net.SplitHostPort(strings.TrimPrefix(mockWinRM.URL, "http://"))
+	port, _ := strconv.Atoi(portStr)
+
+	winAd := NewWinRMAdapter()
+	winAd.SetHTTPS(false, true)
+	// Keep useBasicInTest=false to exercise real winrm.ClientNTLM wire transport.
+
+	target := ports.Target{
+		NodeID: "target-win01",
+		Host:   host,
+		Port:   port,
+		OS:     "windows",
+		Auth: ports.AuthConfig{
+			Kind:     ports.AuthNTLM,
+			Username: "Administrator",
+			Password: "WinPassword!",
+			Domain:   "CORP",
+		},
+	}
+
+	_, _ = winAd.Exec(context.Background(), target, "whoami")
+
+	mu.Lock()
+	headers := append([]string(nil), authHeaders...)
+	mu.Unlock()
+
+	var sawNTLMNegotiate bool
+	for _, h := range headers {
+		if strings.HasPrefix(h, "Basic ") {
+			t.Fatalf("NTLM transport must never send Basic auth header, saw %q", h)
+		}
+		var b64 string
+		switch {
+		case strings.HasPrefix(h, "NTLM "):
+			b64 = strings.TrimSpace(strings.TrimPrefix(h, "NTLM "))
+		case strings.HasPrefix(h, "Negotiate "):
+			b64 = strings.TrimSpace(strings.TrimPrefix(h, "Negotiate "))
+		default:
+			continue
+		}
+		raw, err := base64.StdEncoding.DecodeString(b64)
+		// Verify NTLMSSP signature ("NTLMSSP\x00") and Type 1 Negotiate message type (LE uint32 = 1).
+		if err == nil && len(raw) >= 12 && string(raw[:8]) == "NTLMSSP\x00" && raw[8] == 1 && raw[9] == 0 && raw[10] == 0 && raw[11] == 0 {
+			sawNTLMNegotiate = true
+			break
+		}
+	}
+	if !sawNTLMNegotiate {
+		t.Fatalf("expected wire NTLM/Negotiate header with NTLMSSP Type 1 token, saw headers=%v", headers)
+	}
+}
+
+func TestWinRMAdapterKerberosSettingsKrb5ConfAndWireKDC(t *testing.T) {
+	// Start a local TCP listener to act as a mock KDC endpoint so we verify gokrb5
+	// parses our auto-generated krb5.conf and actually dials the configured KDC IP:port.
+	kdcConnCh := make(chan struct{}, 2)
+	kdcLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen mock KDC: %v", err)
+	}
+	defer func() { _ = kdcLn.Close() }()
+	go func() {
+		for {
+			conn, acceptErr := kdcLn.Accept()
+			if acceptErr != nil {
+				return
+			}
+			select {
+			case kdcConnCh <- struct{}{}:
+			default:
+			}
+			_ = conn.Close()
+		}
+	}()
+
+	winRMServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "unexpected unauthenticated winrm call", http.StatusUnauthorized)
+	}))
+	defer winRMServer.Close()
+	winHost, winPortStr, _ := net.SplitHostPort(strings.TrimPrefix(winRMServer.URL, "http://"))
+	winPort, _ := strconv.Atoi(winPortStr)
+
+	tmpDir := t.TempDir()
+	winAd := NewWinRMAdapter()
+	winAd.SetHTTPS(false, true)
+	winAd.SetKrbTempDir(tmpDir)
+	winAd.SetKrbKDC("corp.local", kdcLn.Addr().String())
+
+	// (a) Verify bare username + uppercased realm even if DOMAIN\User or UPN is passed.
+	for _, tc := range []struct {
+		name      string
+		auth      ports.AuthConfig
+		wantUser  string
+		wantRealm string
+	}{
+		{
+			name:      "bare user with domain",
+			auth:      ports.AuthConfig{Kind: ports.AuthKerberos, Username: "Administrator", Password: "Secret!", Domain: "corp.local"},
+			wantUser:  "Administrator",
+			wantRealm: "CORP.LOCAL",
+		},
+		{
+			name:      "down-level DOMAIN\\User stripped to bare username",
+			auth:      ports.AuthConfig{Kind: ports.AuthKerberos, Username: `corp.local\Administrator`, Password: "Secret!", Domain: "corp.local"},
+			wantUser:  "Administrator",
+			wantRealm: "CORP.LOCAL",
+		},
+		{
+			name:      "UPN user@domain stripped to bare username and realm",
+			auth:      ports.AuthConfig{Kind: ports.AuthKerberos, Username: "svc_winrm@corp.local", Password: "Secret!"},
+			wantUser:  "svc_winrm",
+			wantRealm: "CORP.LOCAL",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			target := ports.Target{
+				NodeID: "ad-dc01",
+				Host:   winHost,
+				Port:   winPort,
+				OS:     "windows",
+				Auth:   tc.auth,
+			}
+			settings, err := winAd.buildKerberosSettings(target, tc.auth, winPort, "http", true)
+			if err != nil {
+				t.Fatalf("buildKerberosSettings: %v", err)
+			}
+			if settings.WinRMUsername != tc.wantUser {
+				t.Fatalf("WinRMUsername = %q, want %q", settings.WinRMUsername, tc.wantUser)
+			}
+			if strings.Contains(settings.WinRMUsername, `\`) || strings.Contains(settings.WinRMUsername, "@") {
+				t.Fatalf("Kerberos WinRMUsername must be bare principal without domain/realm, got %q", settings.WinRMUsername)
+			}
+			if settings.KrbRealm != tc.wantRealm {
+				t.Fatalf("KrbRealm = %q, want %q", settings.KrbRealm, tc.wantRealm)
+			}
+			if settings.KrbSpn != "HTTP/ad-dc01.corp.local" {
+				t.Fatalf("KrbSpn = %q, want HTTP/ad-dc01.corp.local", settings.KrbSpn)
+			}
+			if settings.KrbConfig == "" {
+				t.Fatalf("KrbConfig must not be empty")
+			}
+			rawCfg, err := os.ReadFile(settings.KrbConfig)
+			if err != nil {
+				t.Fatalf("read generated krb5.conf %q: %v", settings.KrbConfig, err)
+			}
+			cfgText := string(rawCfg)
+			for _, needle := range []string{"default_realm = CORP.LOCAL", "kdc = " + kdcLn.Addr().String(), ".corp.local = CORP.LOCAL"} {
+				if !strings.Contains(cfgText, needle) {
+					t.Fatalf("generated krb5.conf missing %q:\n%s", needle, cfgText)
+				}
+			}
+		})
+	}
+
+	// (b) Explicit SPN override and FQDN target host derivation.
+	winAd.SetKrbSPN("ad-dc01", "HTTP/custom-dc.corp.local")
+	krbTarget := ports.Target{
+		NodeID: "ad-dc01",
+		Host:   winHost,
+		Port:   winPort,
+		OS:     "windows",
+		Auth:   ports.AuthConfig{Kind: ports.AuthKerberos, Username: "Administrator", Password: "Secret!", Domain: "corp.local"},
+	}
+	settingsOverride, err := winAd.buildKerberosSettings(krbTarget, krbTarget.Auth, winPort, "http", true)
+	if err != nil {
+		t.Fatalf("buildKerberosSettings(SPN override): %v", err)
+	}
+	if settingsOverride.KrbSpn != "HTTP/custom-dc.corp.local" {
+		t.Fatalf("explicit KrbSpn = %q, want HTTP/custom-dc.corp.local", settingsOverride.KrbSpn)
+	}
+	generatedPath := settingsOverride.KrbConfig
+
+	// (c) Exercise real ClientKerberos.Post path: must load generated krb5.conf cleanly
+	// (no config.Load error) and dial our mock KDC endpoint.
+	_, execErr := winAd.Exec(context.Background(), krbTarget, "whoami")
+	if execErr == nil {
+		t.Fatalf("expected error from mock KDC closing connection")
+	}
+	if strings.Contains(execErr.Error(), "load Kerberos configuration") {
+		t.Fatalf("gokrb5 failed to parse generated krb5.conf: %v", execErr)
+	}
+	select {
+	case <-kdcConnCh:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("expected gokrb5 ClientKerberos to dial configured KDC %s using generated krb5.conf (err=%v)", kdcLn.Addr().String(), execErr)
+	}
+
+	// (d) Close() must remove auto-generated temp krb5.conf.
+	if err := winAd.Close(); err != nil {
+		t.Fatalf("WinRMAdapter.Close: %v", err)
+	}
+	if _, err := os.Stat(generatedPath); !os.IsNotExist(err) {
+		t.Fatalf("expected generated krb5.conf %q to be removed on Close(), stat err=%v", generatedPath, err)
+	}
+
+	// (e) Missing realm must fail cleanly before calling gokrb5.
+	noRealmTarget := krbTarget
+	noRealmTarget.Auth.Domain = ""
+	if _, err := winAd.newClient(noRealmTarget); err == nil || !strings.Contains(err.Error(), "domain/realm") {
+		t.Fatalf("expected missing domain/realm error, got: %v", err)
 	}
 }

@@ -95,6 +95,8 @@ type applyProvisioner struct {
 	sshPrivPEM      []byte
 	sshPubKey       string
 	adminPassword   string
+	adAuthKind      ports.AuthKind
+	krbConfigPath   string
 	skipProvision   bool
 	webhookTLS      bool
 	timeout         time.Duration
@@ -142,7 +144,10 @@ func (p *applyProvisioner) ProvisionRange(ctx context.Context, rs ports.RangeSta
 	}
 
 	cache := staging.NewArtifactCache(p.homeDir)
-	artifacts, _ := cache.List()
+	artifacts, err := cache.List()
+	if err != nil {
+		return fmt.Errorf("list staging artifact cache %q: %w", cache.Dir(), err)
+	}
 	srv, err := staging.StartEphemeralServer(mgmtBridgeIP, artifacts)
 	if err != nil {
 		return fmt.Errorf("start ephemeral staging on %s: %w", mgmtBridgeIP, err)
@@ -168,7 +173,22 @@ func (p *applyProvisioner) ProvisionRange(ctx context.Context, rs ports.RangeSta
 	if router == nil {
 		winAd := provisioner.NewWinRMAdapter()
 		winAd.SetHTTPS(true, true)
+		defer func() { _ = winAd.Close() }()
 		router = provisioner.NewRouter(provisioner.NewSSHAdapter(), winAd)
+	}
+
+	if krbCfg, ok := router.(krbConfigurer); ok {
+		if strings.TrimSpace(p.krbConfigPath) != "" {
+			krbCfg.SetKrbConfigPath(p.krbConfigPath)
+		}
+		if dcIP := resolveADDCIP(rs.Topology); dcIP != "" {
+			krbCfg.SetKrbKDC(resolveADDomain(domain.Node{}, rs.Topology), dcIP)
+		}
+	}
+
+	adAuthKind := p.adAuthKind
+	if adAuthKind == "" {
+		adAuthKind = ports.AuthNTLM
 	}
 
 	waitTimeout := p.timeout
@@ -226,7 +246,7 @@ func (p *applyProvisioner) ProvisionRange(ctx context.Context, rs ports.RangeSta
 			return err
 		}
 
-		if err := provisionNodeRoles(ctx, router, target, node, rs.Topology, srv, mgmtBridgeIP, secrets.WebhookToken, p.webhookTLS, waitTimeout, p.verboseLog, p.warnLog); err != nil {
+		if err := provisionNodeRoles(ctx, router, target, node, rs.Topology, srv, mgmtBridgeIP, secrets.WebhookToken, p.webhookTLS, adAuthKind, waitTimeout, p.verboseLog, p.warnLog); err != nil {
 			return err
 		}
 	}
@@ -246,9 +266,14 @@ func stageAndLaunchAgent(
 		if err != nil {
 			return fmt.Errorf("meteor-bot-windows-amd64.exe not found in staging cache: %w", err)
 		}
+		expectedSHA, err := srv.ArtifactSHA256("meteor-bot-windows-amd64.exe")
+		if err != nil {
+			return fmt.Errorf("meteor-bot-windows-amd64.exe sha256 unavailable: %w", err)
+		}
+		verifyCmd := psVerifySHA256Cmd(`C:\ProgramData\meteor\meteor-bot.exe`, expectedSHA, "meteor-bot-windows-amd64.exe")
 		cmd := fmt.Sprintf(
-			"powershell -NoProfile -Command \"New-Item -ItemType Directory -Force -Path 'C:\\ProgramData\\meteor' | Out-Null; Invoke-WebRequest -UseBasicParsing -Uri '%s' -Headers @{Authorization='Bearer %s'} -OutFile 'C:\\ProgramData\\meteor\\meteor-bot.exe'; $p = Start-Process -FilePath 'C:\\ProgramData\\meteor\\meteor-bot.exe' -ArgumentList '--endpoint','https://%s:50051','--server-name','meteor-core','--ca-cert','C:\\ProgramData\\meteor\\certs\\ca.crt','--client-cert','C:\\ProgramData\\meteor\\certs\\node.crt','--client-key','C:\\ProgramData\\meteor\\certs\\node.key','--agent-id','%s' -RedirectStandardOutput 'C:\\ProgramData\\meteor\\meteor-bot.out.log' -RedirectStandardError 'C:\\ProgramData\\meteor\\meteor-bot.err.log' -WindowStyle Hidden -PassThru; Start-Sleep -Milliseconds 500; if (-not (Get-Process -Id $p.Id -ErrorAction SilentlyContinue)) { if (Test-Path 'C:\\ProgramData\\meteor\\meteor-bot.err.log') { Get-Content 'C:\\ProgramData\\meteor\\meteor-bot.err.log' -Tail 20 | Write-Error }; exit 1 }\"",
-			psSingleQuote(url), psSingleQuote(srv.Token()), psSingleQuote(mgmtBridgeIP), psSingleQuote(target.NodeID),
+			"powershell -NoProfile -Command \"New-Item -ItemType Directory -Force -Path 'C:\\ProgramData\\meteor' | Out-Null; Invoke-WebRequest -UseBasicParsing -Uri '%s' -Headers @{Authorization='Bearer %s'} -OutFile 'C:\\ProgramData\\meteor\\meteor-bot.exe'; %s; $p = Start-Process -FilePath 'C:\\ProgramData\\meteor\\meteor-bot.exe' -ArgumentList '--endpoint','https://%s:50051','--server-name','meteor-core','--ca-cert','C:\\ProgramData\\meteor\\certs\\ca.crt','--client-cert','C:\\ProgramData\\meteor\\certs\\node.crt','--client-key','C:\\ProgramData\\meteor\\certs\\node.key','--agent-id','%s' -RedirectStandardOutput 'C:\\ProgramData\\meteor\\meteor-bot.out.log' -RedirectStandardError 'C:\\ProgramData\\meteor\\meteor-bot.err.log' -WindowStyle Hidden -PassThru; Start-Sleep -Milliseconds 500; if (-not (Get-Process -Id $p.Id -ErrorAction SilentlyContinue)) { if (Test-Path 'C:\\ProgramData\\meteor\\meteor-bot.err.log') { Get-Content 'C:\\ProgramData\\meteor\\meteor-bot.err.log' -Tail 20 | Write-Error }; exit 1 }\"",
+			psSingleQuote(url), psSingleQuote(srv.Token()), verifyCmd, psSingleQuote(mgmtBridgeIP), psSingleQuote(target.NodeID),
 		)
 		res, err := prov.Exec(ctx, target, cmd)
 		if err != nil || res.ExitCode != 0 {
@@ -261,17 +286,23 @@ func stageAndLaunchAgent(
 	if err != nil {
 		return fmt.Errorf("meteor-bot-linux-amd64 not found in staging cache: %w", err)
 	}
+	expectedSHA, err := srv.ArtifactSHA256("meteor-bot-linux-amd64")
+	if err != nil {
+		return fmt.Errorf("meteor-bot-linux-amd64 sha256 unavailable: %w", err)
+	}
+	verifyCmd := shVerifySHA256Cmd("/usr/local/bin/meteor-bot", expectedSHA)
 	endpointURL := "https://" + mgmtBridgeIP + ":50051"
 	cmd := fmt.Sprintf(
 		"sudo mkdir -p /usr/local/bin /var/log/meteor && sudo chown \"$(id -u):$(id -g)\" /var/log/meteor && sudo chmod 0750 /var/log/meteor && "+
 			"if [ -f /etc/meteor/certs/node.key ]; then sudo chown \"$(id -u):$(id -g)\" /etc/meteor/certs/node.key && sudo chmod 0600 /etc/meteor/certs/node.key; fi && "+
-			"sudo curl -fsSL -H %s %s -o /usr/local/bin/meteor-bot && sudo chmod 0755 /usr/local/bin/meteor-bot && "+
+			"sudo curl -fsSL -H %s %s -o /usr/local/bin/meteor-bot && %s && sudo chmod 0755 /usr/local/bin/meteor-bot && "+
 			"if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then "+
 			"UNIT=$(printf '[Unit]\\nDescription=METEOR Attack Agent\\nAfter=network-online.target\\n\\n[Service]\\nType=simple\\nUser=%%s\\nGroup=%%s\\nExecStart=/usr/local/bin/meteor-bot --endpoint \"%%s\" --server-name meteor-core --ca-cert /etc/meteor/certs/ca.crt --client-cert /etc/meteor/certs/node.crt --client-key /etc/meteor/certs/node.key --agent-id \"%%s\"\\nStandardOutput=append:/var/log/meteor/meteor-bot.log\\nStandardError=append:/var/log/meteor/meteor-bot.log\\nRestart=on-failure\\n\\n[Install]\\nWantedBy=multi-user.target\\n' \"$(id -un)\" \"$(id -gn)\" %s %s); "+
 			"printf '%%s' \"$UNIT\" | sudo tee /etc/systemd/system/meteor-bot.service >/dev/null && sudo systemctl daemon-reload && sudo systemctl enable --now meteor-bot.service && sleep 0.5 && (sudo systemctl is-active --quiet meteor-bot.service || { sudo tail -n 20 /var/log/meteor/meteor-bot.log >&2; exit 1; }); "+
 			"else nohup /usr/local/bin/meteor-bot --endpoint %s --server-name meteor-core --ca-cert /etc/meteor/certs/ca.crt --client-cert /etc/meteor/certs/node.crt --client-key /etc/meteor/certs/node.key --agent-id %s >/var/log/meteor/meteor-bot.log 2>&1 </dev/null & pid=$!; sleep 0.5; kill -0 \"$pid\"; fi",
 		shQuote("Authorization: Bearer "+srv.Token()),
 		shQuote(url),
+		verifyCmd,
 		shQuote(endpointURL),
 		shQuote(target.NodeID),
 		shQuote(endpointURL),
@@ -317,6 +348,8 @@ func newApplyCmd(v *viper.Viper) *cobra.Command {
 	var sshPubKey string
 	var sshPrivKeyPath string
 	var adminPassword string
+	var adAuth string
+	var krbConfigPath string
 	var skipProvision bool
 	var webhookTLS bool
 	var provisionTimeout time.Duration
@@ -332,6 +365,27 @@ func newApplyCmd(v *viper.Viper) *cobra.Command {
 			}
 			if path == "" {
 				return fmt.Errorf("--topology (-t) is required")
+			}
+
+			resolvedADAuth := strings.TrimSpace(adAuth)
+			if !cmd.Flags().Changed("ad-auth") {
+				if cfgAuth := strings.TrimSpace(v.GetString("apply.ad-auth")); cfgAuth != "" {
+					resolvedADAuth = cfgAuth
+				}
+			}
+			adAuthKind, err := parseADAuthKind(resolvedADAuth)
+			if err != nil {
+				return err
+			}
+
+			resolvedKrbConf := strings.TrimSpace(krbConfigPath)
+			if !cmd.Flags().Changed("krb5-conf") {
+				if cfgKrb := strings.TrimSpace(v.GetString("apply.krb5-conf")); cfgKrb != "" {
+					resolvedKrbConf = cfgKrb
+				}
+			}
+			if resolvedKrbConf != "" {
+				resolvedKrbConf = expandHome(resolvedKrbConf)
 			}
 
 			topo, err := config.LoadTopology(path)
@@ -390,6 +444,8 @@ func newApplyCmd(v *viper.Viper) *cobra.Command {
 				sshPrivPEM:    sshPrivPEM,
 				sshPubKey:     resolvedPubKey,
 				adminPassword: resolvedPass,
+				adAuthKind:    adAuthKind,
+				krbConfigPath: resolvedKrbConf,
 				skipProvision: skipProvision,
 				webhookTLS:    webhookTLS,
 				timeout:       provisionTimeout,
@@ -442,11 +498,24 @@ func newApplyCmd(v *viper.Viper) *cobra.Command {
 	cmd.Flags().StringVar(&sshPubKey, "ssh-pubkey", "", "SSH public key for Linux cloud-init (auto-generated if omitted)")
 	cmd.Flags().StringVar(&sshPrivKeyPath, "ssh-privkey", "", "Path to SSH private key matching --ssh-pubkey for Linux provisioning")
 	cmd.Flags().StringVar(&adminPassword, "admin-password", "", "Windows Administrator password for autounattend/WinRM (random if omitted)")
+	cmd.Flags().StringVar(&adAuth, "ad-auth", "ntlm", "Post-promotion Active Directory WinRM auth mechanism (ntlm or kerberos)")
+	cmd.Flags().StringVar(&krbConfigPath, "krb5-conf", "", "Optional krb5.conf path for Kerberos WinRM sessions (auto-generated from range ad-dc if omitted)")
 	cmd.Flags().BoolVar(&skipProvision, "skip-provision", false, "Skip waiting for SSH/WinRM provisioning after starting VMs")
 	cmd.Flags().BoolVar(&webhookTLS, "webhook-tls", false, "Configure SIEM webhook integration URLs to use HTTPS/TLS 1.3 regardless of port")
 	cmd.Flags().DurationVar(&provisionTimeout, "provision-timeout", 3*time.Minute, "Maximum time to wait for each VM SSH/WinRM endpoint")
 
 	return cmd
+}
+
+func parseADAuthKind(raw string) (ports.AuthKind, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "ntlm":
+		return ports.AuthNTLM, nil
+	case "kerberos", "krb5":
+		return ports.AuthKerberos, nil
+	default:
+		return "", fmt.Errorf("invalid --ad-auth %q: expected ntlm or kerberos", raw)
+	}
 }
 
 func newStopCmd(v *viper.Viper) *cobra.Command {

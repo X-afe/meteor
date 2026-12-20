@@ -16,10 +16,12 @@ import (
 	"time"
 
 	"github.com/kdomanski/iso9660"
+	"gopkg.in/yaml.v3"
 
 	"github.com/X-afe/meteor/orchestrator/internal/adapters/images"
 	"github.com/X-afe/meteor/orchestrator/internal/adapters/staging"
 	"github.com/X-afe/meteor/orchestrator/internal/adapters/state"
+	"github.com/X-afe/meteor/orchestrator/internal/core/config"
 	"github.com/X-afe/meteor/orchestrator/internal/core/domain"
 	"github.com/X-afe/meteor/orchestrator/internal/core/engine"
 	"github.com/X-afe/meteor/orchestrator/internal/core/ports"
@@ -278,7 +280,7 @@ func TestCLILoadValidatesAndRequiresRange(t *testing.T) {
 	if err != nil {
 		t.Fatalf("--help failed: %v", err)
 	}
-	for _, sub := range []string{"apply", "load", "stop", "destroy", "snapshot", "doctor", "cleanup", "tui"} {
+	for _, sub := range []string{"artifact", "apply", "load", "stop", "destroy", "snapshot", "doctor", "cleanup", "tui"} {
 		if !strings.Contains(helpOut, sub) {
 			t.Fatalf("expected subcommand %q in --help:\n%s", sub, helpOut)
 		}
@@ -298,7 +300,17 @@ type mockProvisioner struct {
 		nodeID string
 		auth   ports.AuthConfig
 	}
+	krbConfigPaths []string
+	krbKDCCalls    []struct{ realm, kdc string }
 	execExitCodeFn func(nodeID, cmd string) int
+}
+
+func (m *mockProvisioner) SetKrbConfigPath(path string) {
+	m.krbConfigPaths = append(m.krbConfigPaths, path)
+}
+
+func (m *mockProvisioner) SetKrbKDC(realm, kdcAddr string) {
+	m.krbKDCCalls = append(m.krbKDCCalls, struct{ realm, kdc string }{realm: realm, kdc: kdcAddr})
 }
 
 func (m *mockProvisioner) WaitReady(_ context.Context, _ ports.Target, _ time.Duration) error {
@@ -1173,4 +1185,368 @@ telemetry:
 		t.Fatalf("expected EnableTPM=false and OS=linux, got %+v", linAssets)
 	}
 	assertISOLabel(t, linAssets.SeedISOPath, "CIDATA")
+}
+
+func TestCLIArtifactPutListAndSync(t *testing.T) {
+	tmp := t.TempDir()
+	homeDir := filepath.Join(tmp, "meteor-home")
+	binDir := filepath.Join(tmp, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatalf("mkdir binDir: %v", err)
+	}
+
+	// Empty list message.
+	emptyOut, err := executeCLI(t, "artifact", "list", "--home-dir", homeDir)
+	if err != nil || !strings.Contains(emptyOut, "No artifacts cached") {
+		t.Fatalf("unexpected empty artifact list: out=%q err=%v", emptyOut, err)
+	}
+
+	// Sync fails cleanly when --from-dir has no built binaries.
+	if _, err := executeCLI(t, "artifact", "sync", "--home-dir", homeDir, "--from-dir", binDir); err == nil {
+		t.Fatalf("expected error syncing empty --from-dir")
+	}
+
+	// Create built agent binaries and sync them.
+	if err := os.WriteFile(filepath.Join(binDir, "meteor-bot-linux-amd64"), []byte("ELF-BOT-BIN"), 0o755); err != nil {
+		t.Fatalf("write linux bot: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(binDir, "meteor-bot-windows-amd64.exe"), []byte("PE-BOT-BIN"), 0o755); err != nil {
+		t.Fatalf("write windows bot: %v", err)
+	}
+
+	syncOut, err := executeCLI(t, "artifact", "sync", "--home-dir", homeDir, "--from-dir", binDir)
+	if err != nil {
+		t.Fatalf("artifact sync failed: %v (out=%q)", err, syncOut)
+	}
+	if !strings.Contains(syncOut, "meteor-bot-linux-amd64") || !strings.Contains(syncOut, "meteor-bot-windows-amd64.exe") {
+		t.Fatalf("unexpected sync output:\n%s", syncOut)
+	}
+
+	// Put a custom installer with default basename and verify mismatch rejection.
+	installer := filepath.Join(tmp, "Sysmon64.exe")
+	if err := os.WriteFile(installer, []byte("PE-SYSMON-DATA"), 0o600); err != nil {
+		t.Fatalf("write Sysmon64.exe: %v", err)
+	}
+	if _, err := executeCLI(t, "artifact", "put", "--home-dir", homeDir, "--source", installer, "--sha256", strings.Repeat("0", 64)); err == nil {
+		t.Fatalf("expected sha256 mismatch error from artifact put")
+	}
+	putOut, err := executeCLI(t, "artifact", "put", "--home-dir", homeDir, "--source", installer)
+	if err != nil || !strings.Contains(putOut, "Cached artifact: name=Sysmon64.exe") {
+		t.Fatalf("artifact put failed: out=%q err=%v", putOut, err)
+	}
+
+	listOut, err := executeCLI(t, "artifact", "list", "--home-dir", homeDir)
+	if err != nil {
+		t.Fatalf("artifact list failed: %v", err)
+	}
+	for _, want := range []string{"Sysmon64.exe", "meteor-bot-linux-amd64", "meteor-bot-windows-amd64.exe"} {
+		if !strings.Contains(listOut, want) {
+			t.Fatalf("expected %q in artifact list output:\n%s", want, listOut)
+		}
+	}
+}
+
+func TestCLIMalformedConfigReturnsError(t *testing.T) {
+	tmp := t.TempDir()
+	badCfg := filepath.Join(tmp, ".meteor.yaml")
+	if err := os.WriteFile(badCfg, []byte("home-dir: [unterminated\n"), 0o600); err != nil {
+		t.Fatalf("write malformed .meteor.yaml: %v", err)
+	}
+
+	_, err := executeCLI(t, "version", "--home-dir", tmp)
+	if err == nil || !strings.Contains(err.Error(), "load meteor config") {
+		t.Fatalf("expected malformed .meteor.yaml error, got: %v", err)
+	}
+
+	// Invalid --ad-auth flag rejected cleanly.
+	topoPath := filepath.Join(repoRoot(t), "templates", "three-node-wazuh-lab", "topology.yaml")
+	_, authErr := executeCLI(t, "apply", "-t", topoPath, "--ad-auth", "invalid-mode")
+	if authErr == nil || !strings.Contains(authErr.Error(), "invalid --ad-auth") {
+		t.Fatalf("expected invalid --ad-auth error, got: %v", authErr)
+	}
+}
+
+func TestApplyProvisionerFailsClosedOnCorruptArtifactCache(t *testing.T) {
+	tmp := t.TempDir()
+	homeDir := filepath.Join(tmp, "home")
+	store, err := state.OpenSQLite(filepath.Join(tmp, ".meteor.db"))
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	cache := staging.NewArtifactCache(homeDir)
+	src := filepath.Join(tmp, "meteor-bot-linux-amd64")
+	_ = os.WriteFile(src, []byte("ELF-BOT"), 0o755)
+	if _, err := cache.Put(context.Background(), "meteor-bot-linux-amd64", src, ""); err != nil {
+		t.Fatalf("cache.Put: %v", err)
+	}
+	// Corrupt manifest.json so cache.List() returns an error.
+	if err := os.WriteFile(cache.ManifestPath(), []byte("{not-json"), 0o640); err != nil {
+		t.Fatalf("corrupt manifest.json: %v", err)
+	}
+
+	topo := domain.Topology{
+		Metadata: domain.Metadata{Name: "corrupt-cache-lab", License: "MIT"},
+		Networks: []domain.Network{{Name: "mgmt-net", CIDR: "127.0.0.0/24", Management: true, Egress: "deny"}},
+		Nodes: []domain.Node{{
+			ID:         "attacker-bot",
+			Image:      "ubuntu-24.04-base",
+			Interfaces: []domain.NodeInterface{{Network: "mgmt-net", IP: "127.0.0.10"}},
+			Roles:      []string{"meteor-bot"},
+		}},
+		Telemetry: domain.TelemetrySpec{Provider: "wazuh", WebhookPort: 8443},
+	}
+	rs := ports.RangeState{RangeID: "corrupt-cache-lab", Name: "corrupt-cache-lab", Status: "provisioning", Topology: topo}
+	if err := store.SaveRange(context.Background(), rs); err != nil {
+		t.Fatalf("SaveRange: %v", err)
+	}
+
+	priv, pub, _ := generateEphemeralSSHKeypair()
+	prov := &applyProvisioner{
+		store:           store,
+		homeDir:         homeDir,
+		sshPrivPEM:      priv,
+		sshPubKey:       pub,
+		adminPassword:   "Str0ng!Pass#2026",
+		provisionRouter: &mockProvisioner{},
+		verboseLog:      func(string, ...any) {},
+	}
+	if err := prov.ProvisionRange(context.Background(), rs); err == nil || !strings.Contains(err.Error(), "list staging artifact cache") {
+		t.Fatalf("expected ProvisionRange to fail closed on cache.List() error, got: %v", err)
+	}
+}
+
+func TestApplyProvisionerKerberosADAuthAndGuestSHA256Verification(t *testing.T) {
+	tmp := t.TempDir()
+	homeDir := filepath.Join(tmp, "home")
+	store, err := state.OpenSQLite(filepath.Join(tmp, ".meteor.db"))
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	cache := staging.NewArtifactCache(homeDir)
+	expectedHashes := make(map[string]string)
+	for name, data := range map[string]string{
+		"meteor-bot-linux-amd64":       "ELF-BOT",
+		"meteor-bot-windows-amd64.exe": "PE-BOT",
+		"ad-dc-setup.ps1":              "Install-ADDSForest",
+		"ad-member-join.ps1":           "Add-Computer",
+		"wazuh-install.sh":             "#!/bin/bash\necho wazuh",
+		"wazuh-agent.msi":              "MSI-AGENT",
+		"wazuh-agent.deb":              "DEB-AGENT",
+		"Sysmon64.exe":                 "PE-SYSMON",
+		"sysmonconfig.xml":             "<Sysmon/>",
+	} {
+		p := filepath.Join(tmp, name)
+		_ = os.WriteFile(p, []byte(data), 0o600)
+		art, putErr := cache.Put(context.Background(), name, p, "")
+		if putErr != nil {
+			t.Fatalf("cache.Put(%s): %v", name, putErr)
+		}
+		expectedHashes[name] = art.SHA256
+	}
+
+	topo := domain.Topology{
+		Metadata: domain.Metadata{Name: "krb-sha-lab", License: "MIT"},
+		Networks: []domain.Network{{Name: "mgmt-net", CIDR: "127.0.0.0/24", Management: true, Egress: "deny"}},
+		Nodes: []domain.Node{
+			{
+				ID:         "siem-wazuh",
+				Image:      "ubuntu-24.04-base",
+				Interfaces: []domain.NodeInterface{{Network: "mgmt-net", IP: "127.0.0.20"}},
+				Roles:      []string{"siem-wazuh"},
+			},
+			{
+				ID:         "ad-dc01",
+				Image:      "win2022-base",
+				ADDomain:   "corp.test",
+				Interfaces: []domain.NodeInterface{{Network: "mgmt-net", IP: "127.0.0.10"}},
+				Roles:      []string{"ad-dc"},
+			},
+			{
+				ID:         "ad-ws01",
+				Image:      "win2022-base",
+				Interfaces: []domain.NodeInterface{{Network: "mgmt-net", IP: "127.0.0.11"}},
+				Roles:      []string{"ad-member", "meteor-bot", "wazuh-agent", "sysmon"},
+			},
+			{
+				ID:         "attacker-bot",
+				Image:      "ubuntu-24.04-base",
+				Interfaces: []domain.NodeInterface{{Network: "mgmt-net", IP: "127.0.0.30"}},
+				Roles:      []string{"meteor-bot", "wazuh-agent"},
+			},
+		},
+		Telemetry: domain.TelemetrySpec{Provider: "wazuh", WebhookPort: 8443},
+	}
+
+	ctx := context.Background()
+	rs := ports.RangeState{RangeID: "krb-sha-lab", Name: "krb-sha-lab", Status: "provisioning", Topology: topo}
+	if err := store.SaveRange(ctx, rs); err != nil {
+		t.Fatalf("SaveRange: %v", err)
+	}
+
+	priv, pub, _ := generateEphemeralSSHKeypair()
+	mockProv := &mockProvisioner{
+		execExitCodeFn: func(_, cmd string) int {
+			if strings.Contains(cmd, "ad-dc-setup.ps1") || strings.Contains(cmd, "ad-member-join.ps1") {
+				return 3010
+			}
+			return 0
+		},
+	}
+	prov := &applyProvisioner{
+		store:           store,
+		homeDir:         homeDir,
+		sshPrivPEM:      priv,
+		sshPubKey:       pub,
+		adminPassword:   "Str0ng!Pass#2026",
+		adAuthKind:      ports.AuthKerberos,
+		krbConfigPath:   "/etc/krb5-custom.conf",
+		provisionRouter: mockProv,
+		verboseLog:      func(string, ...any) {},
+	}
+	if err := prov.ProvisionRange(ctx, rs); err != nil {
+		t.Fatalf("ProvisionRange: %v", err)
+	}
+
+	// Verify Kerberos wiring: SetKrbConfigPath, SetKrbKDC, and AuthKerberos on post-reboot & switch auth.
+	if len(mockProv.krbConfigPaths) == 0 || mockProv.krbConfigPaths[0] != "/etc/krb5-custom.conf" {
+		t.Fatalf("expected SetKrbConfigPath(/etc/krb5-custom.conf), got %v", mockProv.krbConfigPaths)
+	}
+	if len(mockProv.krbKDCCalls) == 0 || mockProv.krbKDCCalls[0].kdc != "127.0.0.10" {
+		t.Fatalf("expected SetKrbKDC with ad-dc IP 127.0.0.10, got %+v", mockProv.krbKDCCalls)
+	}
+	for _, call := range mockProv.postRebootCalls {
+		if call.auth.Kind != ports.AuthKerberos || call.auth.Domain != "corp.test" {
+			t.Fatalf("expected AuthKerberos on post-reboot auth, got %+v", call)
+		}
+	}
+	for _, call := range mockProv.switchCalls {
+		if call.auth.Kind != ports.AuthKerberos || call.auth.Domain != "corp.test" {
+			t.Fatalf("expected AuthKerberos on SwitchAuthContext, got %+v", call)
+		}
+	}
+
+	// Verify EVERY downloaded artifact has guest-side SHA-256 verification before execution.
+	allCmds := make([]string, 0, len(mockProv.execCalls))
+	for _, c := range mockProv.execCalls {
+		allCmds = append(allCmds, c.cmd)
+	}
+	joined := strings.Join(allCmds, "\n")
+
+	for _, winArt := range []string{
+		"meteor-bot-windows-amd64.exe",
+		"ad-dc-setup.ps1",
+		"ad-member-join.ps1",
+		"wazuh-agent.msi",
+		"Sysmon64.exe",
+		"sysmonconfig.xml",
+	} {
+		sha := expectedHashes[winArt]
+		if !strings.Contains(joined, "Get-FileHash -Algorithm SHA256") || !strings.Contains(joined, sha) {
+			t.Fatalf("missing Windows Get-FileHash SHA-256 check for %s (sha=%s)", winArt, sha)
+		}
+	}
+	for _, linArt := range []string{
+		"meteor-bot-linux-amd64",
+		"wazuh-install.sh",
+		"wazuh-agent.deb",
+	} {
+		sha := expectedHashes[linArt]
+		if !strings.Contains(joined, "sha256sum -c -") || !strings.Contains(joined, sha) {
+			t.Fatalf("missing Linux sha256sum check for %s (sha=%s)", linArt, sha)
+		}
+	}
+}
+
+func TestAllTemplatesValidateAndArtPayloadsAligned(t *testing.T) {
+	root := repoRoot(t)
+
+	topologies := []string{
+		filepath.Join(root, "templates", "three-node-wazuh-lab", "topology.yaml"),
+		filepath.Join(root, "templates", "ad-domain-lab", "topology.yaml"),
+	}
+	for _, p := range topologies {
+		if _, err := config.LoadTopology(p); err != nil {
+			t.Fatalf("LoadTopology(%q) failed: %v", p, err)
+		}
+	}
+
+	type artDoc struct {
+		AttackTechnique string `yaml:"attack_technique"`
+		AtomicTests     []struct {
+			Name               string   `yaml:"name"`
+			SupportedPlatforms []string `yaml:"supported_platforms"`
+			Executor           struct {
+				Name    string `yaml:"name"`
+				Command string `yaml:"command"`
+			} `yaml:"executor"`
+		} `yaml:"atomic_tests"`
+	}
+
+	scenarios := []string{
+		filepath.Join(root, "templates", "three-node-wazuh-lab", "scenario.yaml"),
+		filepath.Join(root, "templates", "basic-ad-discovery", "scenario.yaml"),
+		filepath.Join(root, "templates", "ad-domain-recon", "scenario.yaml"),
+	}
+	for _, p := range scenarios {
+		sc, err := config.LoadScenario(p)
+		if err != nil {
+			t.Fatalf("LoadScenario(%q) failed: %v", p, err)
+		}
+		for _, step := range sc.Steps {
+			if strings.TrimSpace(step.ArtTest) != "" {
+				rendered := strings.ReplaceAll(step.Command, "{{target_ip}}", "192.168.20.10")
+				var doc artDoc
+				if err := yaml.Unmarshal([]byte(rendered), &doc); err != nil {
+					t.Fatalf("scenario %q step %q has invalid inline ART YAML: %v", p, step.ID, err)
+				}
+				if doc.AttackTechnique != step.TechniqueID {
+					t.Fatalf("scenario %q step %q ART attack_technique=%q != step.technique_id=%q", p, step.ID, doc.AttackTechnique, step.TechniqueID)
+				}
+				var matched bool
+				for _, at := range doc.AtomicTests {
+					if strings.EqualFold(at.Name, step.ArtTest) && strings.TrimSpace(at.Executor.Command) != "" && len(at.SupportedPlatforms) > 0 {
+						matched = true
+						break
+					}
+				}
+				if !matched {
+					t.Fatalf("scenario %q step %q sets art_test=%q without matching inline atomic_tests entry", p, step.ID, step.ArtTest)
+				}
+			}
+		}
+	}
+
+	// Verify three-node-wazuh-lab/scenario.yaml matches three-node-wazuh-lab/topology.yaml cleanly.
+	threeTopo, err := config.LoadTopology(filepath.Join(root, "templates", "three-node-wazuh-lab", "topology.yaml"))
+	if err != nil {
+		t.Fatalf("LoadTopology three-node: %v", err)
+	}
+	threeSc, err := config.LoadScenario(filepath.Join(root, "templates", "three-node-wazuh-lab", "scenario.yaml"))
+	if err != nil {
+		t.Fatalf("LoadScenario three-node: %v", err)
+	}
+	if len(threeSc.Steps) != 2 {
+		t.Fatalf("expected 2 steps in three-node-wazuh-lab/scenario.yaml, got %d", len(threeSc.Steps))
+	}
+	if threeSc.Steps[0].ID != "win-local-account-discovery" || threeSc.Steps[0].TechniqueID != "T1087.001" {
+		t.Fatalf("unexpected step 1: %+v", threeSc.Steps[0])
+	}
+	if threeSc.Steps[1].ID != "linux-system-info-discovery" || threeSc.Steps[1].TechniqueID != "T1082" {
+		t.Fatalf("unexpected step 2: %+v", threeSc.Steps[1])
+	}
+
+	// Ensure attacker-bot in three-node-wazuh-lab has both attacker and meteor-bot roles.
+	var foundAttacker bool
+	for _, n := range threeTopo.Nodes {
+		if n.ID == "attacker-bot" && nodeHasRole(n, "attacker") && nodeHasRole(n, "meteor-bot") {
+			foundAttacker = true
+		}
+	}
+	if !foundAttacker {
+		t.Fatalf("expected attacker-bot in three-node-wazuh-lab/topology.yaml to have roles [attacker, meteor-bot]")
+	}
 }

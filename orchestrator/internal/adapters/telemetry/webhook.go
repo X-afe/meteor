@@ -280,14 +280,9 @@ func (w *WebhookListener) publishAlerts(ctx context.Context, events []domain.Ale
 	}
 
 	w.mu.RLock()
-	subs := make([]chan domain.AlertEvent, 0, len(w.subscribers))
-	for _, ch := range w.subscribers {
-		subs = append(subs, ch)
-	}
-	hasSubs := len(subs) > 0
-	for _, evt := range events {
-		if hasSubs {
-			for _, ch := range subs {
+	if len(w.subscribers) > 0 {
+		for _, evt := range events {
+			for _, ch := range w.subscribers {
 				select {
 				case ch <- evt:
 				default:
@@ -297,14 +292,19 @@ func (w *WebhookListener) publishAlerts(ctx context.Context, events []domain.Ale
 			case w.alerts <- evt:
 			default:
 			}
-		} else {
-			select {
-			case w.alerts <- evt:
-			case <-ctx.Done():
-				w.mu.RUnlock()
-				return
-			}
 		}
+		w.mu.RUnlock()
+		return
 	}
 	w.mu.RUnlock()
+
+	// Release the read lock before any potentially blocking legacy channel send so
+	// concurrent writers (SubscribeAlerts, SetBearerToken, RegisterAdapter) never stall.
+	for _, evt := range events {
+		select {
+		case w.alerts <- evt:
+		case <-ctx.Done():
+			return
+		}
+	}
 }

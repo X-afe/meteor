@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -114,6 +115,24 @@ func (s *EphemeralServer) ArtifactURL(name string) (string, error) {
 	return s.BaseURL() + "/artifacts/" + name, nil
 }
 
+// Artifact returns the registered metadata for an artifact name.
+func (s *EphemeralServer) Artifact(name string) (Artifact, error) {
+	art, ok := s.artifacts[name]
+	if !ok {
+		return Artifact{}, fmt.Errorf("staging: artifact %q is not registered", name)
+	}
+	return art, nil
+}
+
+// ArtifactSHA256 returns the expected lowercase SHA-256 hex digest for a registered artifact name.
+func (s *EphemeralServer) ArtifactSHA256(name string) (string, error) {
+	art, ok := s.artifacts[name]
+	if !ok {
+		return "", fmt.Errorf("staging: artifact %q is not registered", name)
+	}
+	return strings.ToLower(strings.TrimSpace(art.SHA256)), nil
+}
+
 // Close tears down the ephemeral staging server immediately, forcing socket closure if Shutdown times out.
 func (s *EphemeralServer) Close(ctx context.Context) error {
 	if s == nil || s.httpServer == nil {
@@ -158,15 +177,31 @@ func (s *EphemeralServer) handleArtifact(w http.ResponseWriter, r *http.Request)
 	}
 	defer func() { _ = f.Close() }()
 
-	// Re-verify SHA-256 on serve to prevent serving tampered artifacts.
+	// Re-verify SHA-256 on serve against both registered metadata and manifest.json (if present).
 	hasher := sha256.New()
 	if _, err := io.Copy(hasher, f); err != nil {
 		http.Error(w, "artifact verification failed", http.StatusInternalServerError)
 		return
 	}
-	if !strings.EqualFold(hex.EncodeToString(hasher.Sum(nil)), art.SHA256) {
+	actualSHA := hex.EncodeToString(hasher.Sum(nil))
+	if !strings.EqualFold(actualSHA, art.SHA256) {
 		http.Error(w, "artifact integrity mismatch", http.StatusInternalServerError)
 		return
+	}
+	manifest, hasManifest, err := loadArtifactManifest(filepath.Dir(art.Path))
+	if err != nil {
+		http.Error(w, "artifact manifest verification failed", http.StatusInternalServerError)
+		return
+	}
+	if hasManifest {
+		if err := verifyAgainstManifest(manifest, art.Name, actualSHA); err != nil {
+			http.Error(w, "artifact manifest integrity mismatch", http.StatusInternalServerError)
+			return
+		}
+		if err := verifyAgainstManifest(manifest, art.Name, art.SHA256); err != nil {
+			http.Error(w, "artifact manifest integrity mismatch", http.StatusInternalServerError)
+			return
+		}
 	}
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
 		http.Error(w, "artifact unavailable", http.StatusInternalServerError)

@@ -322,3 +322,46 @@ func TestWebhookListenerAddrReturnsBindErrorImmediately(t *testing.T) {
 		t.Fatalf("Addr waited too long on bind failure: %s", time.Since(start))
 	}
 }
+
+func TestWebhookListenerPublishAlertsDoesNotHoldLockWhileBlocking(t *testing.T) {
+	listener := NewWebhookListener()
+
+	// Fill legacy w.alerts channel completely (capacity 256) with no active subscribers.
+	for i := 0; i < cap(listener.alerts); i++ {
+		listener.alerts <- domain.AlertEvent{AlertID: "fill"}
+	}
+
+	pubCtx, cancelPub := context.WithCancel(context.Background())
+	defer cancelPub()
+
+	pubDone := make(chan struct{})
+	go func() {
+		listener.publishAlerts(pubCtx, []domain.AlertEvent{{AlertID: "blocked-event"}})
+		close(pubDone)
+	}()
+
+	// Give publishAlerts a moment to enter the blocking legacy send.
+	time.Sleep(25 * time.Millisecond)
+
+	// Operations requiring w.mu.Lock() must NOT block while publishAlerts is waiting on w.alerts.
+	lockDone := make(chan struct{})
+	go func() {
+		listener.SetBearerToken("concurrent-token")
+		_, unsub := listener.SubscribeAlerts(context.Background())
+		unsub()
+		close(lockDone)
+	}()
+
+	select {
+	case <-lockDone:
+	case <-time.After(1 * time.Second):
+		t.Fatalf("w.mu.Lock() blocked while publishAlerts was waiting on legacy w.alerts channel")
+	}
+
+	cancelPub()
+	select {
+	case <-pubDone:
+	case <-time.After(1 * time.Second):
+		t.Fatalf("publishAlerts did not exit on context cancel")
+	}
+}
