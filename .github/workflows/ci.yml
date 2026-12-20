@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    env:
+      CGO_ENABLED: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.4"
+          cache-dependency-path: orchestrator/go.sum
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: x86_64-unknown-linux-musl, x86_64-pc-windows-gnu
+      - name: Install cross-compilation & image tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools gcc-mingw-w64-x86-64 qemu-utils
+      - name: Run golangci-lint
+        uses: golangci/golangci-lint-action@v7
+        with:
+          working-directory: orchestrator
+          version: latest
+      - name: Run full lint, unit/E2E tests, and static builds
+        run: make check
+      - name: Cross-compile meteor-bot agents
+        run: make build-agents
+      - name: Verify Hexagonal boundary and CGO=0
+        run: |
+          ! grep -rn "internal/adapters" orchestrator/internal/core --exclude="*_test.go"
+          test -z "$(cd orchestrator && CGO_ENABLED=0 go list -f '{{if .CgoFiles}}{{.ImportPath}}{{end}}' ./...)"

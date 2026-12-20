@@ -6,6 +6,7 @@ help: ## Show available targets
 lint: ## Run Go, Rust, and JSON Schema checks
 	@test -z "$$(gofmt -l orchestrator/)" || (echo "Unformatted Go files:"; gofmt -l orchestrator/; exit 1)
 	cd orchestrator && CGO_ENABLED=0 go vet ./...
+	@if command -v golangci-lint >/dev/null 2>&1; then cd orchestrator && CGO_ENABLED=0 golangci-lint run; fi
 	cd agent && cargo fmt --check
 	cd agent && cargo clippy --all-targets -- -D warnings
 	@for f in schemas/*.json; do python3 -m json.tool "$$f" >/dev/null || exit 1; done

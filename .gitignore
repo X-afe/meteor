@@ -29,5 +29,6 @@ agent/target/
 # Local Range State & Images
 .meteor.db
 .meteor.db-*
+.meteor.key
 *.qcow2
 *.iso
