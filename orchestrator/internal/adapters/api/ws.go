@@ -58,6 +58,7 @@ type wsSubscriber struct {
 // EventHub provides thread-safe non-blocking fan-out of real-time range events to WebSocket subscribers.
 type EventHub struct {
 	mu          sync.RWMutex
+	closed      bool
 	subs        map[*wsSubscriber]struct{}
 	rangeAccess func(ctx context.Context, user *domain.UserRecord, rangeID string) bool
 }
@@ -83,6 +84,11 @@ func (h *EventHub) Subscribe(rangeFilter string, user *domain.UserRecord) (<-cha
 		ch:          make(chan EventFrame, wsSubscriberBuffer),
 	}
 	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		close(sub.ch)
+		return sub.ch, func() {}
+	}
 	h.subs[sub] = struct{}{}
 	h.mu.Unlock()
 
@@ -100,6 +106,24 @@ func (h *EventHub) Subscribe(rangeFilter string, user *domain.UserRecord) (<-cha
 	return sub.ch, cancel
 }
 
+// Close terminates all active subscribers and rejects future subscriptions and publications.
+func (h *EventHub) Close() {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return
+	}
+	h.closed = true
+	for sub := range h.subs {
+		delete(h.subs, sub)
+		close(sub.ch)
+	}
+	h.mu.Unlock()
+}
+
 // Publish fans out frame to all matching subscribers without blocking on slow consumers.
 func (h *EventHub) Publish(frame EventFrame) {
 	if h == nil {
@@ -115,6 +139,10 @@ func (h *EventHub) Publish(frame EventFrame) {
 	}
 
 	h.mu.RLock()
+	if h.closed {
+		h.mu.RUnlock()
+		return
+	}
 	rangeAccess := h.rangeAccess
 	subs := make([]*wsSubscriber, 0, len(h.subs))
 	for sub := range h.subs {
@@ -123,23 +151,33 @@ func (h *EventHub) Publish(frame EventFrame) {
 	h.mu.RUnlock()
 
 	for _, sub := range subs {
-		if sub.rangeFilter != "" && frame.RangeID != "" && sub.rangeFilter != frame.RangeID {
+		if sub.rangeFilter != "" && sub.rangeFilter != frame.RangeID {
 			continue
 		}
-		if sub.user != nil && sub.user.Role != domain.RoleAdmin && sub.rangeFilter == "" && frame.RangeID != "" && rangeAccess != nil {
-			checkCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			allowed := rangeAccess(checkCtx, sub.user, frame.RangeID)
-			cancel()
-			if !allowed {
+		if sub.user != nil && sub.user.Role != domain.RoleAdmin {
+			if frame.RangeID == "" {
 				continue
+			}
+			if sub.rangeFilter == "" {
+				if rangeAccess == nil {
+					continue
+				}
+				checkCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				allowed := rangeAccess(checkCtx, sub.user, frame.RangeID)
+				cancel()
+				if !allowed {
+					continue
+				}
 			}
 		}
 		h.mu.RLock()
-		if _, active := h.subs[sub]; active {
-			select {
-			case sub.ch <- frame:
-			default:
-				// Drop frame for slow subscriber so the hub never stalls.
+		if !h.closed {
+			if _, active := h.subs[sub]; active {
+				select {
+				case sub.ch <- frame:
+				default:
+					// Drop frame for slow subscriber so the hub never stalls.
+				}
 			}
 		}
 		h.mu.RUnlock()
@@ -160,12 +198,12 @@ func (s *Server) wsOriginPatterns() []string {
 	patterns := make([]string, 0, len(s.cfg.CORSAllowedOrigins))
 	for _, raw := range s.cfg.CORSAllowedOrigins {
 		trimmed := strings.TrimSpace(raw)
-		if trimmed == "" || trimmed == "*" {
+		if trimmed == "" || strings.Contains(trimmed, "*") {
 			continue
 		}
-		if u, err := url.Parse(trimmed); err == nil && u.Host != "" {
+		if u, err := url.Parse(trimmed); err == nil && u.Host != "" && !strings.Contains(u.Host, "*") {
 			patterns = append(patterns, u.Host)
-		} else {
+		} else if !strings.Contains(trimmed, "*") {
 			patterns = append(patterns, trimmed)
 		}
 	}

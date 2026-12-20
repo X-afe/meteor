@@ -69,22 +69,23 @@ func (rangeModel) TableName() string {
 }
 
 type mttdRecordModel struct {
-	ID                uint   `gorm:"primaryKey;autoIncrement"`
-	RangeID           string `gorm:"uniqueIndex:idx_mttd_range_task;not null;column:range_id"`
-	TaskID            string `gorm:"uniqueIndex:idx_mttd_range_task;not null;column:task_id"`
-	TargetHost        string `gorm:"not null"`
-	MitreTechniqueID  string `gorm:"not null"`
-	CommandHash       string
-	StartedAt         time.Time `gorm:"not null"`
-	AlertedAt         *time.Time
-	TriagedAt         *time.Time
-	MTTTSec           float64 `gorm:"column:mttt_sec"`
-	TriageAnalyst     string  `gorm:"column:triage_analyst"`
-	TriageNotes       string  `gorm:"type:text;column:triage_notes"`
-	ContainedAt       *time.Time
-	MTTCSec           float64 `gorm:"column:mttc_sec"`
-	ContainmentAction string  `gorm:"type:text;column:containment_action"`
-	SIEMProvider      string  `gorm:"column:siem_provider"`
+	ID                 uint   `gorm:"primaryKey;autoIncrement"`
+	RangeID            string `gorm:"uniqueIndex:idx_mttd_range_task;not null;column:range_id"`
+	TaskID             string `gorm:"uniqueIndex:idx_mttd_range_task;not null;column:task_id"`
+	TargetHost         string `gorm:"not null"`
+	MitreTechniqueID   string `gorm:"not null"`
+	CommandHash        string
+	StartedAt          time.Time `gorm:"not null"`
+	AlertedAt          *time.Time
+	TriagedAt          *time.Time
+	MTTTSec            float64 `gorm:"column:mttt_sec"`
+	TriageAnalyst      string  `gorm:"column:triage_analyst"`
+	TriageNotes        string  `gorm:"type:text;column:triage_notes"`
+	ContainedAt        *time.Time
+	MTTCSec            float64 `gorm:"column:mttc_sec"`
+	ContainmentAnalyst string  `gorm:"column:containment_analyst"`
+	ContainmentAction  string  `gorm:"type:text;column:containment_action"`
+	SIEMProvider       string  `gorm:"column:siem_provider"`
 }
 
 func (mttdRecordModel) TableName() string {
@@ -659,21 +660,22 @@ func (s *gormStore) RecordMTTD(ctx context.Context, record domain.MTTDRecord) er
 
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			row := mttdRecordModel{
-				RangeID:           record.RangeID,
-				TaskID:            record.TaskID,
-				TargetHost:        record.TargetHost,
-				MitreTechniqueID:  record.MitreTechniqueID,
-				CommandHash:       record.CommandHash,
-				StartedAt:         record.StartedAt.UTC(),
-				AlertedAt:         normalizeUTCPtr(record.AlertedAt),
-				TriagedAt:         normalizeUTCPtr(record.TriagedAt),
-				MTTTSec:           record.MTTTSec,
-				TriageAnalyst:     record.TriageAnalyst,
-				TriageNotes:       record.TriageNotes,
-				ContainedAt:       normalizeUTCPtr(record.ContainedAt),
-				MTTCSec:           record.MTTCSec,
-				ContainmentAction: record.ContainmentAction,
-				SIEMProvider:      record.SIEMProvider,
+				RangeID:            record.RangeID,
+				TaskID:             record.TaskID,
+				TargetHost:         record.TargetHost,
+				MitreTechniqueID:   record.MitreTechniqueID,
+				CommandHash:        record.CommandHash,
+				StartedAt:          record.StartedAt.UTC(),
+				AlertedAt:          normalizeUTCPtr(record.AlertedAt),
+				TriagedAt:          normalizeUTCPtr(record.TriagedAt),
+				MTTTSec:            record.MTTTSec,
+				TriageAnalyst:      record.TriageAnalyst,
+				TriageNotes:        record.TriageNotes,
+				ContainedAt:        normalizeUTCPtr(record.ContainedAt),
+				MTTCSec:            record.MTTCSec,
+				ContainmentAnalyst: record.ContainmentAnalyst,
+				ContainmentAction:  record.ContainmentAction,
+				SIEMProvider:       record.SIEMProvider,
 			}
 			if err := tx.Create(&row).Error; err != nil {
 				return fmt.Errorf("state: record mttd for range %q: %w", record.RangeID, err)
@@ -686,7 +688,9 @@ func (s *gormStore) RecordMTTD(ctx context.Context, record domain.MTTDRecord) er
 			"mitre_technique_id": record.MitreTechniqueID,
 			"command_hash":       record.CommandHash,
 			"started_at":         record.StartedAt.UTC(),
-			"alerted_at":         normalizeUTCPtr(record.AlertedAt),
+		}
+		if record.AlertedAt != nil {
+			updates["alerted_at"] = normalizeUTCPtr(record.AlertedAt)
 		}
 		if record.TriagedAt != nil {
 			updates["triaged_at"] = normalizeUTCPtr(record.TriagedAt)
@@ -705,6 +709,9 @@ func (s *gormStore) RecordMTTD(ctx context.Context, record domain.MTTDRecord) er
 		}
 		if record.MTTCSec > 0 {
 			updates["mttc_sec"] = record.MTTCSec
+		}
+		if strings.TrimSpace(record.ContainmentAnalyst) != "" {
+			updates["containment_analyst"] = record.ContainmentAnalyst
 		}
 		if strings.TrimSpace(record.ContainmentAction) != "" {
 			updates["containment_action"] = record.ContainmentAction
@@ -849,19 +856,17 @@ func (s *gormStore) RecordContainment(
 		}
 
 		updates := map[string]any{
-			"contained_at":       &ts,
-			"mttc_sec":           mttcSec,
-			"containment_action": action,
-		}
-		if analyst != "" && strings.TrimSpace(row.TriageAnalyst) == "" {
-			updates["triage_analyst"] = analyst
-			row.TriageAnalyst = analyst
+			"contained_at":        &ts,
+			"mttc_sec":            mttcSec,
+			"containment_analyst": analyst,
+			"containment_action":  action,
 		}
 		if err := tx.Model(&row).Updates(updates).Error; err != nil {
 			return fmt.Errorf("state: record containment for %s/%s: %w", rangeID, taskID, err)
 		}
 		row.ContainedAt = &ts
 		row.MTTCSec = mttcSec
+		row.ContainmentAnalyst = analyst
 		row.ContainmentAction = action
 		updated = decodeMTTDModel(row)
 		return nil
@@ -1084,21 +1089,22 @@ func decodeRangeModel(row rangeModel) (ports.RangeState, error) {
 
 func decodeMTTDModel(row mttdRecordModel) domain.MTTDRecord {
 	return domain.MTTDRecord{
-		RangeID:           row.RangeID,
-		TaskID:            row.TaskID,
-		TargetHost:        row.TargetHost,
-		MitreTechniqueID:  row.MitreTechniqueID,
-		CommandHash:       row.CommandHash,
-		StartedAt:         row.StartedAt.UTC(),
-		AlertedAt:         normalizeUTCPtr(row.AlertedAt),
-		TriagedAt:         normalizeUTCPtr(row.TriagedAt),
-		MTTTSec:           row.MTTTSec,
-		TriageAnalyst:     row.TriageAnalyst,
-		TriageNotes:       row.TriageNotes,
-		ContainedAt:       normalizeUTCPtr(row.ContainedAt),
-		MTTCSec:           row.MTTCSec,
-		ContainmentAction: row.ContainmentAction,
-		SIEMProvider:      row.SIEMProvider,
+		RangeID:            row.RangeID,
+		TaskID:             row.TaskID,
+		TargetHost:         row.TargetHost,
+		MitreTechniqueID:   row.MitreTechniqueID,
+		CommandHash:        row.CommandHash,
+		StartedAt:          row.StartedAt.UTC(),
+		AlertedAt:          normalizeUTCPtr(row.AlertedAt),
+		TriagedAt:          normalizeUTCPtr(row.TriagedAt),
+		MTTTSec:            row.MTTTSec,
+		TriageAnalyst:      row.TriageAnalyst,
+		TriageNotes:        row.TriageNotes,
+		ContainedAt:        normalizeUTCPtr(row.ContainedAt),
+		MTTCSec:            row.MTTCSec,
+		ContainmentAnalyst: row.ContainmentAnalyst,
+		ContainmentAction:  row.ContainmentAction,
+		SIEMProvider:       row.SIEMProvider,
 	}
 }
 

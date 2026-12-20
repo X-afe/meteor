@@ -148,21 +148,22 @@ type AlertEvent struct {
 
 // MTTDRecord stores correlated attack-to-alert, triage, and containment timing.
 type MTTDRecord struct {
-	RangeID           string     `json:"range_id"`
-	TaskID            string     `json:"task_id"`
-	TargetHost        string     `json:"target_host"`
-	MitreTechniqueID  string     `json:"mitre_technique_id"`
-	CommandHash       string     `json:"command_hash,omitempty"`
-	StartedAt         time.Time  `json:"started_at"`
-	AlertedAt         *time.Time `json:"alerted_at,omitempty"`
-	TriagedAt         *time.Time `json:"triaged_at,omitempty"`
-	MTTTSec           float64    `json:"mttt_sec,omitempty"`
-	TriageAnalyst     string     `json:"triage_analyst,omitempty"`
-	TriageNotes       string     `json:"triage_notes,omitempty"`
-	ContainedAt       *time.Time `json:"contained_at,omitempty"`
-	MTTCSec           float64    `json:"mttc_sec,omitempty"`
-	ContainmentAction string     `json:"containment_action,omitempty"`
-	SIEMProvider      string     `json:"siem_provider,omitempty"`
+	RangeID            string     `json:"range_id"`
+	TaskID             string     `json:"task_id"`
+	TargetHost         string     `json:"target_host"`
+	MitreTechniqueID   string     `json:"mitre_technique_id"`
+	CommandHash        string     `json:"command_hash,omitempty"`
+	StartedAt          time.Time  `json:"started_at"`
+	AlertedAt          *time.Time `json:"alerted_at,omitempty"`
+	TriagedAt          *time.Time `json:"triaged_at,omitempty"`
+	MTTTSec            float64    `json:"mttt_sec,omitempty"`
+	TriageAnalyst      string     `json:"triage_analyst,omitempty"`
+	TriageNotes        string     `json:"triage_notes,omitempty"`
+	ContainedAt        *time.Time `json:"contained_at,omitempty"`
+	MTTCSec            float64    `json:"mttc_sec,omitempty"`
+	ContainmentAnalyst string     `json:"containment_analyst,omitempty"`
+	ContainmentAction  string     `json:"containment_action,omitempty"`
+	SIEMProvider       string     `json:"siem_provider,omitempty"`
 }
 
 // TimeToAlert returns the duration between attack execution start and SIEM alert.

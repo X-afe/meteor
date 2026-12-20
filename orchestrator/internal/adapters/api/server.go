@@ -188,8 +188,11 @@ func (s *Server) Addr() string {
 	return s.cfg.ListenAddr
 }
 
-// Shutdown gracefully drains active HTTP requests and closes the listener.
+// Shutdown gracefully closes active WebSocket streams, drains HTTP requests, and closes the listener.
 func (s *Server) Shutdown(ctx context.Context) error {
+	if s.hub != nil {
+		s.hub.Close()
+	}
 	s.srvMu.Lock()
 	srv := s.httpServer
 	s.srvMu.Unlock()
@@ -243,8 +246,8 @@ func (s *Server) securityAndCORSMiddleware(next http.Handler) http.Handler {
 	allowed := make(map[string]struct{}, len(s.cfg.CORSAllowedOrigins))
 	for _, origin := range s.cfg.CORSAllowedOrigins {
 		norm := strings.TrimRight(strings.TrimSpace(origin), "/")
-		// Refuse wildcard origins so Bearer credentials are never exposed cross-origin.
-		if norm == "" || norm == "*" {
+		// Refuse any wildcard origin pattern so Bearer credentials are never exposed broadly cross-origin.
+		if norm == "" || strings.Contains(norm, "*") {
 			continue
 		}
 		allowed[norm] = struct{}{}
@@ -281,7 +284,6 @@ func newSPAHandler(webDir string) http.Handler {
 	if err != nil {
 		absRoot = filepath.Clean(webDir)
 	}
-	fileServer := http.FileServer(http.Dir(absRoot))
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/api/") || strings.HasPrefix(r.URL.Path, "/ws/") {
@@ -292,33 +294,62 @@ func newSPAHandler(webDir string) http.Handler {
 			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
 			return
 		}
-
-		cleanURLPath := path.Clean("/" + r.URL.Path)
-		relPath := strings.TrimPrefix(cleanURLPath, "/")
-		candidate := filepath.Join(absRoot, filepath.FromSlash(relPath))
-		if !isWithinDir(absRoot, candidate) {
+		if hasDotDotSegment(r.URL.Path) {
 			writeJSONError(w, http.StatusForbidden, "invalid asset path")
 			return
 		}
 
-		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
-			fileServer.ServeHTTP(w, r)
+		root, err := os.OpenRoot(absRoot)
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "dashboard directory unavailable")
 			return
 		}
+		defer func() { _ = root.Close() }()
 
-		indexPath := filepath.Join(absRoot, "index.html")
-		if _, err := os.Stat(indexPath); err != nil {
+		cleanURLPath := path.Clean("/" + r.URL.Path)
+		relPath := strings.TrimPrefix(cleanURLPath, "/")
+
+		if relPath != "" && relPath != "." {
+			f, openErr := root.Open(relPath)
+			if openErr == nil {
+				info, statErr := f.Stat()
+				if statErr == nil && !info.IsDir() {
+					http.ServeContent(w, r, info.Name(), info.ModTime(), f)
+					_ = f.Close()
+					return
+				}
+				_ = f.Close()
+			} else if !errors.Is(openErr, os.ErrNotExist) {
+				// Reject symlink escapes or unreadable paths rather than falling back to index.html.
+				writeJSONError(w, http.StatusForbidden, "invalid asset path")
+				return
+			}
+		}
+
+		idx, err := root.Open("index.html")
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				writeJSONError(w, http.StatusNotFound, "dashboard index.html not found")
+				return
+			}
+			writeJSONError(w, http.StatusForbidden, "dashboard index.html unavailable")
+			return
+		}
+		defer func() { _ = idx.Close() }()
+		info, err := idx.Stat()
+		if err != nil || info.IsDir() {
 			writeJSONError(w, http.StatusNotFound, "dashboard index.html not found")
 			return
 		}
-		http.ServeFile(w, r, indexPath)
+		http.ServeContent(w, r, "index.html", info.ModTime(), idx)
 	})
 }
 
-func isWithinDir(root, target string) bool {
-	rel, err := filepath.Rel(root, target)
-	if err != nil {
-		return false
+func hasDotDotSegment(rawPath string) bool {
+	for _, seg := range strings.Split(strings.ReplaceAll(rawPath, "\\", "/"), "/") {
+		if seg == ".." {
+			return true
+		}
 	}
-	return rel == "." || (!strings.HasPrefix(rel, ".."+string(filepath.Separator)) && rel != "..")
+	return false
 }

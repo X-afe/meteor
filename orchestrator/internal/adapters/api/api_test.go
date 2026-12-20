@@ -693,6 +693,171 @@ func TestStaticSPADashboardAndTLS13Server(t *testing.T) {
 	if api404Resp.StatusCode != http.StatusNotFound || strings.Contains(string(api404Body), "METEOR-SPA") {
 		t.Fatalf("expected JSON 404 for unknown API route, got %d %q", api404Resp.StatusCode, string(api404Body))
 	}
+
+	// 5. Symlink escape inside webDir must be rejected (403) and never leak outside files.
+	outsideDir := t.TempDir()
+	outsideFile := filepath.Join(outsideDir, "secret.txt")
+	if err := os.WriteFile(outsideFile, []byte("TOP_SECRET_OUTSIDE"), 0o600); err != nil {
+		t.Fatalf("write outside file: %v", err)
+	}
+	if err := os.Symlink(outsideFile, filepath.Join(webDir, "leak.txt")); err != nil {
+		t.Fatalf("create symlink: %v", err)
+	}
+	leakResp, err := client.Get(baseURL + "/leak.txt")
+	if err != nil {
+		t.Fatalf("GET /leak.txt: %v", err)
+	}
+	leakBody, _ := io.ReadAll(leakResp.Body)
+	_ = leakResp.Body.Close()
+	if leakResp.StatusCode != http.StatusForbidden || strings.Contains(string(leakBody), "TOP_SECRET_OUTSIDE") {
+		t.Fatalf("expected 403 rejecting symlink escape, got status=%d body=%q", leakResp.StatusCode, string(leakBody))
+	}
+}
+
+func TestSecurityHardeningTokenRolesWildcardOriginsWSEmptyRangeAndShutdown(t *testing.T) {
+	store, err := state.OpenSQLite(":memory:")
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	ctx := context.Background()
+	adminToken := "mtr_hardening_admin_tok"
+	adminUser, err := BootstrapAdmin(ctx, store, "admin", adminToken)
+	if err != nil {
+		t.Fatalf("BootstrapAdmin: %v", err)
+	}
+
+	// Seed a viewer user and a disabled user.
+	viewerUser := &domain.UserRecord{Username: "viewer-only", Role: domain.RoleViewer}
+	if err := store.UpsertUser(ctx, viewerUser); err != nil {
+		t.Fatalf("UpsertUser(viewer): %v", err)
+	}
+	disabledUser := &domain.UserRecord{Username: "disabled-op", Role: domain.RoleOperator, Disabled: true}
+	if err := store.UpsertUser(ctx, disabledUser); err != nil {
+		t.Fatalf("UpsertUser(disabled): %v", err)
+	}
+
+	srv, err := NewServer(store, Config{
+		ListenAddr:         "127.0.0.1:0",
+		AuthRequired:       true,
+		CORSAllowedOrigins: []string{"https://*", "https://*.example.com", "https://trusted.meteor.local"},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	h := srv.Handler()
+
+	// 1. Minting a token with role exceeding user's role must fail with 400.
+	if rec := doJSONReq(t, h, http.MethodPost, "/api/v1/auth/tokens", adminToken, map[string]any{
+		"username": "viewer-only",
+		"role":     "operator",
+	}); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when requested token role exceeds user role, got %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 2. Minting a token for a disabled user must fail with 409.
+	if rec := doJSONReq(t, h, http.MethodPost, "/api/v1/auth/tokens", adminToken, map[string]any{
+		"username": "disabled-op",
+		"role":     "viewer",
+	}); rec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 when minting token for disabled user, got %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Valid viewer token for viewer-only succeeds.
+	vTokRec := doJSONReq(t, h, http.MethodPost, "/api/v1/auth/tokens", adminToken, map[string]any{
+		"username": "viewer-only",
+		"role":     "viewer",
+	})
+	if vTokRec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 for valid viewer token, got %d body=%s", vTokRec.Code, vTokRec.Body.String())
+	}
+	var vTok struct {
+		Token string `json:"token"`
+	}
+	_ = json.Unmarshal(vTokRec.Body.Bytes(), &vTok)
+
+	// 3. Wildcard origins (https://*, https://*.example.com) must be ignored in both CORS and WS patterns.
+	for _, pat := range srv.wsOriginPatterns() {
+		if strings.Contains(pat, "*") {
+			t.Fatalf("wsOriginPatterns must not include wildcard pattern %q", pat)
+		}
+	}
+	wildReq := httptest.NewRequest(http.MethodOptions, "/api/v1/ranges", nil)
+	wildReq.Header.Set("Origin", "https://sub.example.com")
+	wildRec := httptest.NewRecorder()
+	h.ServeHTTP(wildRec, wildReq)
+	if wildRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for wildcard-pattern origin, got %d", wildRec.Code)
+	}
+
+	// 4. Empty RangeID WS frames must NOT leak to range-filtered or non-admin subscribers,
+	//    and Server.Shutdown() must cleanly close active WebSocket connections.
+	if err := store.SaveRange(ctx, ports.RangeState{
+		RangeID:  "viewer-range",
+		Name:     "viewer-lab",
+		Status:   "running",
+		OwnerID:  viewerUser.ID,
+		Topology: sampleAPITopology("viewer-lab"),
+	}); err != nil {
+		t.Fatalf("SaveRange(viewer-range): %v", err)
+	}
+	if err := store.SaveRange(ctx, ports.RangeState{
+		RangeID:  "admin-range",
+		Name:     "admin-lab",
+		Status:   "running",
+		OwnerID:  adminUser.ID,
+		Topology: sampleAPITopology("admin-lab"),
+	}); err != nil {
+		t.Fatalf("SaveRange(admin-range): %v", err)
+	}
+
+	if err := srv.Start(ctx); err != nil {
+		t.Fatalf("srv.Start: %v", err)
+	}
+	wsURL := "ws://" + srv.Addr() + "/ws/events"
+
+	dialCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	conn, _, err := websocket.Dial(dialCtx, wsURL+"?token="+vTok.Token, nil)
+	if err != nil {
+		t.Fatalf("viewer websocket.Dial: %v", err)
+	}
+	defer func() { _ = conn.CloseNow() }()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for srv.Hub().SubscriberCount() < 1 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Publish unscoped empty-RangeID frame and admin-only frame (both MUST be skipped), then viewer's frame.
+	srv.Hub().Publish(EventFrame{Type: EventRangeUpdated, RangeID: "", Payload: map[string]any{"secret": "global"}})
+	srv.Hub().Publish(EventFrame{Type: EventRangeUpdated, RangeID: "admin-range", Payload: map[string]any{"secret": "admin"}})
+	srv.Hub().Publish(EventFrame{Type: EventRangeUpdated, RangeID: "viewer-range", Payload: map[string]any{"ok": true}})
+
+	var gotFrame EventFrame
+	readCtx, readCancel := context.WithTimeout(ctx, 3*time.Second)
+	err = wsjson.Read(readCtx, conn, &gotFrame)
+	readCancel()
+	if err != nil {
+		t.Fatalf("wsjson.Read viewer frame: %v", err)
+	}
+	if gotFrame.RangeID != "viewer-range" {
+		t.Fatalf("non-admin subscriber received unauthorized frame: %+v", gotFrame)
+	}
+
+	// Shutdown must close active WS connections promptly via EventHub.Close().
+	shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer shutCancel()
+	if err := srv.Shutdown(shutCtx); err != nil {
+		t.Fatalf("srv.Shutdown: %v", err)
+	}
+	postShutCtx, postShutCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer postShutCancel()
+	var afterClose EventFrame
+	if err := wsjson.Read(postShutCtx, conn, &afterClose); err == nil {
+		t.Fatalf("expected WS connection to close on Server.Shutdown, got frame %+v", afterClose)
+	}
 }
 
 func generateSelfSignedCertFiles(t *testing.T, dir string) (certPath, keyPath string, pool *x509.CertPool) {

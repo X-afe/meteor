@@ -202,6 +202,15 @@ func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("create user failed: %v", err))
 			return
 		}
+	} else {
+		if targetUser.Disabled {
+			writeJSONError(w, http.StatusConflict, fmt.Sprintf("cannot create token for disabled user %q", targetUser.Username))
+			return
+		}
+		if roleRank(role) > roleRank(targetUser.Role) {
+			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("requested token role %q exceeds user %q role %q", role, targetUser.Username, targetUser.Role))
+			return
+		}
 	}
 
 	plaintext, tokenHash, err := GenerateToken()

@@ -101,7 +101,12 @@ func ParsePostgresDSN(dsn string) (PostgresDSNInfo, error) {
 	if strings.HasPrefix(lower, "postgres://") || strings.HasPrefix(lower, "postgresql://") {
 		u, err := url.Parse(trimmed)
 		if err != nil {
-			return PostgresDSNInfo{}, fmt.Errorf("state: invalid postgres DSN URL: %w", err)
+			// Never embed raw DSN text (which may contain credentials) in returned errors.
+			var urlErr *url.Error
+			if errors.As(err, &urlErr) && urlErr.Err != nil {
+				return PostgresDSNInfo{}, fmt.Errorf("state: invalid postgres DSN URL: %s", urlErr.Err.Error())
+			}
+			return PostgresDSNInfo{}, fmt.Errorf("state: invalid postgres DSN URL")
 		}
 		if u.Hostname() == "" {
 			return PostgresDSNInfo{}, fmt.Errorf("state: postgres DSN URL must include a host")

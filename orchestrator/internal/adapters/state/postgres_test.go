@@ -217,8 +217,30 @@ func runStatePortComplianceSuite(t *testing.T, ctx context.Context, store ports.
 	if contained.ContainedAt == nil || !contained.ContainedAt.Equal(containedAt) {
 		t.Fatalf("unexpected ContainedAt: %+v", contained)
 	}
-	if contained.MTTCSec != 90.0 || contained.ContainmentAction != "isolated VLAN port" {
+	if contained.MTTCSec != 90.0 || contained.ContainmentAction != "isolated VLAN port" || contained.ContainmentAnalyst != "ir-lead" {
 		t.Fatalf("unexpected containment fields: %+v", contained)
+	}
+	if contained.TriageAnalyst != "soc-analyst-1" {
+		t.Fatalf("expected TriageAnalyst preserved independently from ContainmentAnalyst, got %q", contained.TriageAnalyst)
+	}
+
+	// Re-calling RecordMTTD with AlertedAt == nil must not wipe existing AlertedAt.
+	if err := store.RecordMTTD(ctx, domain.MTTDRecord{
+		RangeID:          "range-alice",
+		TaskID:           "step-t1082",
+		TargetHost:       "10.250.0.10",
+		MitreTechniqueID: "T1082",
+		CommandHash:      "sha256:cmd1",
+		StartedAt:        t0,
+	}); err != nil {
+		t.Fatalf("RecordMTTD(nil AlertedAt upsert): %v", err)
+	}
+	afterReUpsert, err := store.ListMTTD(ctx, "range-alice")
+	if err != nil || len(afterReUpsert) != 1 || afterReUpsert[0].AlertedAt == nil || !afterReUpsert[0].AlertedAt.Equal(alertedAt) {
+		t.Fatalf("expected existing AlertedAt preserved on RecordMTTD upsert with nil AlertedAt, got %+v err=%v", afterReUpsert, err)
+	}
+	if afterReUpsert[0].ContainmentAnalyst != "ir-lead" || afterReUpsert[0].TriageAnalyst != "soc-analyst-1" {
+		t.Fatalf("expected triage/containment analysts preserved, got %+v", afterReUpsert[0])
 	}
 
 	// Missing record must return ErrNotFound.
@@ -347,9 +369,14 @@ func TestOpenStoreFactoryAndPostgresKeyResolution(t *testing.T) {
 		t.Fatalf("expected error for empty DSN")
 	}
 
-	// 3. OpenPostgres rejects malformed DSN before dialing.
+	// 3. OpenPostgres rejects malformed DSN before dialing and never leaks plaintext passwords.
 	if _, err := OpenPostgres("postgres://localhost/", PostgresOptions{}); err == nil {
 		t.Fatalf("expected error for postgres DSN without dbname")
+	}
+	if _, err := ParsePostgresDSN("postgres://meteor:SuperSecretPass99!@bad host/meteor"); err == nil {
+		t.Fatalf("expected error for malformed postgres DSN URL")
+	} else if strings.Contains(err.Error(), "SuperSecretPass99!") {
+		t.Fatalf("malformed DSN error leaked plaintext password: %q", err.Error())
 	}
 
 	// 4. resolvePostgresSecretsKey supports explicit key, key file, and METEOR_STATE_KEY env var.
