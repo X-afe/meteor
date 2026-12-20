@@ -5,27 +5,24 @@ package ports
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/X-afe/meteor/orchestrator/internal/core/domain"
 )
 
-// ErrNotFound is returned when a requested range record does not exist in StatePort.
+// ErrNotFound is returned when a requested record does not exist in StatePort.
 var ErrNotFound = errors.New("state: record not found")
 
-// RangeState captures persisted metadata for a deployed simulation range.
-type RangeState struct {
-	RangeID  string
-	Name     string
-	Status   string
-	Topology domain.Topology
-	Handles  []domain.VMHandle
-}
+// RangeState is an alias for domain.RangeRecord preserving backward compatibility.
+type RangeState = domain.RangeRecord
 
-// StatePort persists active topologies, VM inventory, secrets, execution logs, heartbeats, and MTTD scorecards.
+// StatePort persists active topologies, VM inventory, secrets, execution logs, heartbeats,
+// Purple Team MTTD/MTTT/MTTC scorecards, and multi-user RBAC accounts and API tokens.
 type StatePort interface {
 	SaveRange(ctx context.Context, state RangeState) error
 	GetRange(ctx context.Context, rangeID string) (RangeState, error)
 	ListRanges(ctx context.Context) ([]RangeState, error)
+	ListRangesByOwner(ctx context.Context, ownerID string) ([]domain.RangeRecord, error)
 	DeleteRange(ctx context.Context, rangeID string) error
 	SaveRangeSecrets(ctx context.Context, secrets domain.RangeSecrets) error
 	GetRangeSecrets(ctx context.Context, rangeID string) (domain.RangeSecrets, error)
@@ -35,4 +32,10 @@ type StatePort interface {
 	ListAgentHeartbeats(ctx context.Context, rangeID string, limit int) ([]domain.AgentHeartbeat, error)
 	RecordMTTD(ctx context.Context, record domain.MTTDRecord) error
 	ListMTTD(ctx context.Context, rangeID string) ([]domain.MTTDRecord, error)
+	RecordTriage(ctx context.Context, rangeID, taskID, analyst, notes string, triagedAt time.Time) (*domain.MTTDRecord, error)
+	RecordContainment(ctx context.Context, rangeID, taskID, analyst, action string, containedAt time.Time) (*domain.MTTDRecord, error)
+	UpsertUser(ctx context.Context, user *domain.UserRecord) error
+	GetUserByUsername(ctx context.Context, username string) (*domain.UserRecord, error)
+	CreateAPIToken(ctx context.Context, rec *domain.APITokenRecord) error
+	ValidateAPIToken(ctx context.Context, tokenHash string) (*domain.UserRecord, *domain.APITokenRecord, error)
 }

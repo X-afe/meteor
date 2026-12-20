@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/X-afe/meteor/orchestrator/internal/core/domain"
 	"github.com/X-afe/meteor/orchestrator/internal/core/ports"
@@ -190,6 +191,40 @@ func (s *fakeState) RecordAgentHeartbeat(_ context.Context, _ domain.AgentHeartb
 
 func (s *fakeState) ListAgentHeartbeats(_ context.Context, _ string, _ int) ([]domain.AgentHeartbeat, error) {
 	return nil, nil
+}
+
+func (s *fakeState) ListRangesByOwner(_ context.Context, ownerID string) ([]domain.RangeRecord, error) {
+	out := make([]domain.RangeRecord, 0)
+	for _, r := range s.ranges {
+		if r.OwnerID == ownerID {
+			out = append(out, r)
+		}
+	}
+	return out, nil
+}
+
+func (s *fakeState) RecordTriage(_ context.Context, _, _, _, _ string, _ time.Time) (*domain.MTTDRecord, error) {
+	return nil, ports.ErrNotFound
+}
+
+func (s *fakeState) RecordContainment(_ context.Context, _, _, _, _ string, _ time.Time) (*domain.MTTDRecord, error) {
+	return nil, ports.ErrNotFound
+}
+
+func (s *fakeState) UpsertUser(_ context.Context, _ *domain.UserRecord) error {
+	return nil
+}
+
+func (s *fakeState) GetUserByUsername(_ context.Context, _ string) (*domain.UserRecord, error) {
+	return nil, ports.ErrNotFound
+}
+
+func (s *fakeState) CreateAPIToken(_ context.Context, _ *domain.APITokenRecord) error {
+	return nil
+}
+
+func (s *fakeState) ValidateAPIToken(_ context.Context, _ string) (*domain.UserRecord, *domain.APITokenRecord, error) {
+	return nil, nil, ports.ErrNotFound
 }
 
 type fakeAssets struct {

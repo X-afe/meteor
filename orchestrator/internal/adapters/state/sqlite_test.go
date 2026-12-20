@@ -576,3 +576,14 @@ func TestSQLiteStoreRefusesFallbackKeyOnExistingKeyringDB(t *testing.T) {
 		t.Fatalf("expected original secret intact, got=%+v err=%v", got, err)
 	}
 }
+
+func TestSQLiteStorePurpleTeamTriageContainmentAndOwnerIsolation(t *testing.T) {
+	store, err := OpenSQLite(":memory:")
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	ctx := context.Background()
+	runStatePortComplianceSuite(t, ctx, store)
+}

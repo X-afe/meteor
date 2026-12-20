@@ -8,7 +8,9 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -33,15 +35,25 @@ const secretEncPrefix = "enc:v1:"
 
 // SQLiteStore implements ports.StatePort using GORM and a pure-Go SQLite driver.
 type SQLiteStore struct {
+	*gormStore
 	db     *gorm.DB
 	path   string
 	encKey []byte
+}
+
+// gormStore holds dialect-neutral GORM persistence shared by SQLiteStore and PostgresStore.
+type gormStore struct {
+	db         *gorm.DB
+	encKey     []byte
+	mode       string
+	afterWrite func() error
 }
 
 type rangeModel struct {
 	RangeID         string `gorm:"primaryKey;column:range_id"`
 	Name            string `gorm:"not null"`
 	Status          string `gorm:"not null"`
+	OwnerID         string `gorm:"index;column:owner_id"`
 	TopologyJSON    string `gorm:"type:text;not null"`
 	HandlesJSON     string `gorm:"type:text;not null"`
 	CreatedAt       time.Time
@@ -57,16 +69,22 @@ func (rangeModel) TableName() string {
 }
 
 type mttdRecordModel struct {
-	ID               uint   `gorm:"primaryKey;autoIncrement"`
-	RangeID          string `gorm:"uniqueIndex:idx_mttd_range_task;not null;column:range_id"`
-	TaskID           string `gorm:"uniqueIndex:idx_mttd_range_task;not null;column:task_id"`
-	TargetHost       string `gorm:"not null"`
-	MitreTechniqueID string `gorm:"not null"`
-	CommandHash      string
-	StartedAt        time.Time `gorm:"not null"`
-	AlertedAt        *time.Time
-	TriagedAt        *time.Time
-	ContainedAt      *time.Time
+	ID                uint   `gorm:"primaryKey;autoIncrement"`
+	RangeID           string `gorm:"uniqueIndex:idx_mttd_range_task;not null;column:range_id"`
+	TaskID            string `gorm:"uniqueIndex:idx_mttd_range_task;not null;column:task_id"`
+	TargetHost        string `gorm:"not null"`
+	MitreTechniqueID  string `gorm:"not null"`
+	CommandHash       string
+	StartedAt         time.Time `gorm:"not null"`
+	AlertedAt         *time.Time
+	TriagedAt         *time.Time
+	MTTTSec           float64 `gorm:"column:mttt_sec"`
+	TriageAnalyst     string  `gorm:"column:triage_analyst"`
+	TriageNotes       string  `gorm:"type:text;column:triage_notes"`
+	ContainedAt       *time.Time
+	MTTCSec           float64 `gorm:"column:mttc_sec"`
+	ContainmentAction string  `gorm:"type:text;column:containment_action"`
+	SIEMProvider      string  `gorm:"column:siem_provider"`
 }
 
 func (mttdRecordModel) TableName() string {
@@ -75,12 +93,12 @@ func (mttdRecordModel) TableName() string {
 
 type rangeSecretsModel struct {
 	RangeID              string `gorm:"primaryKey;column:range_id"`
-	CACertPEM            []byte `gorm:"type:blob"`
-	CAKeyPEM             []byte `gorm:"type:blob"`
-	ServerCertPEM        []byte `gorm:"type:blob"`
-	ServerKeyPEM         []byte `gorm:"type:blob"`
+	CACertPEM            []byte
+	CAKeyPEM             []byte
+	ServerCertPEM        []byte
+	ServerKeyPEM         []byte
 	WebhookToken         string `gorm:"type:text"`
-	SSHPrivateKeyPEM     []byte `gorm:"type:blob"`
+	SSHPrivateKeyPEM     []byte
 	SSHPublicKey         string `gorm:"type:text"`
 	WindowsAdminPassword string `gorm:"type:text"`
 	UpdatedAt            time.Time
@@ -119,8 +137,55 @@ func (agentHeartbeatModel) TableName() string {
 	return "agent_heartbeats"
 }
 
+type userModel struct {
+	ID        string `gorm:"primaryKey;column:id"`
+	Username  string `gorm:"uniqueIndex;not null;column:username"`
+	Role      string `gorm:"not null;column:role"`
+	Disabled  bool   `gorm:"not null;default:false;column:disabled"`
+	CreatedAt time.Time
+	UpdatedAt time.Time
+	Tokens    []apiTokenModel `gorm:"foreignKey:UserID;references:ID;constraint:OnDelete:CASCADE"`
+}
+
+func (userModel) TableName() string {
+	return "users"
+}
+
+type apiTokenModel struct {
+	ID         string `gorm:"primaryKey;column:id"`
+	UserID     string `gorm:"index;not null;column:user_id"`
+	Label      string `gorm:"column:label"`
+	TokenHash  string `gorm:"uniqueIndex;not null;column:token_hash"`
+	Role       string `gorm:"not null;column:role"`
+	ExpiresAt  *time.Time
+	RevokedAt  *time.Time
+	LastUsedAt *time.Time
+	CreatedAt  time.Time
+}
+
+func (apiTokenModel) TableName() string {
+	return "api_tokens"
+}
+
+func autoMigrateAll(db *gorm.DB) error {
+	return db.AutoMigrate(
+		&rangeModel{},
+		&mttdRecordModel{},
+		&rangeSecretsModel{},
+		&executionLogModel{},
+		&agentHeartbeatModel{},
+		&userModel{},
+		&apiTokenModel{},
+	)
+}
+
 // OpenSQLite opens or creates a pure-Go SQLite state database at path and applies schema migrations.
 func OpenSQLite(path string) (*SQLiteStore, error) {
+	return OpenSQLiteWithKeyPath(path, "")
+}
+
+// OpenSQLiteWithKeyPath opens a pure-Go SQLite state database using an optional explicit 32-byte key file path.
+func OpenSQLiteWithKeyPath(path, keyPath string) (*SQLiteStore, error) {
 	if strings.TrimSpace(path) == "" {
 		return nil, fmt.Errorf("state: sqlite path must not be empty")
 	}
@@ -163,7 +228,7 @@ func OpenSQLite(path string) (*SQLiteStore, error) {
 		}
 	}
 
-	if err := db.AutoMigrate(&rangeModel{}, &mttdRecordModel{}, &rangeSecretsModel{}, &executionLogModel{}, &agentHeartbeatModel{}); err != nil {
+	if err := autoMigrateAll(db); err != nil {
 		_ = sqlDB.Close()
 		return nil, fmt.Errorf("state: auto-migrate schema: %w", err)
 	}
@@ -174,17 +239,37 @@ func OpenSQLite(path string) (*SQLiteStore, error) {
 		}
 	}
 
-	encKey, err := loadOrCreateSecretsKey(db, path, isMemory)
+	var encKey []byte
+	if strings.TrimSpace(keyPath) != "" {
+		encKey, err = loadOrCreateExplicitKeyFile(keyPath)
+	} else {
+		encKey, err = loadOrCreateSecretsKey(db, path, isMemory)
+	}
 	if err != nil {
 		_ = sqlDB.Close()
 		return nil, err
 	}
 
-	return &SQLiteStore{
+	gs := &gormStore{
 		db:     db,
-		path:   path,
 		encKey: encKey,
+		mode:   "sqlite",
+		afterWrite: func() error {
+			return hardenSQLiteFileModes(path)
+		},
+	}
+
+	return &SQLiteStore{
+		gormStore: gs,
+		db:        db,
+		path:      path,
+		encKey:    encKey,
 	}, nil
+}
+
+// Mode returns the storage backend mode identifier ("sqlite").
+func (s *SQLiteStore) Mode() string {
+	return "sqlite"
 }
 
 // Close closes the underlying SQLite database connection.
@@ -199,8 +284,15 @@ func (s *SQLiteStore) Close() error {
 	return sqlDB.Close()
 }
 
-// SaveRange creates or updates persisted range metadata, topology, and VM handles.
-func (s *SQLiteStore) SaveRange(ctx context.Context, state ports.RangeState) error {
+func (s *gormStore) postWrite() error {
+	if s.afterWrite != nil {
+		return s.afterWrite()
+	}
+	return nil
+}
+
+// SaveRange creates or updates persisted range metadata, owner, topology, and VM handles.
+func (s *gormStore) SaveRange(ctx context.Context, state ports.RangeState) error {
 	if strings.TrimSpace(state.RangeID) == "" {
 		return fmt.Errorf("state: range_id must not be empty")
 	}
@@ -223,6 +315,7 @@ func (s *SQLiteStore) SaveRange(ctx context.Context, state ports.RangeState) err
 		RangeID:      state.RangeID,
 		Name:         state.Name,
 		Status:       state.Status,
+		OwnerID:      strings.TrimSpace(state.OwnerID),
 		TopologyJSON: string(topoBytes),
 		HandlesJSON:  string(handlesBytes),
 	}
@@ -233,6 +326,7 @@ func (s *SQLiteStore) SaveRange(ctx context.Context, state ports.RangeState) err
 			DoUpdates: clause.AssignmentColumns([]string{
 				"name",
 				"status",
+				"owner_id",
 				"topology_json",
 				"handles_json",
 				"updated_at",
@@ -242,11 +336,11 @@ func (s *SQLiteStore) SaveRange(ctx context.Context, state ports.RangeState) err
 	if err != nil {
 		return fmt.Errorf("state: save range %q: %w", state.RangeID, err)
 	}
-	return hardenSQLiteFileModes(s.path)
+	return s.postWrite()
 }
 
 // GetRange retrieves a deployed range record by rangeID.
-func (s *SQLiteStore) GetRange(ctx context.Context, rangeID string) (ports.RangeState, error) {
+func (s *gormStore) GetRange(ctx context.Context, rangeID string) (ports.RangeState, error) {
 	var row rangeModel
 	err := s.db.WithContext(ctx).First(&row, "range_id = ?", rangeID).Error
 	if err != nil {
@@ -259,7 +353,7 @@ func (s *SQLiteStore) GetRange(ctx context.Context, rangeID string) (ports.Range
 }
 
 // ListRanges returns all persisted ranges ordered by creation time and range ID.
-func (s *SQLiteStore) ListRanges(ctx context.Context) ([]ports.RangeState, error) {
+func (s *gormStore) ListRanges(ctx context.Context) ([]ports.RangeState, error) {
 	var rows []rangeModel
 	err := s.db.WithContext(ctx).
 		Order("created_at ASC, range_id ASC").
@@ -279,8 +373,30 @@ func (s *SQLiteStore) ListRanges(ctx context.Context) ([]ports.RangeState, error
 	return out, nil
 }
 
-// DeleteRange removes a range record and its associated secrets, logs, and MTTD records in a transaction.
-func (s *SQLiteStore) DeleteRange(ctx context.Context, rangeID string) error {
+// ListRangesByOwner returns all persisted ranges owned by ownerID ordered by creation time and range ID.
+func (s *gormStore) ListRangesByOwner(ctx context.Context, ownerID string) ([]domain.RangeRecord, error) {
+	var rows []rangeModel
+	err := s.db.WithContext(ctx).
+		Where("owner_id = ?", strings.TrimSpace(ownerID)).
+		Order("created_at ASC, range_id ASC").
+		Find(&rows).Error
+	if err != nil {
+		return nil, fmt.Errorf("state: list ranges for owner %q: %w", ownerID, err)
+	}
+
+	out := make([]domain.RangeRecord, 0, len(rows))
+	for _, row := range rows {
+		st, err := decodeRangeModel(row)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, st)
+	}
+	return out, nil
+}
+
+// DeleteRange removes a range record and its associated secrets, logs, heartbeats, and MTTD records in a transaction.
+func (s *gormStore) DeleteRange(ctx context.Context, rangeID string) error {
 	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := tx.Where("range_id = ?", rangeID).Delete(&agentHeartbeatModel{}).Error; err != nil {
 			return fmt.Errorf("state: delete agent heartbeats for range %q: %w", rangeID, err)
@@ -306,11 +422,11 @@ func (s *SQLiteStore) DeleteRange(ctx context.Context, rangeID string) error {
 	if err != nil {
 		return err
 	}
-	return hardenSQLiteFileModes(s.path)
+	return s.postWrite()
 }
 
 // SaveRangeSecrets persists per-range ephemeral PKI, webhook token, and provisioning credentials.
-func (s *SQLiteStore) SaveRangeSecrets(ctx context.Context, secrets domain.RangeSecrets) error {
+func (s *gormStore) SaveRangeSecrets(ctx context.Context, secrets domain.RangeSecrets) error {
 	if strings.TrimSpace(secrets.RangeID) == "" {
 		return fmt.Errorf("state: secrets range_id must not be empty")
 	}
@@ -366,11 +482,11 @@ func (s *SQLiteStore) SaveRangeSecrets(ctx context.Context, secrets domain.Range
 	if err != nil {
 		return fmt.Errorf("state: save secrets for range %q: %w", secrets.RangeID, err)
 	}
-	return hardenSQLiteFileModes(s.path)
+	return s.postWrite()
 }
 
 // GetRangeSecrets retrieves persisted PKI and credential material for rangeID.
-func (s *SQLiteStore) GetRangeSecrets(ctx context.Context, rangeID string) (domain.RangeSecrets, error) {
+func (s *gormStore) GetRangeSecrets(ctx context.Context, rangeID string) (domain.RangeSecrets, error) {
 	var row rangeSecretsModel
 	err := s.db.WithContext(ctx).First(&row, "range_id = ?", rangeID).Error
 	if err != nil {
@@ -415,7 +531,7 @@ func (s *SQLiteStore) GetRangeSecrets(ctx context.Context, rangeID string) (doma
 }
 
 // RecordExecutionLog appends a streamed task output or lifecycle log line for a range.
-func (s *SQLiteStore) RecordExecutionLog(ctx context.Context, entry domain.ExecutionLog) error {
+func (s *gormStore) RecordExecutionLog(ctx context.Context, entry domain.ExecutionLog) error {
 	if strings.TrimSpace(entry.RangeID) == "" {
 		return fmt.Errorf("state: execution log range_id must not be empty")
 	}
@@ -434,11 +550,11 @@ func (s *SQLiteStore) RecordExecutionLog(ctx context.Context, entry domain.Execu
 	if err := s.db.WithContext(ctx).Create(&row).Error; err != nil {
 		return fmt.Errorf("state: record execution log for range %q: %w", entry.RangeID, err)
 	}
-	return hardenSQLiteFileModes(s.path)
+	return s.postWrite()
 }
 
 // ListExecutionLogs returns recent execution logs for rangeID ordered chronologically.
-func (s *SQLiteStore) ListExecutionLogs(ctx context.Context, rangeID string, limit int) ([]domain.ExecutionLog, error) {
+func (s *gormStore) ListExecutionLogs(ctx context.Context, rangeID string, limit int) ([]domain.ExecutionLog, error) {
 	q := s.db.WithContext(ctx).Where("range_id = ?", rangeID)
 	var rows []executionLogModel
 	if limit > 0 {
@@ -468,7 +584,7 @@ func (s *SQLiteStore) ListExecutionLogs(ctx context.Context, rangeID string, lim
 }
 
 // RecordAgentHeartbeat persists a meteor-bot resource and worker telemetry sample for a range.
-func (s *SQLiteStore) RecordAgentHeartbeat(ctx context.Context, hb domain.AgentHeartbeat) error {
+func (s *gormStore) RecordAgentHeartbeat(ctx context.Context, hb domain.AgentHeartbeat) error {
 	if strings.TrimSpace(hb.RangeID) == "" {
 		return fmt.Errorf("state: heartbeat range_id must not be empty")
 	}
@@ -491,11 +607,11 @@ func (s *SQLiteStore) RecordAgentHeartbeat(ctx context.Context, hb domain.AgentH
 	if err := s.db.WithContext(ctx).Create(&row).Error; err != nil {
 		return fmt.Errorf("state: record agent heartbeat for range %q: %w", hb.RangeID, err)
 	}
-	return hardenSQLiteFileModes(s.path)
+	return s.postWrite()
 }
 
 // ListAgentHeartbeats returns recent agent heartbeats for rangeID ordered chronologically.
-func (s *SQLiteStore) ListAgentHeartbeats(ctx context.Context, rangeID string, limit int) ([]domain.AgentHeartbeat, error) {
+func (s *gormStore) ListAgentHeartbeats(ctx context.Context, rangeID string, limit int) ([]domain.AgentHeartbeat, error) {
 	q := s.db.WithContext(ctx).Where("range_id = ?", rangeID)
 	var rows []agentHeartbeatModel
 	if limit > 0 {
@@ -526,7 +642,7 @@ func (s *SQLiteStore) ListAgentHeartbeats(ctx context.Context, rangeID string, l
 }
 
 // RecordMTTD upserts a correlated attack-to-detection timing record keyed by (range_id, task_id).
-func (s *SQLiteStore) RecordMTTD(ctx context.Context, record domain.MTTDRecord) error {
+func (s *gormStore) RecordMTTD(ctx context.Context, record domain.MTTDRecord) error {
 	if strings.TrimSpace(record.RangeID) == "" {
 		return fmt.Errorf("state: mttd range_id must not be empty")
 	}
@@ -543,15 +659,21 @@ func (s *SQLiteStore) RecordMTTD(ctx context.Context, record domain.MTTDRecord) 
 
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			row := mttdRecordModel{
-				RangeID:          record.RangeID,
-				TaskID:           record.TaskID,
-				TargetHost:       record.TargetHost,
-				MitreTechniqueID: record.MitreTechniqueID,
-				CommandHash:      record.CommandHash,
-				StartedAt:        record.StartedAt.UTC(),
-				AlertedAt:        normalizeUTCPtr(record.AlertedAt),
-				TriagedAt:        normalizeUTCPtr(record.TriagedAt),
-				ContainedAt:      normalizeUTCPtr(record.ContainedAt),
+				RangeID:           record.RangeID,
+				TaskID:            record.TaskID,
+				TargetHost:        record.TargetHost,
+				MitreTechniqueID:  record.MitreTechniqueID,
+				CommandHash:       record.CommandHash,
+				StartedAt:         record.StartedAt.UTC(),
+				AlertedAt:         normalizeUTCPtr(record.AlertedAt),
+				TriagedAt:         normalizeUTCPtr(record.TriagedAt),
+				MTTTSec:           record.MTTTSec,
+				TriageAnalyst:     record.TriageAnalyst,
+				TriageNotes:       record.TriageNotes,
+				ContainedAt:       normalizeUTCPtr(record.ContainedAt),
+				MTTCSec:           record.MTTCSec,
+				ContainmentAction: record.ContainmentAction,
+				SIEMProvider:      record.SIEMProvider,
 			}
 			if err := tx.Create(&row).Error; err != nil {
 				return fmt.Errorf("state: record mttd for range %q: %w", record.RangeID, err)
@@ -565,8 +687,30 @@ func (s *SQLiteStore) RecordMTTD(ctx context.Context, record domain.MTTDRecord) 
 			"command_hash":       record.CommandHash,
 			"started_at":         record.StartedAt.UTC(),
 			"alerted_at":         normalizeUTCPtr(record.AlertedAt),
-			"triaged_at":         normalizeUTCPtr(record.TriagedAt),
-			"contained_at":       normalizeUTCPtr(record.ContainedAt),
+		}
+		if record.TriagedAt != nil {
+			updates["triaged_at"] = normalizeUTCPtr(record.TriagedAt)
+		}
+		if record.MTTTSec > 0 {
+			updates["mttt_sec"] = record.MTTTSec
+		}
+		if strings.TrimSpace(record.TriageAnalyst) != "" {
+			updates["triage_analyst"] = record.TriageAnalyst
+		}
+		if strings.TrimSpace(record.TriageNotes) != "" {
+			updates["triage_notes"] = record.TriageNotes
+		}
+		if record.ContainedAt != nil {
+			updates["contained_at"] = normalizeUTCPtr(record.ContainedAt)
+		}
+		if record.MTTCSec > 0 {
+			updates["mttc_sec"] = record.MTTCSec
+		}
+		if strings.TrimSpace(record.ContainmentAction) != "" {
+			updates["containment_action"] = record.ContainmentAction
+		}
+		if strings.TrimSpace(record.SIEMProvider) != "" {
+			updates["siem_provider"] = record.SIEMProvider
 		}
 		if err := tx.Model(&existing).Updates(updates).Error; err != nil {
 			return fmt.Errorf("state: update mttd for range %q task %q: %w", record.RangeID, record.TaskID, err)
@@ -576,11 +720,11 @@ func (s *SQLiteStore) RecordMTTD(ctx context.Context, record domain.MTTDRecord) 
 	if err != nil {
 		return err
 	}
-	return hardenSQLiteFileModes(s.path)
+	return s.postWrite()
 }
 
 // ListMTTD returns all MTTD records for a given rangeID ordered by start time.
-func (s *SQLiteStore) ListMTTD(ctx context.Context, rangeID string) ([]domain.MTTDRecord, error) {
+func (s *gormStore) ListMTTD(ctx context.Context, rangeID string) ([]domain.MTTDRecord, error) {
 	var rows []mttdRecordModel
 	err := s.db.WithContext(ctx).
 		Where("range_id = ?", rangeID).
@@ -592,19 +736,329 @@ func (s *SQLiteStore) ListMTTD(ctx context.Context, rangeID string) ([]domain.MT
 
 	out := make([]domain.MTTDRecord, 0, len(rows))
 	for _, row := range rows {
-		out = append(out, domain.MTTDRecord{
-			RangeID:          row.RangeID,
-			TaskID:           row.TaskID,
-			TargetHost:       row.TargetHost,
-			MitreTechniqueID: row.MitreTechniqueID,
-			CommandHash:      row.CommandHash,
-			StartedAt:        row.StartedAt.UTC(),
-			AlertedAt:        normalizeUTCPtr(row.AlertedAt),
-			TriagedAt:        normalizeUTCPtr(row.TriagedAt),
-			ContainedAt:      normalizeUTCPtr(row.ContainedAt),
-		})
+		out = append(out, decodeMTTDModel(row))
 	}
 	return out, nil
+}
+
+// RecordTriage records Purple Team analyst triage timing and notes on an existing MTTD record.
+func (s *gormStore) RecordTriage(
+	ctx context.Context,
+	rangeID, taskID, analyst, notes string,
+	triagedAt time.Time,
+) (*domain.MTTDRecord, error) {
+	rangeID = strings.TrimSpace(rangeID)
+	taskID = strings.TrimSpace(taskID)
+	analyst = strings.TrimSpace(analyst)
+	notes = strings.TrimSpace(notes)
+	if rangeID == "" || taskID == "" {
+		return nil, fmt.Errorf("state: triage range_id and task_id must not be empty")
+	}
+	if analyst == "" {
+		return nil, fmt.Errorf("state: triage analyst must not be empty")
+	}
+	ts := triagedAt.UTC()
+	if ts.IsZero() {
+		ts = time.Now().UTC()
+	}
+
+	var updated domain.MTTDRecord
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var row mttdRecordModel
+		err := tx.Where("range_id = ? AND task_id = ?", rangeID, taskID).First(&row).Error
+		if err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return fmt.Errorf("%w: mttd record %s/%s", ports.ErrNotFound, rangeID, taskID)
+			}
+			return fmt.Errorf("state: lookup mttd for triage %s/%s: %w", rangeID, taskID, err)
+		}
+
+		baseline := row.StartedAt.UTC()
+		if row.AlertedAt != nil {
+			baseline = row.AlertedAt.UTC()
+		}
+		mtttSec := ts.Sub(baseline).Seconds()
+		if mtttSec < 0 {
+			mtttSec = 0
+		}
+
+		updates := map[string]any{
+			"triaged_at":     &ts,
+			"mttt_sec":       mtttSec,
+			"triage_analyst": analyst,
+			"triage_notes":   notes,
+		}
+		if err := tx.Model(&row).Updates(updates).Error; err != nil {
+			return fmt.Errorf("state: record triage for %s/%s: %w", rangeID, taskID, err)
+		}
+		row.TriagedAt = &ts
+		row.MTTTSec = mtttSec
+		row.TriageAnalyst = analyst
+		row.TriageNotes = notes
+		updated = decodeMTTDModel(row)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if err := s.postWrite(); err != nil {
+		return nil, err
+	}
+	return &updated, nil
+}
+
+// RecordContainment records Purple Team containment timing and action on an existing MTTD record.
+func (s *gormStore) RecordContainment(
+	ctx context.Context,
+	rangeID, taskID, analyst, action string,
+	containedAt time.Time,
+) (*domain.MTTDRecord, error) {
+	rangeID = strings.TrimSpace(rangeID)
+	taskID = strings.TrimSpace(taskID)
+	analyst = strings.TrimSpace(analyst)
+	action = strings.TrimSpace(action)
+	if rangeID == "" || taskID == "" {
+		return nil, fmt.Errorf("state: containment range_id and task_id must not be empty")
+	}
+	if action == "" {
+		return nil, fmt.Errorf("state: containment action must not be empty")
+	}
+	ts := containedAt.UTC()
+	if ts.IsZero() {
+		ts = time.Now().UTC()
+	}
+
+	var updated domain.MTTDRecord
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var row mttdRecordModel
+		err := tx.Where("range_id = ? AND task_id = ?", rangeID, taskID).First(&row).Error
+		if err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return fmt.Errorf("%w: mttd record %s/%s", ports.ErrNotFound, rangeID, taskID)
+			}
+			return fmt.Errorf("state: lookup mttd for containment %s/%s: %w", rangeID, taskID, err)
+		}
+
+		baseline := row.StartedAt.UTC()
+		if row.AlertedAt != nil {
+			baseline = row.AlertedAt.UTC()
+		}
+		mttcSec := ts.Sub(baseline).Seconds()
+		if mttcSec < 0 {
+			mttcSec = 0
+		}
+
+		updates := map[string]any{
+			"contained_at":       &ts,
+			"mttc_sec":           mttcSec,
+			"containment_action": action,
+		}
+		if analyst != "" && strings.TrimSpace(row.TriageAnalyst) == "" {
+			updates["triage_analyst"] = analyst
+			row.TriageAnalyst = analyst
+		}
+		if err := tx.Model(&row).Updates(updates).Error; err != nil {
+			return fmt.Errorf("state: record containment for %s/%s: %w", rangeID, taskID, err)
+		}
+		row.ContainedAt = &ts
+		row.MTTCSec = mttcSec
+		row.ContainmentAction = action
+		updated = decodeMTTDModel(row)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if err := s.postWrite(); err != nil {
+		return nil, err
+	}
+	return &updated, nil
+}
+
+// UpsertUser creates or updates a multi-user RBAC account keyed by username.
+func (s *gormStore) UpsertUser(ctx context.Context, user *domain.UserRecord) error {
+	if user == nil {
+		return fmt.Errorf("state: user must not be nil")
+	}
+	username := strings.TrimSpace(user.Username)
+	if username == "" {
+		return fmt.Errorf("state: username must not be empty")
+	}
+	if !user.Role.Valid() {
+		return fmt.Errorf("state: invalid user role %q", user.Role)
+	}
+
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var existing userModel
+		err := tx.Where("username = ?", username).First(&existing).Error
+		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			return fmt.Errorf("state: lookup user %q: %w", username, err)
+		}
+
+		now := time.Now().UTC()
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			id := strings.TrimSpace(user.ID)
+			if id == "" {
+				var genErr error
+				id, genErr = randomPrefixedID("usr")
+				if genErr != nil {
+					return genErr
+				}
+			}
+			row := userModel{
+				ID:        id,
+				Username:  username,
+				Role:      string(user.Role),
+				Disabled:  user.Disabled,
+				CreatedAt: now,
+				UpdatedAt: now,
+			}
+			if err := tx.Create(&row).Error; err != nil {
+				return fmt.Errorf("state: create user %q: %w", username, err)
+			}
+			user.ID = row.ID
+			user.Username = row.Username
+			user.CreatedAt = row.CreatedAt.UTC()
+			user.UpdatedAt = row.UpdatedAt.UTC()
+			return nil
+		}
+
+		updates := map[string]any{
+			"role":       string(user.Role),
+			"disabled":   user.Disabled,
+			"updated_at": now,
+		}
+		if err := tx.Model(&existing).Updates(updates).Error; err != nil {
+			return fmt.Errorf("state: update user %q: %w", username, err)
+		}
+		user.ID = existing.ID
+		user.Username = existing.Username
+		user.CreatedAt = existing.CreatedAt.UTC()
+		user.UpdatedAt = now
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	return s.postWrite()
+}
+
+// GetUserByUsername retrieves a persisted RBAC user by username.
+func (s *gormStore) GetUserByUsername(ctx context.Context, username string) (*domain.UserRecord, error) {
+	username = strings.TrimSpace(username)
+	if username == "" {
+		return nil, fmt.Errorf("state: username must not be empty")
+	}
+	var row userModel
+	err := s.db.WithContext(ctx).Where("username = ?", username).First(&row).Error
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, fmt.Errorf("%w: user %q", ports.ErrNotFound, username)
+		}
+		return nil, fmt.Errorf("state: get user %q: %w", username, err)
+	}
+	rec := decodeUserModel(row)
+	return &rec, nil
+}
+
+// CreateAPIToken persists a SHA-256 hashed API bearer token record bound to an existing user.
+func (s *gormStore) CreateAPIToken(ctx context.Context, rec *domain.APITokenRecord) error {
+	if rec == nil {
+		return fmt.Errorf("state: api token record must not be nil")
+	}
+	rec.UserID = strings.TrimSpace(rec.UserID)
+	rec.TokenHash = strings.ToLower(strings.TrimSpace(rec.TokenHash))
+	if rec.UserID == "" {
+		return fmt.Errorf("state: api token user_id must not be empty")
+	}
+	if !isValidSHA256Hex(rec.TokenHash) {
+		return fmt.Errorf("state: api token_hash must be a 64-character lowercase hex SHA-256 digest")
+	}
+	if !rec.Role.Valid() {
+		return fmt.Errorf("state: invalid api token role %q", rec.Role)
+	}
+
+	if strings.TrimSpace(rec.ID) == "" {
+		id, err := randomPrefixedID("tok")
+		if err != nil {
+			return err
+		}
+		rec.ID = id
+	}
+	now := time.Now().UTC()
+	if rec.CreatedAt.IsZero() {
+		rec.CreatedAt = now
+	} else {
+		rec.CreatedAt = rec.CreatedAt.UTC()
+	}
+
+	row := apiTokenModel{
+		ID:         rec.ID,
+		UserID:     rec.UserID,
+		Label:      strings.TrimSpace(rec.Label),
+		TokenHash:  rec.TokenHash,
+		Role:       string(rec.Role),
+		ExpiresAt:  normalizeUTCPtr(rec.ExpiresAt),
+		RevokedAt:  normalizeUTCPtr(rec.RevokedAt),
+		LastUsedAt: normalizeUTCPtr(rec.LastUsedAt),
+		CreatedAt:  rec.CreatedAt,
+	}
+	if err := s.db.WithContext(ctx).Create(&row).Error; err != nil {
+		return fmt.Errorf("state: create api token %q: %w", rec.ID, err)
+	}
+	return s.postWrite()
+}
+
+// ValidateAPIToken validates a SHA-256 token digest, checks expiry/revocation/user status, and records last_used_at.
+func (s *gormStore) ValidateAPIToken(
+	ctx context.Context,
+	tokenHash string,
+) (*domain.UserRecord, *domain.APITokenRecord, error) {
+	normHash := strings.ToLower(strings.TrimSpace(tokenHash))
+	if !isValidSHA256Hex(normHash) {
+		return nil, nil, fmt.Errorf("%w: invalid api token digest", ports.ErrNotFound)
+	}
+
+	var tokRow apiTokenModel
+	err := s.db.WithContext(ctx).Where("token_hash = ?", normHash).First(&tokRow).Error
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, nil, fmt.Errorf("%w: api token", ports.ErrNotFound)
+		}
+		return nil, nil, fmt.Errorf("state: lookup api token: %w", err)
+	}
+	if subtle.ConstantTimeCompare([]byte(strings.ToLower(tokRow.TokenHash)), []byte(normHash)) != 1 {
+		return nil, nil, fmt.Errorf("%w: api token", ports.ErrNotFound)
+	}
+
+	now := time.Now().UTC()
+	if tokRow.RevokedAt != nil {
+		return nil, nil, fmt.Errorf("state: api token %q has been revoked", tokRow.ID)
+	}
+	if tokRow.ExpiresAt != nil && now.After(tokRow.ExpiresAt.UTC()) {
+		return nil, nil, fmt.Errorf("state: api token %q has expired", tokRow.ID)
+	}
+
+	var uRow userModel
+	if err := s.db.WithContext(ctx).Where("id = ?", tokRow.UserID).First(&uRow).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, nil, fmt.Errorf("%w: user %q for api token", ports.ErrNotFound, tokRow.UserID)
+		}
+		return nil, nil, fmt.Errorf("state: lookup token owner %q: %w", tokRow.UserID, err)
+	}
+	if uRow.Disabled {
+		return nil, nil, fmt.Errorf("state: user %q is disabled", uRow.Username)
+	}
+
+	if err := s.db.WithContext(ctx).Model(&tokRow).Update("last_used_at", &now).Error; err != nil {
+		return nil, nil, fmt.Errorf("state: update token last_used_at: %w", err)
+	}
+	tokRow.LastUsedAt = &now
+	_ = s.postWrite()
+
+	uRec := decodeUserModel(uRow)
+	tRec := decodeAPITokenModel(tokRow)
+	return &uRec, &tRec, nil
 }
 
 func decodeRangeModel(row rangeModel) (ports.RangeState, error) {
@@ -617,12 +1071,81 @@ func decodeRangeModel(row rangeModel) (ports.RangeState, error) {
 		return ports.RangeState{}, fmt.Errorf("state: unmarshal handles for range %q: %w", row.RangeID, err)
 	}
 	return ports.RangeState{
-		RangeID:  row.RangeID,
-		Name:     row.Name,
-		Status:   row.Status,
-		Topology: topo,
-		Handles:  handles,
+		RangeID:   row.RangeID,
+		Name:      row.Name,
+		Status:    row.Status,
+		OwnerID:   row.OwnerID,
+		Topology:  topo,
+		Handles:   handles,
+		CreatedAt: row.CreatedAt.UTC(),
+		UpdatedAt: row.UpdatedAt.UTC(),
 	}, nil
+}
+
+func decodeMTTDModel(row mttdRecordModel) domain.MTTDRecord {
+	return domain.MTTDRecord{
+		RangeID:           row.RangeID,
+		TaskID:            row.TaskID,
+		TargetHost:        row.TargetHost,
+		MitreTechniqueID:  row.MitreTechniqueID,
+		CommandHash:       row.CommandHash,
+		StartedAt:         row.StartedAt.UTC(),
+		AlertedAt:         normalizeUTCPtr(row.AlertedAt),
+		TriagedAt:         normalizeUTCPtr(row.TriagedAt),
+		MTTTSec:           row.MTTTSec,
+		TriageAnalyst:     row.TriageAnalyst,
+		TriageNotes:       row.TriageNotes,
+		ContainedAt:       normalizeUTCPtr(row.ContainedAt),
+		MTTCSec:           row.MTTCSec,
+		ContainmentAction: row.ContainmentAction,
+		SIEMProvider:      row.SIEMProvider,
+	}
+}
+
+func decodeUserModel(row userModel) domain.UserRecord {
+	return domain.UserRecord{
+		ID:        row.ID,
+		Username:  row.Username,
+		Role:      domain.UserRole(row.Role),
+		Disabled:  row.Disabled,
+		CreatedAt: row.CreatedAt.UTC(),
+		UpdatedAt: row.UpdatedAt.UTC(),
+	}
+}
+
+func decodeAPITokenModel(row apiTokenModel) domain.APITokenRecord {
+	return domain.APITokenRecord{
+		ID:         row.ID,
+		UserID:     row.UserID,
+		Label:      row.Label,
+		TokenHash:  row.TokenHash,
+		Role:       domain.UserRole(row.Role),
+		ExpiresAt:  normalizeUTCPtr(row.ExpiresAt),
+		RevokedAt:  normalizeUTCPtr(row.RevokedAt),
+		LastUsedAt: normalizeUTCPtr(row.LastUsedAt),
+		CreatedAt:  row.CreatedAt.UTC(),
+	}
+}
+
+func randomPrefixedID(prefix string) (string, error) {
+	buf := make([]byte, 16)
+	if _, err := io.ReadFull(rand.Reader, buf); err != nil {
+		return "", fmt.Errorf("state: generate random %s id: %w", prefix, err)
+	}
+	return prefix + "_" + hex.EncodeToString(buf), nil
+}
+
+func isValidSHA256Hex(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 func normalizeUTCPtr(t *time.Time) *time.Time {
@@ -631,6 +1154,16 @@ func normalizeUTCPtr(t *time.Time) *time.Time {
 	}
 	u := t.UTC()
 	return &u
+}
+
+func loadOrCreateExplicitKeyFile(keyPath string) ([]byte, error) {
+	dir := filepath.Dir(keyPath)
+	if dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o750); err != nil {
+			return nil, fmt.Errorf("state: create encryption key directory %q: %w", dir, err)
+		}
+	}
+	return loadOrCreateFallbackKeyFile(keyPath)
 }
 
 func hardenSQLiteFileModes(path string) error {

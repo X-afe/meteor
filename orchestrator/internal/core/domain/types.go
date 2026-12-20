@@ -110,9 +110,9 @@ type Expectations struct {
 
 // VMHandle uniquely identifies a VM managed by HypervisorPort.
 type VMHandle struct {
-	ID     string
-	Name   string
-	NodeID string
+	ID     string `json:"id"`
+	Name   string `json:"name"`
+	NodeID string `json:"node_id"`
 }
 
 // VMMetrics captures runtime hypervisor telemetry for a VM.
@@ -146,17 +146,23 @@ type AlertEvent struct {
 	RawPayloadJSON []byte
 }
 
-// MTTDRecord stores correlated attack-to-alert timing and future v0.2+ triage hooks.
+// MTTDRecord stores correlated attack-to-alert, triage, and containment timing.
 type MTTDRecord struct {
-	RangeID          string
-	TaskID           string
-	TargetHost       string
-	MitreTechniqueID string
-	CommandHash      string
-	StartedAt        time.Time
-	AlertedAt        *time.Time
-	TriagedAt        *time.Time
-	ContainedAt      *time.Time
+	RangeID           string     `json:"range_id"`
+	TaskID            string     `json:"task_id"`
+	TargetHost        string     `json:"target_host"`
+	MitreTechniqueID  string     `json:"mitre_technique_id"`
+	CommandHash       string     `json:"command_hash,omitempty"`
+	StartedAt         time.Time  `json:"started_at"`
+	AlertedAt         *time.Time `json:"alerted_at,omitempty"`
+	TriagedAt         *time.Time `json:"triaged_at,omitempty"`
+	MTTTSec           float64    `json:"mttt_sec,omitempty"`
+	TriageAnalyst     string     `json:"triage_analyst,omitempty"`
+	TriageNotes       string     `json:"triage_notes,omitempty"`
+	ContainedAt       *time.Time `json:"contained_at,omitempty"`
+	MTTCSec           float64    `json:"mttc_sec,omitempty"`
+	ContainmentAction string     `json:"containment_action,omitempty"`
+	SIEMProvider      string     `json:"siem_provider,omitempty"`
 }
 
 // TimeToAlert returns the duration between attack execution start and SIEM alert.
@@ -171,25 +177,118 @@ func (r MTTDRecord) TimeToAlert() (time.Duration, bool) {
 	return d, true
 }
 
+// TimeToTriage returns the duration between detection (or start if unalerted) and analyst triage.
+func (r MTTDRecord) TimeToTriage() (time.Duration, bool) {
+	if r.TriagedAt == nil {
+		return 0, false
+	}
+	if r.MTTTSec > 0 {
+		return time.Duration(r.MTTTSec * float64(time.Second)), true
+	}
+	base := r.StartedAt
+	if r.AlertedAt != nil {
+		base = *r.AlertedAt
+	}
+	d := r.TriagedAt.Sub(base)
+	if d < 0 {
+		return 0, true
+	}
+	return d, true
+}
+
+// TimeToContain returns the duration between detection (or start if unalerted) and containment.
+func (r MTTDRecord) TimeToContain() (time.Duration, bool) {
+	if r.ContainedAt == nil {
+		return 0, false
+	}
+	if r.MTTCSec > 0 {
+		return time.Duration(r.MTTCSec * float64(time.Second)), true
+	}
+	base := r.StartedAt
+	if r.AlertedAt != nil {
+		base = *r.AlertedAt
+	}
+	d := r.ContainedAt.Sub(base)
+	if d < 0 {
+		return 0, true
+	}
+	return d, true
+}
+
+// UserRole defines RBAC privilege levels for multi-user server mode.
+type UserRole string
+
+const (
+	RoleAdmin    UserRole = "admin"
+	RoleOperator UserRole = "operator"
+	RoleViewer   UserRole = "viewer"
+)
+
+// Valid reports whether r is a supported RBAC role.
+func (r UserRole) Valid() bool {
+	switch r {
+	case RoleAdmin, RoleOperator, RoleViewer:
+		return true
+	default:
+		return false
+	}
+}
+
+// UserRecord stores a multi-user METEOR account persisted in StatePort.
+type UserRecord struct {
+	ID        string    `json:"id"`
+	Username  string    `json:"username"`
+	Role      UserRole  `json:"role"`
+	Disabled  bool      `json:"disabled,omitempty"`
+	CreatedAt time.Time `json:"created_at,omitempty"`
+	UpdatedAt time.Time `json:"updated_at,omitempty"`
+}
+
+// APITokenRecord stores a SHA-256 hashed bearer token bound to a UserRecord.
+// TokenHash must only ever hold a hex-encoded SHA-256 digest, never a plaintext secret.
+type APITokenRecord struct {
+	ID         string     `json:"id"`
+	UserID     string     `json:"user_id"`
+	Label      string     `json:"label,omitempty"`
+	TokenHash  string     `json:"-"`
+	Role       UserRole   `json:"role"`
+	ExpiresAt  *time.Time `json:"expires_at,omitempty"`
+	RevokedAt  *time.Time `json:"revoked_at,omitempty"`
+	LastUsedAt *time.Time `json:"last_used_at,omitempty"`
+	CreatedAt  time.Time  `json:"created_at,omitempty"`
+}
+
+// RangeRecord captures persisted metadata and ownership for a deployed simulation range.
+type RangeRecord struct {
+	RangeID   string     `json:"range_id"`
+	Name      string     `json:"name"`
+	Status    string     `json:"status"`
+	OwnerID   string     `json:"owner_id,omitempty"`
+	Topology  Topology   `json:"topology"`
+	Handles   []VMHandle `json:"handles"`
+	CreatedAt time.Time  `json:"created_at,omitempty"`
+	UpdatedAt time.Time  `json:"updated_at,omitempty"`
+}
+
 // ExecutionLog records a streamed stdout/stderr or lifecycle log line from a range attack step.
 type ExecutionLog struct {
-	RangeID   string
-	TaskID    string
-	AgentID   string
-	Stream    string
-	Chunk     string
-	Timestamp time.Time
+	RangeID   string    `json:"range_id"`
+	TaskID    string    `json:"task_id"`
+	AgentID   string    `json:"agent_id"`
+	Stream    string    `json:"stream"`
+	Chunk     string    `json:"chunk"`
+	Timestamp time.Time `json:"timestamp"`
 }
 
 // AgentHeartbeat records a periodic health and resource sample reported by meteor-bot.
 type AgentHeartbeat struct {
-	RangeID       string
-	AgentID       string
-	CPUPct        float64
-	MemoryMB      uint64
-	ActiveWorkers uint32
-	QueueDepth    uint32
-	Timestamp     time.Time
+	RangeID       string    `json:"range_id"`
+	AgentID       string    `json:"agent_id"`
+	CPUPct        float64   `json:"cpu_pct"`
+	MemoryMB      uint64    `json:"memory_mb"`
+	ActiveWorkers uint32    `json:"active_workers"`
+	QueueDepth    uint32    `json:"queue_depth"`
+	Timestamp     time.Time `json:"timestamp"`
 }
 
 // RangeSecrets stores per-range ephemeral PKI material, webhook auth tokens, and provisioning credentials.
