@@ -1,0 +1,56 @@
+apiVersion: meteor.x-afe.org/v1alpha1
+kind: Topology
+metadata:
+  name: airgapped-c2-fakeinet
+  description: Air-gapped 3-node C2 simulation range with Fake Internet node (INetSim DNS/HTTP/HTTPS responder), Wazuh SIEM, and Linux target
+  author: X-afe Community
+  license: MIT
+networks:
+  - name: mgmt-net
+    cidr: 10.250.0.0/24
+    management: true
+    egress: deny
+  - name: c2-vlan20
+    cidr: 10.20.0.0/24
+    vlan_id: 20
+    egress: deny
+nodes:
+  - id: siem-wazuh
+    image: ubuntu-24.04-base
+    vcpu: 4
+    ram_mb: 8192
+    interfaces:
+      - network: mgmt-net
+        ip: 10.250.0.20
+      - network: c2-vlan20
+        ip: 10.20.0.20
+    roles:
+      - siem-wazuh
+  - id: fake-inet
+    image: ubuntu-24.04-base
+    vcpu: 1
+    ram_mb: 1024
+    interfaces:
+      - network: mgmt-net
+        ip: 10.250.0.2
+      - network: c2-vlan20
+        ip: 10.20.0.2
+    roles:
+      - fake-internet
+  - id: target-linux
+    image: ubuntu-24.04-base
+    vcpu: 2
+    ram_mb: 2048
+    interfaces:
+      - network: mgmt-net
+        ip: 10.250.0.10
+      - network: c2-vlan20
+        ip: 10.20.0.10
+    roles:
+      - target
+      - meteor-bot
+      - wazuh-agent
+telemetry:
+  provider: wazuh
+  webhook_port: 8443
+  webhook_tls: true
