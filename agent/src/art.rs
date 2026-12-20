@@ -7,11 +7,30 @@ use sha2::{Digest, Sha256};
 
 use crate::proto::c2v1::ExecutorType;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunExecutor {
+    Powershell,
+    CmdPrompt,
+    Bash,
+    Python,
+}
+
+impl From<ExecutorType> for RunExecutor {
+    fn from(value: ExecutorType) -> Self {
+        match value {
+            ExecutorType::Powershell => Self::Powershell,
+            ExecutorType::CommandPrompt => Self::CmdPrompt,
+            ExecutorType::Bash | ExecutorType::Unspecified => Self::Bash,
+            ExecutorType::Python => Self::Python,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedPayload {
     pub command: String,
     pub cleanup_command: Option<String>,
-    pub executor: ExecutorType,
+    pub executor: RunExecutor,
     pub test_name: Option<String>,
     pub process_cmd_hash: String,
 }
@@ -59,22 +78,30 @@ pub fn resolve_payload(
     payload: &str,
     fallback_executor: ExecutorType,
     target_os: &str,
+    art_test: Option<&str>,
 ) -> Result<ResolvedPayload, String> {
     let trimmed = payload.trim();
     if trimmed.is_empty() {
         return Err("task payload is empty".to_string());
     }
 
-    if let Ok(doc) = serde_yaml::from_str::<ArtDocument>(trimmed)
-        && (!doc.atomic_tests.is_empty() || doc.attack_technique.is_some())
-    {
-        return resolve_art_document(doc, fallback_executor, target_os);
+    match serde_yaml::from_str::<ArtDocument>(trimmed) {
+        Ok(doc) if !doc.atomic_tests.is_empty() || doc.attack_technique.is_some() => {
+            return resolve_art_document(doc, fallback_executor, target_os, art_test);
+        }
+        Ok(_) if looks_like_art_yaml(trimmed) => {
+            return Err("malformed ART YAML document: missing atomic_tests entries".to_string());
+        }
+        Err(err) if looks_like_art_yaml(trimmed) => {
+            return Err(format!("invalid ART YAML payload: {err}"));
+        }
+        _ => {}
     }
 
     let executor = if fallback_executor == ExecutorType::Unspecified {
         default_executor_for_os(target_os)
     } else {
-        fallback_executor
+        RunExecutor::from(fallback_executor)
     };
 
     Ok(ResolvedPayload {
@@ -86,15 +113,26 @@ pub fn resolve_payload(
     })
 }
 
+fn looks_like_art_yaml(trimmed: &str) -> bool {
+    trimmed.lines().any(|line| {
+        let l = line.trim_start();
+        l.starts_with("atomic_tests:") || l.starts_with("attack_technique:")
+    })
+}
+
 fn resolve_art_document(
     doc: ArtDocument,
     fallback_executor: ExecutorType,
     target_os: &str,
+    art_test: Option<&str>,
 ) -> Result<ResolvedPayload, String> {
-    let test = select_atomic_test(&doc.atomic_tests, target_os).ok_or_else(|| {
+    let test = select_atomic_test(&doc.atomic_tests, target_os, art_test).ok_or_else(|| {
         format!(
-            "no compatible atomic_tests entry for platform '{}' in {}",
+            "no compatible atomic_tests entry for platform '{}'{} in {}",
             target_os,
+            art_test
+                .map(|t| format!(" (art_test='{t}')"))
+                .unwrap_or_default(),
             doc.display_name
                 .as_deref()
                 .or(doc.attack_technique.as_deref())
@@ -133,7 +171,7 @@ fn resolve_art_document(
         if fallback_executor == ExecutorType::Unspecified {
             default_executor_for_os(target_os)
         } else {
-            fallback_executor
+            RunExecutor::from(fallback_executor)
         }
     });
 
@@ -149,8 +187,30 @@ fn resolve_art_document(
 fn select_atomic_test<'a>(
     tests: &'a [ArtAtomicTest],
     target_os: &str,
+    art_test: Option<&str>,
 ) -> Option<&'a ArtAtomicTest> {
     let norm_os = normalize_platform(target_os);
+    let platform_matches = |t: &&ArtAtomicTest| {
+        t.supported_platforms.is_empty()
+            || t.supported_platforms
+                .iter()
+                .any(|p| normalize_platform(p) == norm_os)
+    };
+
+    if let Some(selector) = art_test.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(idx) = selector.parse::<usize>()
+            && idx >= 1
+            && let Some(t) = tests.get(idx - 1)
+            && platform_matches(&t)
+        {
+            return Some(t);
+        }
+        return tests
+            .iter()
+            .filter(platform_matches)
+            .find(|t| t.name.eq_ignore_ascii_case(selector));
+    }
+
     tests
         .iter()
         .find(|t| {
@@ -159,7 +219,6 @@ fn select_atomic_test<'a>(
                 .any(|p| normalize_platform(p) == norm_os)
         })
         .or_else(|| tests.iter().find(|t| t.supported_platforms.is_empty()))
-        .or_else(|| tests.first())
 }
 
 fn normalize_platform(p: &str) -> &str {
@@ -171,20 +230,21 @@ fn normalize_platform(p: &str) -> &str {
     }
 }
 
-fn map_art_executor(name: &str) -> Option<ExecutorType> {
+fn map_art_executor(name: &str) -> Option<RunExecutor> {
     match name.trim().to_ascii_lowercase().as_str() {
-        "powershell" | "pwsh" | "command_prompt" => Some(ExecutorType::Powershell),
-        "bash" | "sh" | "zsh" => Some(ExecutorType::Bash),
-        "python" | "python3" => Some(ExecutorType::Python),
+        "powershell" | "pwsh" => Some(RunExecutor::Powershell),
+        "command_prompt" | "cmd" => Some(RunExecutor::CmdPrompt),
+        "bash" | "sh" | "zsh" => Some(RunExecutor::Bash),
+        "python" | "python3" => Some(RunExecutor::Python),
         _ => None,
     }
 }
 
-fn default_executor_for_os(target_os: &str) -> ExecutorType {
+fn default_executor_for_os(target_os: &str) -> RunExecutor {
     if normalize_platform(target_os) == "windows" {
-        ExecutorType::Powershell
+        RunExecutor::Powershell
     } else {
-        ExecutorType::Bash
+        RunExecutor::Bash
     }
 }
 
@@ -223,16 +283,21 @@ mod tests {
 
     #[test]
     fn raw_command_fallback_computes_deterministic_hash() {
-        let resolved = resolve_payload("whoami /all", ExecutorType::Powershell, "windows").unwrap();
+        let resolved =
+            resolve_payload("whoami /all", ExecutorType::Powershell, "windows", None).unwrap();
         assert_eq!(resolved.command, "whoami /all");
-        assert_eq!(resolved.executor, ExecutorType::Powershell);
+        assert_eq!(resolved.executor, RunExecutor::Powershell);
         assert!(resolved.test_name.is_none());
         assert_eq!(resolved.process_cmd_hash, compute_cmd_hash("whoami /all"));
         assert_eq!(resolved.process_cmd_hash.len(), 64);
+
+        let cmd =
+            resolve_payload("whoami /all", ExecutorType::CommandPrompt, "windows", None).unwrap();
+        assert_eq!(cmd.executor, RunExecutor::CmdPrompt);
     }
 
     #[test]
-    fn parses_art_yaml_interpolates_args_and_selects_platform() {
+    fn parses_art_yaml_interpolates_args_and_selects_platform_and_art_test() {
         let art_yaml = r#"
 attack_technique: T1087.001
 display_name: Local Account Discovery
@@ -256,11 +321,17 @@ atomic_tests:
       name: bash
       command: "cut -d: -f1 #{passwd_path}"
       cleanup_command: "echo cleaned #{passwd_path}"
+  - name: Enumerate Linux Groups
+    supported_platforms:
+      - linux
+    executor:
+      name: bash
+      command: "cat /etc/group"
 "#;
 
-        let linux = resolve_payload(art_yaml, ExecutorType::Unspecified, "linux").unwrap();
+        let linux = resolve_payload(art_yaml, ExecutorType::Unspecified, "linux", None).unwrap();
         assert_eq!(linux.test_name.as_deref(), Some("Enumerate Linux Users"));
-        assert_eq!(linux.executor, ExecutorType::Bash);
+        assert_eq!(linux.executor, RunExecutor::Bash);
         assert_eq!(linux.command, "cut -d: -f1 /etc/passwd");
         assert_eq!(
             linux.cleanup_command.as_deref(),
@@ -271,12 +342,26 @@ atomic_tests:
             compute_cmd_hash("cut -d: -f1 /etc/passwd")
         );
 
-        let windows = resolve_payload(art_yaml, ExecutorType::Unspecified, "windows").unwrap();
+        let named = resolve_payload(
+            art_yaml,
+            ExecutorType::Unspecified,
+            "linux",
+            Some("Enumerate Linux Groups"),
+        )
+        .unwrap();
+        assert_eq!(named.command, "cat /etc/group");
+
+        let by_idx =
+            resolve_payload(art_yaml, ExecutorType::Unspecified, "linux", Some("3")).unwrap();
+        assert_eq!(by_idx.test_name.as_deref(), Some("Enumerate Linux Groups"));
+
+        let windows =
+            resolve_payload(art_yaml, ExecutorType::Unspecified, "windows", None).unwrap();
         assert_eq!(
             windows.test_name.as_deref(),
             Some("Enumerate Windows Users")
         );
-        assert_eq!(windows.executor, ExecutorType::Powershell);
+        assert_eq!(windows.executor, RunExecutor::Powershell);
         assert_eq!(
             windows.command,
             "Get-LocalUser | Out-File C:\\Temp\\users.txt"
@@ -284,8 +369,34 @@ atomic_tests:
     }
 
     #[test]
+    fn rejects_incompatible_os_and_maps_command_prompt_to_cmd() {
+        let win_only = r#"
+attack_technique: T1033
+atomic_tests:
+  - name: Win CMD Discovery
+    supported_platforms:
+      - windows
+    executor:
+      name: command_prompt
+      command: "whoami /all"
+"#;
+        let err = resolve_payload(win_only, ExecutorType::Unspecified, "linux", None).unwrap_err();
+        assert!(err.contains("no compatible atomic_tests"));
+
+        let win = resolve_payload(win_only, ExecutorType::Unspecified, "windows", None).unwrap();
+        assert_eq!(win.executor, RunExecutor::CmdPrompt);
+    }
+
+    #[test]
     fn empty_payload_returns_error() {
-        let err = resolve_payload("   \n ", ExecutorType::Bash, "linux").unwrap_err();
+        let err = resolve_payload("   \n ", ExecutorType::Bash, "linux", None).unwrap_err();
         assert!(err.contains("empty"));
+    }
+
+    #[test]
+    fn rejects_malformed_art_yaml_instead_of_shell_fallback() {
+        let bad_yaml = "attack_technique: T1087.001\natomic_tests:\n  - name: [unclosed\n";
+        let err = resolve_payload(bad_yaml, ExecutorType::Bash, "linux", None).unwrap_err();
+        assert!(err.contains("invalid ART YAML payload"), "got: {err}");
     }
 }

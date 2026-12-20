@@ -81,10 +81,11 @@ func (ControlActionType) EnumDescriptor() ([]byte, []int) {
 type ExecutorType int32
 
 const (
-	ExecutorType_EXECUTOR_TYPE_UNSPECIFIED ExecutorType = 0
-	ExecutorType_EXECUTOR_TYPE_POWERSHELL  ExecutorType = 1
-	ExecutorType_EXECUTOR_TYPE_BASH        ExecutorType = 2
-	ExecutorType_EXECUTOR_TYPE_PYTHON      ExecutorType = 3
+	ExecutorType_EXECUTOR_TYPE_UNSPECIFIED    ExecutorType = 0
+	ExecutorType_EXECUTOR_TYPE_POWERSHELL     ExecutorType = 1
+	ExecutorType_EXECUTOR_TYPE_BASH           ExecutorType = 2
+	ExecutorType_EXECUTOR_TYPE_PYTHON         ExecutorType = 3
+	ExecutorType_EXECUTOR_TYPE_COMMAND_PROMPT ExecutorType = 4
 )
 
 // Enum value maps for ExecutorType.
@@ -94,12 +95,14 @@ var (
 		1: "EXECUTOR_TYPE_POWERSHELL",
 		2: "EXECUTOR_TYPE_BASH",
 		3: "EXECUTOR_TYPE_PYTHON",
+		4: "EXECUTOR_TYPE_COMMAND_PROMPT",
 	}
 	ExecutorType_value = map[string]int32{
-		"EXECUTOR_TYPE_UNSPECIFIED": 0,
-		"EXECUTOR_TYPE_POWERSHELL":  1,
-		"EXECUTOR_TYPE_BASH":        2,
-		"EXECUTOR_TYPE_PYTHON":      3,
+		"EXECUTOR_TYPE_UNSPECIFIED":    0,
+		"EXECUTOR_TYPE_POWERSHELL":     1,
+		"EXECUTOR_TYPE_BASH":           2,
+		"EXECUTOR_TYPE_PYTHON":         3,
+		"EXECUTOR_TYPE_COMMAND_PROMPT": 4,
 	}
 )
 
@@ -283,6 +286,7 @@ type ExecuteTask struct {
 	Payload          string                 `protobuf:"bytes,5,opt,name=payload,proto3" json:"payload,omitempty"`
 	TimeoutSec       int32                  `protobuf:"varint,6,opt,name=timeout_sec,json=timeoutSec,proto3" json:"timeout_sec,omitempty"`
 	Priority         int32                  `protobuf:"varint,7,opt,name=priority,proto3" json:"priority,omitempty"`
+	ArtTest          string                 `protobuf:"bytes,8,opt,name=art_test,json=artTest,proto3" json:"art_test,omitempty"`
 	unknownFields    protoimpl.UnknownFields
 	sizeCache        protoimpl.SizeCache
 }
@@ -364,6 +368,13 @@ func (x *ExecuteTask) GetPriority() int32 {
 		return x.Priority
 	}
 	return 0
+}
+
+func (x *ExecuteTask) GetArtTest() string {
+	if x != nil {
+		return x.ArtTest
+	}
+	return ""
 }
 
 type ControlAction struct {
@@ -977,7 +988,7 @@ const file_agent_proto_rawDesc = "" +
 	"\rproto_version\x18\a \x01(\tR\fprotoVersion\"F\n" +
 	"\x10RegisterResponse\x12\x1a\n" +
 	"\baccepted\x18\x01 \x01(\bR\baccepted\x12\x16\n" +
-	"\x06reason\x18\x02 \x01(\tR\x06reason\"\x84\x02\n" +
+	"\x06reason\x18\x02 \x01(\tR\x06reason\"\x9f\x02\n" +
 	"\vExecuteTask\x12\x17\n" +
 	"\atask_id\x18\x01 \x01(\tR\x06taskId\x12,\n" +
 	"\x12mitre_technique_id\x18\x02 \x01(\tR\x10mitreTechniqueId\x12\x1f\n" +
@@ -987,7 +998,8 @@ const file_agent_proto_rawDesc = "" +
 	"\apayload\x18\x05 \x01(\tR\apayload\x12\x1f\n" +
 	"\vtimeout_sec\x18\x06 \x01(\x05R\n" +
 	"timeoutSec\x12\x1a\n" +
-	"\bpriority\x18\a \x01(\x05R\bpriority\"\x8f\x01\n" +
+	"\bpriority\x18\a \x01(\x05R\bpriority\x12\x19\n" +
+	"\bart_test\x18\b \x01(\tR\aartTest\"\x8f\x01\n" +
 	"\rControlAction\x127\n" +
 	"\x06action\x18\x01 \x01(\x0e2\x1f.meteor.c2.v1.ControlActionTypeR\x06action\x12\x17\n" +
 	"\atask_id\x18\x02 \x01(\tR\x06taskId\x12,\n" +
@@ -1034,12 +1046,13 @@ const file_agent_proto_rawDesc = "" +
 	"\x19CONTROL_ACTION_TYPE_PAUSE\x10\x01\x12\x1e\n" +
 	"\x1aCONTROL_ACTION_TYPE_RESUME\x10\x02\x12\"\n" +
 	"\x1eCONTROL_ACTION_TYPE_PRIORITIZE\x10\x03\x12\x1d\n" +
-	"\x19CONTROL_ACTION_TYPE_ABORT\x10\x04*}\n" +
+	"\x19CONTROL_ACTION_TYPE_ABORT\x10\x04*\x9f\x01\n" +
 	"\fExecutorType\x12\x1d\n" +
 	"\x19EXECUTOR_TYPE_UNSPECIFIED\x10\x00\x12\x1c\n" +
 	"\x18EXECUTOR_TYPE_POWERSHELL\x10\x01\x12\x16\n" +
 	"\x12EXECUTOR_TYPE_BASH\x10\x02\x12\x18\n" +
-	"\x14EXECUTOR_TYPE_PYTHON\x10\x032\xa3\x01\n" +
+	"\x14EXECUTOR_TYPE_PYTHON\x10\x03\x12 \n" +
+	"\x1cEXECUTOR_TYPE_COMMAND_PROMPT\x10\x042\xa3\x01\n" +
 	"\fAgentService\x12I\n" +
 	"\bRegister\x12\x1d.meteor.c2.v1.RegisterRequest\x1a\x1e.meteor.c2.v1.RegisterResponse\x12H\n" +
 	"\rControlStream\x12\x18.meteor.c2.v1.AgentEvent\x1a\x19.meteor.c2.v1.CoreCommand(\x010\x01B4Z2github.com/X-afe/meteor/orchestrator/pkg/c2v1;c2v1b\x06proto3"

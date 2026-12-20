@@ -44,6 +44,11 @@ impl PartialOrd for QueuedTask {
     }
 }
 
+struct RunningTask {
+    abort_tx: tokio::sync::watch::Sender<bool>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
 /// Coordinates queued and running tasks, control actions, and telemetry emission.
 pub struct Scheduler {
     agent_id: String,
@@ -53,7 +58,8 @@ pub struct Scheduler {
     next_seq: u64,
     max_priority: i32,
     queue: BinaryHeap<QueuedTask>,
-    running: HashMap<String, oneshot::Sender<()>>,
+    running: HashMap<String, RunningTask>,
+    kill_switch_tx: tokio::sync::watch::Sender<bool>,
     event_tx: mpsc::Sender<AgentEvent>,
     done_tx: mpsc::Sender<String>,
     done_rx: mpsc::Receiver<String>,
@@ -62,6 +68,7 @@ pub struct Scheduler {
 impl Scheduler {
     pub fn new(agent_id: String, max_workers: usize, event_tx: mpsc::Sender<AgentEvent>) -> Self {
         let (done_tx, done_rx) = mpsc::channel(64);
+        let (kill_switch_tx, _) = tokio::sync::watch::channel(false);
         Self {
             agent_id,
             max_workers: max_workers.max(1),
@@ -71,6 +78,7 @@ impl Scheduler {
             max_priority: 0,
             queue: BinaryHeap::new(),
             running: HashMap::new(),
+            kill_switch_tx,
             event_tx,
             done_tx,
             done_rx,
@@ -105,6 +113,7 @@ impl Scheduler {
                 _ = shutdown.changed() => {
                     if *shutdown.borrow() {
                         self.abort_all_running().await;
+                        self.join_all_running().await;
                         break;
                     }
                 }
@@ -121,6 +130,7 @@ impl Scheduler {
                         Some(cmd) => self.handle_command(cmd).await,
                         None => {
                             self.abort_all_running().await;
+                            self.join_all_running().await;
                             break;
                         }
                     }
@@ -159,6 +169,19 @@ impl Scheduler {
     }
 
     async fn handle_control_action(&mut self, action: ControlAction) {
+        if action.global_kill_switch {
+            self.paused_global = true;
+            let _ = self.kill_switch_tx.send(true);
+            let drained: Vec<_> = self.queue.drain().collect();
+            for item in drained {
+                self.paused_tasks.remove(&item.task.task_id);
+                self.emit_aborted(&item.task.task_id, "aborted by global kill switch")
+                    .await;
+            }
+            self.abort_all_running().await;
+            return;
+        }
+
         let Ok(kind) = ControlActionType::try_from(action.action) else {
             return;
         };
@@ -174,6 +197,7 @@ impl Scheduler {
             ControlActionType::Resume => {
                 if action.task_id.is_empty() {
                     self.paused_global = false;
+                    let _ = self.kill_switch_tx.send(false);
                 } else {
                     self.paused_tasks.remove(&action.task_id);
                 }
@@ -186,18 +210,9 @@ impl Scheduler {
                 }
             }
             ControlActionType::Abort => {
-                if action.global_kill_switch {
-                    self.paused_global = true;
-                    let drained: Vec<_> = self.queue.drain().collect();
-                    for item in drained {
-                        self.paused_tasks.remove(&item.task.task_id);
-                        self.emit_aborted(&item.task.task_id, "aborted by global kill switch")
-                            .await;
-                    }
-                    self.abort_all_running().await;
-                } else if !action.task_id.is_empty() {
-                    if let Some(tx) = self.running.remove(&action.task_id) {
-                        let _ = tx.send(());
+                if !action.task_id.is_empty() {
+                    if let Some(task) = self.running.get(&action.task_id) {
+                        let _ = task.abort_tx.send(true);
                     } else if self.remove_queued(&action.task_id) {
                         self.paused_tasks.remove(&action.task_id);
                         self.emit_aborted(&action.task_id, "aborted while queued")
@@ -230,9 +245,19 @@ impl Scheduler {
     }
 
     async fn abort_all_running(&mut self) {
-        for (_, tx) in self.running.drain() {
-            let _ = tx.send(());
+        for task in self.running.values() {
+            let _ = task.abort_tx.send(true);
         }
+    }
+
+    async fn join_all_running(&mut self) {
+        let handles: Vec<_> = self.running.drain().map(|(_, t)| t.handle).collect();
+        let _ = tokio::time::timeout(Duration::from_secs(5), async {
+            for handle in handles {
+                let _ = handle.await;
+            }
+        })
+        .await;
     }
 
     async fn dispatch_ready(&mut self) {
@@ -256,13 +281,15 @@ impl Scheduler {
 
     async fn start_task(&mut self, task: ExecuteTask) {
         let exec_type = ExecutorType::try_from(task.executor).unwrap_or(ExecutorType::Unspecified);
-        let resolved = match resolve_payload(&task.payload, exec_type, std::env::consts::OS) {
-            Ok(r) => r,
-            Err(err) => {
-                self.emit_aborted(&task.task_id, &err).await;
-                return;
-            }
-        };
+        let art_test = (!task.art_test.trim().is_empty()).then_some(task.art_test.as_str());
+        let resolved =
+            match resolve_payload(&task.payload, exec_type, std::env::consts::OS, art_test) {
+                Ok(r) => r,
+                Err(err) => {
+                    self.emit_aborted(&task.task_id, &err).await;
+                    return;
+                }
+            };
 
         let started_at = Utc::now().to_rfc3339();
         self.send_event(agent_event::Kind::TaskStarted(TaskStarted {
@@ -274,16 +301,16 @@ impl Scheduler {
         }))
         .await;
 
-        let (abort_tx, abort_rx) = oneshot::channel();
-        self.running.insert(task.task_id.clone(), abort_tx);
+        let (abort_tx, mut abort_rx) = tokio::sync::watch::channel(false);
 
         let agent_id = self.agent_id.clone();
         let event_tx = self.event_tx.clone();
         let done_tx = self.done_tx.clone();
         let task_id = task.task_id.clone();
         let timeout = (task.timeout_sec > 0).then(|| Duration::from_secs(task.timeout_sec as u64));
+        let mut kill_rx = self.kill_switch_tx.subscribe();
 
-        tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
             let (log_tx, mut log_rx) = mpsc::channel::<LogChunk>(64);
             let log_event_tx = event_tx.clone();
             let log_agent_id = agent_id.clone();
@@ -305,14 +332,74 @@ impl Scheduler {
                 }
             });
 
-            let outcome = run_command(
+            let (main_abort_tx, main_abort_rx) = oneshot::channel();
+            let mut main_abort_watch = abort_rx.clone();
+            let main_watcher = tokio::spawn(async move {
+                if *main_abort_watch.borrow() {
+                    let _ = main_abort_tx.send(());
+                    return;
+                }
+                while main_abort_watch.changed().await.is_ok() {
+                    if *main_abort_watch.borrow() {
+                        let _ = main_abort_tx.send(());
+                        break;
+                    }
+                }
+            });
+
+            let mut outcome = run_command(
                 resolved.executor,
                 &resolved.command,
                 timeout,
-                log_tx,
-                abort_rx,
+                log_tx.clone(),
+                main_abort_rx,
             )
             .await;
+            main_watcher.abort();
+
+            if let Some(cleanup) = resolved.cleanup_command
+                && !outcome.aborted
+                && !*kill_rx.borrow()
+                && !*abort_rx.borrow()
+            {
+                let (cleanup_abort_tx, cleanup_abort_rx) = oneshot::channel();
+                let watcher = tokio::spawn(async move {
+                    loop {
+                        if *kill_rx.borrow() || *abort_rx.borrow() {
+                            let _ = cleanup_abort_tx.send(());
+                            break;
+                        }
+                        tokio::select! {
+                            res = kill_rx.changed() => {
+                                if res.is_err() {
+                                    break;
+                                }
+                            }
+                            res = abort_rx.changed() => {
+                                if res.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+                let cleanup_outcome = run_command(
+                    resolved.executor,
+                    &cleanup,
+                    Some(Duration::from_secs(15)),
+                    log_tx,
+                    cleanup_abort_rx,
+                )
+                .await;
+                watcher.abort();
+                if cleanup_outcome.aborted && outcome.exit_code == 0 {
+                    outcome.aborted = true;
+                    outcome.exit_code = cleanup_outcome.exit_code;
+                    outcome.error_message = cleanup_outcome.error_message;
+                }
+            } else {
+                drop(log_tx);
+            }
 
             let _ = log_forwarder.await;
 
@@ -328,6 +415,9 @@ impl Scheduler {
             let _ = event_tx.send(completed).await;
             let _ = done_tx.send(task_id).await;
         });
+
+        self.running
+            .insert(task.task_id, RunningTask { abort_tx, handle });
     }
 
     async fn emit_aborted(&self, task_id: &str, reason: &str) {
@@ -362,6 +452,7 @@ mod tests {
             payload: cmd.to_string(),
             timeout_sec: 5,
             priority,
+            art_test: String::new(),
         }
     }
 
@@ -486,5 +577,250 @@ mod tests {
 
         assert!(aborted_ids.contains(&"t-queued".to_string()));
         assert!(aborted_ids.contains(&"t-running".to_string()));
+    }
+
+    #[tokio::test]
+    async fn global_kill_switch_honored_even_with_pause_action_and_runs_art_cleanup() {
+        let (event_tx, mut event_rx) = mpsc::channel(64);
+        let mut sched = Scheduler::new("bot-1".to_string(), 1, event_tx);
+
+        // Execute ART task with cleanup_command.
+        let art_yaml = r#"
+attack_technique: T1087.001
+atomic_tests:
+  - name: Cleanup Check
+    supported_platforms:
+      - linux
+      - windows
+    executor:
+      name: bash
+      command: "echo main-step"
+      cleanup_command: "echo cleanup-step"
+"#;
+        sched
+            .handle_command(CoreCommand {
+                kind: Some(core_command::Kind::ExecuteTask(ExecuteTask {
+                    task_id: "t-art-clean".to_string(),
+                    mitre_technique_id: "T1087.001".to_string(),
+                    target_host: "target-01".to_string(),
+                    executor: ExecutorType::Unspecified as i32,
+                    payload: art_yaml.to_string(),
+                    timeout_sec: 5,
+                    priority: 1,
+                    art_test: String::new(),
+                })),
+            })
+            .await;
+
+        let mut logs = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Some(evt)) =
+                tokio::time::timeout(Duration::from_millis(500), event_rx.recv()).await
+                && let Some(kind) = evt.kind
+            {
+                match kind {
+                    agent_event::Kind::TaskLog(l) => logs.push(l.chunk),
+                    agent_event::Kind::TaskCompleted(_) => break,
+                    _ => {}
+                }
+            }
+        }
+        assert!(logs.iter().any(|l| l == "main-step"));
+        assert!(logs.iter().any(|l| l == "cleanup-step"));
+
+        // Drain done_rx before kill-switch check.
+        while let Ok(done_id) = sched.done_rx.try_recv() {
+            sched.running.remove(&done_id);
+        }
+
+        sched
+            .handle_command(mk_control(ControlActionType::Pause, "", true))
+            .await;
+        assert!(sched.is_paused_global());
+    }
+
+    #[tokio::test]
+    async fn global_kill_switch_skips_and_aborts_cleanup_command() {
+        let (event_tx, mut event_rx) = mpsc::channel(64);
+        let mut sched = Scheduler::new("bot-1".to_string(), 1, event_tx);
+
+        // Long cleanup_command after a fast main step should abort immediately on kill switch.
+        let art_yaml = r#"
+attack_technique: T1087.001
+atomic_tests:
+  - name: Slow Cleanup
+    supported_platforms:
+      - linux
+      - windows
+    executor:
+      name: bash
+      command: "echo fast-main"
+      cleanup_command: "sleep 15"
+"#;
+        sched
+            .handle_command(CoreCommand {
+                kind: Some(core_command::Kind::ExecuteTask(ExecuteTask {
+                    task_id: "t-kill-clean".to_string(),
+                    mitre_technique_id: "T1087.001".to_string(),
+                    target_host: "target-01".to_string(),
+                    executor: ExecutorType::Unspecified as i32,
+                    payload: art_yaml.to_string(),
+                    timeout_sec: 5,
+                    priority: 1,
+                    art_test: String::new(),
+                })),
+            })
+            .await;
+
+        // Wait until main-step output arrives so cleanup_command is active.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Some(evt)) =
+                tokio::time::timeout(Duration::from_millis(500), event_rx.recv()).await
+                && let Some(agent_event::Kind::TaskLog(l)) = evt.kind
+                && l.chunk == "fast-main"
+            {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let started = tokio::time::Instant::now();
+        sched
+            .handle_command(mk_control(ControlActionType::Abort, "", true))
+            .await;
+
+        let mut completed = false;
+        while tokio::time::Instant::now() < started + Duration::from_secs(2) {
+            if let Ok(Some(evt)) =
+                tokio::time::timeout(Duration::from_millis(500), event_rx.recv()).await
+                && let Some(agent_event::Kind::TaskCompleted(done)) = evt.kind
+                && done.task_id == "t-kill-clean"
+            {
+                completed = true;
+                break;
+            }
+        }
+        assert!(
+            completed,
+            "cleanup_command must abort promptly on kill switch"
+        );
+    }
+
+    #[tokio::test]
+    async fn per_task_abort_cancels_inflight_cleanup_command() {
+        let (event_tx, mut event_rx) = mpsc::channel(64);
+        let mut sched = Scheduler::new("bot-1".to_string(), 1, event_tx);
+
+        let art_yaml = r#"
+attack_technique: T1087.001
+atomic_tests:
+  - name: Per-Task Cleanup Abort
+    supported_platforms:
+      - linux
+      - windows
+    executor:
+      name: bash
+      command: "echo main-done"
+      cleanup_command: "sleep 15"
+"#;
+        sched
+            .handle_command(CoreCommand {
+                kind: Some(core_command::Kind::ExecuteTask(ExecuteTask {
+                    task_id: "t-abort-clean".to_string(),
+                    mitre_technique_id: "T1087.001".to_string(),
+                    target_host: "target-01".to_string(),
+                    executor: ExecutorType::Unspecified as i32,
+                    payload: art_yaml.to_string(),
+                    timeout_sec: 5,
+                    priority: 1,
+                    art_test: String::new(),
+                })),
+            })
+            .await;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Some(evt)) =
+                tokio::time::timeout(Duration::from_millis(500), event_rx.recv()).await
+                && let Some(agent_event::Kind::TaskLog(l)) = evt.kind
+                && l.chunk == "main-done"
+            {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let started = tokio::time::Instant::now();
+        sched
+            .handle_command(mk_control(ControlActionType::Abort, "t-abort-clean", false))
+            .await;
+
+        let mut done_evt = None;
+        while tokio::time::Instant::now() < started + Duration::from_secs(2) {
+            if let Ok(Some(evt)) =
+                tokio::time::timeout(Duration::from_millis(500), event_rx.recv()).await
+                && let Some(agent_event::Kind::TaskCompleted(done)) = evt.kind
+                && done.task_id == "t-abort-clean"
+            {
+                done_evt = Some(done);
+                break;
+            }
+        }
+        let done = done_evt.expect("cleanup_command must abort promptly on per-task Abort");
+        assert_ne!(done.exit_code, 0);
+        assert!(!sched.is_paused_global());
+    }
+
+    #[tokio::test]
+    async fn scheduler_shutdown_joins_active_tasks() {
+        let (event_tx, mut event_rx) = mpsc::channel(64);
+        let (cmd_tx, cmd_rx) = mpsc::channel(16);
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+        let sched = Scheduler::new("bot-1".to_string(), 1, event_tx);
+        let run_handle = tokio::spawn(sched.run(cmd_rx, Duration::from_secs(30), shutdown_rx));
+
+        cmd_tx
+            .send(CoreCommand {
+                kind: Some(core_command::Kind::ExecuteTask(mk_task(
+                    "t-shutdown",
+                    "sleep 15",
+                    1,
+                ))),
+            })
+            .await
+            .unwrap();
+
+        // Wait until task has started before triggering shutdown.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Some(evt)) =
+                tokio::time::timeout(Duration::from_millis(500), event_rx.recv()).await
+                && matches!(evt.kind, Some(agent_event::Kind::TaskStarted(_)))
+            {
+                break;
+            }
+        }
+
+        let _ = shutdown_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(3), run_handle)
+            .await
+            .expect("scheduler must join active tasks on shutdown")
+            .unwrap();
+
+        let mut saw_completed = false;
+        while let Ok(evt) = event_rx.try_recv() {
+            if let Some(agent_event::Kind::TaskCompleted(done)) = evt.kind
+                && done.task_id == "t-shutdown"
+            {
+                saw_completed = true;
+            }
+        }
+        assert!(
+            saw_completed,
+            "expected TaskCompleted emitted before Scheduler::run exited"
+        );
     }
 }

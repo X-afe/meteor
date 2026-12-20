@@ -38,6 +38,7 @@ enum ExecutorType {
   EXECUTOR_TYPE_POWERSHELL = 1;
   EXECUTOR_TYPE_BASH = 2;
   EXECUTOR_TYPE_PYTHON = 3;
+  EXECUTOR_TYPE_COMMAND_PROMPT = 4;
 }
 
 message ExecuteTask {
@@ -48,6 +49,7 @@ message ExecuteTask {
   string payload = 5;
   int32 timeout_sec = 6;
   int32 priority = 7;
+  string art_test = 8;
 }
 
 message ControlAction {

@@ -1,11 +1,19 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use std::fs;
+use std::sync::Arc;
 use std::time::Duration;
 
+use hyper_util::rt::TokioIo;
+use rustls::RootCertStore;
+use rustls_pki_types::pem::PemObject;
+use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
+use tokio_rustls::TlsConnector;
 use tokio_stream::wrappers::ReceiverStream;
-use tonic::transport::{Certificate, Channel, ClientTlsConfig, Identity};
+use tonic::transport::{Channel, Endpoint, Uri};
+use tower::service_fn;
 use tracing::{error, info, warn};
 
 use crate::config::AgentConfig;
@@ -135,16 +143,118 @@ async fn build_mtls_channel(
     let cert_pem = fs::read(&cfg.client_cert)?;
     let key_pem = fs::read(&cfg.client_key)?;
 
-    let tls = ClientTlsConfig::new()
-        .domain_name(cfg.server_name.clone())
-        .ca_certificate(Certificate::from_pem(ca_pem))
-        .identity(Identity::from_pem(cert_pem, key_pem));
+    let mut roots = RootCertStore::empty();
+    for ca in CertificateDer::pem_slice_iter(&ca_pem) {
+        roots.add(ca?)?;
+    }
+    if roots.is_empty() {
+        return Err("no CA certificates found in ca_cert PEM".into());
+    }
 
-    let channel = Channel::from_shared(cfg.endpoint.clone())?
-        .tls_config(tls)?
-        .connect_timeout(Duration::from_secs(10))
-        .connect()
+    let client_certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&cert_pem)
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .collect();
+    if client_certs.is_empty() {
+        return Err("no client certificates found in client_cert PEM".into());
+    }
+    let client_key = PrivateKeyDer::from_pem_slice(&key_pem)?;
+
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut tls_cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .with_root_certificates(roots)
+        .with_client_auth_cert(client_certs, client_key)?;
+    tls_cfg.alpn_protocols = vec![b"h2".to_vec()];
+
+    let connector = TlsConnector::from(Arc::new(tls_cfg));
+    let server_name = ServerName::try_from(cfg.server_name.clone())?.to_owned();
+
+    let endpoint =
+        Endpoint::from_shared(cfg.endpoint.clone())?.connect_timeout(Duration::from_secs(10));
+
+    let channel = endpoint
+        .connect_with_connector(service_fn(move |uri: Uri| {
+            let connector = connector.clone();
+            let server_name = server_name.clone();
+            async move {
+                let (host, port) = resolve_connect_target(&uri)?;
+                let tcp = TcpStream::connect((host.as_str(), port)).await?;
+                let tls = connector.connect(server_name, tcp).await?;
+                Ok::<_, Box<dyn std::error::Error + Send + Sync>>(TokioIo::new(tls))
+            }
+        }))
         .await?;
 
     Ok(channel)
+}
+
+fn resolve_connect_target(uri: &Uri) -> Result<(String, u16), std::io::Error> {
+    let raw_host = uri
+        .host()
+        .ok_or_else(|| std::io::Error::other("missing host in C2 endpoint URI"))?;
+    let host = raw_host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(raw_host);
+    if host.is_empty() {
+        return Err(std::io::Error::other("empty host in C2 endpoint URI"));
+    }
+    let port = uri.port_u16().unwrap_or(443);
+    Ok((host.to_string(), port))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn resolve_connect_target_strips_ipv6_brackets_and_preserves_hosts() {
+        let ipv4: Uri = "https://127.0.0.1:50051".parse().expect("valid ipv4 uri");
+        assert_eq!(
+            resolve_connect_target(&ipv4).expect("ipv4 target"),
+            ("127.0.0.1".to_string(), 50051)
+        );
+
+        let hostname: Uri = "https://meteor-core".parse().expect("valid hostname uri");
+        assert_eq!(
+            resolve_connect_target(&hostname).expect("hostname target"),
+            ("meteor-core".to_string(), 443)
+        );
+
+        let ipv6_loopback: Uri = "https://[::1]:50051".parse().expect("valid ipv6 uri");
+        assert_eq!(
+            resolve_connect_target(&ipv6_loopback).expect("ipv6 target"),
+            ("::1".to_string(), 50051)
+        );
+
+        let ipv6_addr: Uri = "https://[2001:db8::1]:8443"
+            .parse()
+            .expect("valid ipv6 uri");
+        assert_eq!(
+            resolve_connect_target(&ipv6_addr).expect("ipv6 target"),
+            ("2001:db8::1".to_string(), 8443)
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_connect_target_connects_to_ipv6_loopback_socket() {
+        let Ok(listener) = TcpListener::bind("[::1]:0").await else {
+            return;
+        };
+        let port = listener.local_addr().expect("local addr").port();
+        let uri: Uri = format!("https://[::1]:{port}")
+            .parse()
+            .expect("valid ipv6 uri");
+        let (host, resolved_port) = resolve_connect_target(&uri).expect("ipv6 target");
+        let accept_task = tokio::spawn(async move { listener.accept().await });
+        let client_res = TcpStream::connect((host.as_str(), resolved_port)).await;
+        assert!(
+            client_res.is_ok(),
+            "TcpStream::connect failed for {host}:{resolved_port}: {:?}",
+            client_res.err()
+        );
+        let _ = accept_task.await;
+    }
 }
