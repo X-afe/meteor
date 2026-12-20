@@ -99,14 +99,16 @@ type FakeInternet struct {
 	dnsSrv  *DNSServer
 	httpSrv *HTTPServer
 
-	mu       sync.RWMutex
-	events   []Event
-	started  bool
-	closed   bool
-	stopCtx  chan struct{}
-	logMu    sync.Mutex
-	logFile  *os.File
-	closeErr error
+	mu          sync.RWMutex
+	events      []Event
+	lifecycleMu sync.Mutex
+	started     bool
+	closed      bool
+	stopCtx     chan struct{}
+	logMu       sync.Mutex
+	logFile     *os.File
+	closeOnce   sync.Once
+	closeErr    error
 }
 
 // New validates cfg and prepares a FakeInternet instance without binding sockets yet.
@@ -195,16 +197,15 @@ func normalizeConfig(cfg Config) (Config, error) {
 // Start opens the optional JSONL log file and atomically starts all configured responders.
 // If any listener fails to bind, already-started resources are torn down before returning an error.
 func (f *FakeInternet) Start(ctx context.Context) error {
-	f.mu.Lock()
+	f.lifecycleMu.Lock()
+	defer f.lifecycleMu.Unlock()
+
 	if f.started {
-		f.mu.Unlock()
 		return fmt.Errorf("fakeinet: server already started")
 	}
 	if f.closed {
-		f.mu.Unlock()
 		return fmt.Errorf("fakeinet: server already closed")
 	}
-	f.mu.Unlock()
 
 	if logPath := strings.TrimSpace(f.cfg.LogFile); logPath != "" {
 		if dir := filepath.Dir(logPath); dir != "" && dir != "." {
@@ -246,10 +247,8 @@ func (f *FakeInternet) Start(ctx context.Context) error {
 	}
 
 	stopCh := make(chan struct{})
-	f.mu.Lock()
 	f.started = true
 	f.stopCtx = stopCh
-	f.mu.Unlock()
 
 	if ctx != nil && ctx.Done() != nil {
 		go func() {
@@ -265,45 +264,41 @@ func (f *FakeInternet) Start(ctx context.Context) error {
 }
 
 // Close stops all active responders and flushes/closes the JSONL audit log idempotently.
+// Concurrent callers block until teardown finishes and receive the same final error.
 func (f *FakeInternet) Close() error {
 	if f == nil {
 		return nil
 	}
 
-	f.mu.Lock()
-	if f.closed {
-		err := f.closeErr
-		f.mu.Unlock()
-		return err
-	}
-	f.closed = true
-	stopCh := f.stopCtx
-	f.mu.Unlock()
+	f.closeOnce.Do(func() {
+		f.lifecycleMu.Lock()
+		defer f.lifecycleMu.Unlock()
 
-	if stopCh != nil {
-		close(stopCh)
-	}
+		f.closed = true
+		if f.stopCtx != nil {
+			close(f.stopCtx)
+			f.stopCtx = nil
+		}
 
-	var errs []error
-	if f.httpSrv != nil {
-		if err := f.httpSrv.Close(context.Background()); err != nil {
+		var errs []error
+		if f.httpSrv != nil {
+			if err := f.httpSrv.Close(context.Background()); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		if f.dnsSrv != nil {
+			if err := f.dnsSrv.Close(); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		if err := f.closeLogFile(); err != nil {
 			errs = append(errs, err)
 		}
-	}
-	if f.dnsSrv != nil {
-		if err := f.dnsSrv.Close(); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	if err := f.closeLogFile(); err != nil {
-		errs = append(errs, err)
-	}
 
-	combined := errors.Join(errs...)
-	f.mu.Lock()
-	f.closeErr = combined
-	f.mu.Unlock()
-	return combined
+		f.closeErr = errors.Join(errs...)
+	})
+
+	return f.closeErr
 }
 
 func (f *FakeInternet) closeLogFile() error {
@@ -419,6 +414,7 @@ func validateBindIP(rawIP string, allowWildcard bool) (netip.Addr, error) {
 	if err != nil {
 		return netip.Addr{}, fmt.Errorf("invalid bind IP %q: %w", rawIP, err)
 	}
+	addr = addr.Unmap()
 	if addr.IsMulticast() {
 		return netip.Addr{}, fmt.Errorf("bind IP %q must not be multicast", rawIP)
 	}

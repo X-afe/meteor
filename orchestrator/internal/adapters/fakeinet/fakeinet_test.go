@@ -175,11 +175,20 @@ func TestWildcardBindRejectedByDefault(t *testing.T) {
 	if _, err := NewDNSServer(DNSConfig{ListenAddr: "[::]:0", DefaultIPv4: "127.0.0.1"}); err == nil {
 		t.Fatal("expected wildcard :: DNS bind to be rejected by default")
 	}
+	if _, err := NewDNSServer(DNSConfig{ListenAddr: "[::ffff:0.0.0.0]:0", DefaultIPv4: "127.0.0.1"}); err == nil {
+		t.Fatal("expected IPv4-mapped wildcard [::ffff:0.0.0.0] DNS bind to be rejected by default")
+	}
 	if _, err := NewHTTPServer(HTTPConfig{HTTPAddr: "0.0.0.0:0"}); err == nil {
 		t.Fatal("expected wildcard 0.0.0.0 HTTP bind to be rejected by default")
 	}
+	if _, err := NewHTTPServer(HTTPConfig{HTTPSAddr: "[::ffff:0.0.0.0]:0"}); err == nil {
+		t.Fatal("expected IPv4-mapped wildcard [::ffff:0.0.0.0] HTTPS bind to be rejected by default")
+	}
 	if _, err := New(Config{BindIP: "0.0.0.0", DNSPort: 0}); err == nil {
 		t.Fatal("expected wildcard 0.0.0.0 FakeInternet bind to be rejected by default")
+	}
+	if _, err := New(Config{BindIP: "::ffff:0.0.0.0", DNSPort: 0}); err == nil {
+		t.Fatal("expected IPv4-mapped wildcard ::ffff:0.0.0.0 FakeInternet bind to be rejected by default")
 	}
 
 	// Explicit opt-in allows wildcard validation.
@@ -746,6 +755,186 @@ func TestAirgappedC2FakeInetTemplatesValid(t *testing.T) {
 	}
 	if !sawDNS || !sawHTTP {
 		t.Fatalf("expected both T1071.004 and T1071.001 steps, sawDNS=%v sawHTTP=%v", sawDNS, sawHTTP)
+	}
+}
+
+func TestDNSRFC1035WireEdgeCases(t *testing.T) {
+	// 1. Oversized TXT record (> 65535 wire bytes) rejected by NewDNSServer.
+	oversizedTXT := strings.Repeat("X", 65536)
+	if _, err := NewDNSServer(DNSConfig{
+		ListenAddr: "127.0.0.1:0",
+		Records: map[string]DNSRecord{
+			"big.evil.example": {TXT: []string{oversizedTXT}},
+		},
+	}); err == nil {
+		t.Fatal("expected oversized TXT record to be rejected by NewDNSServer")
+	}
+	if _, err := NewDNSServer(DNSConfig{
+		ListenAddr: "127.0.0.1:0",
+		DefaultTXT: oversizedTXT,
+	}); err == nil {
+		t.Fatal("expected oversized DefaultTXT to be rejected by NewDNSServer")
+	}
+
+	// 2. Negative start offset and RFC 1035 255-wire-octet domain limit.
+	if _, _, err := decodeDNSName([]byte{0}, -1); err == nil {
+		t.Fatal("expected error for negative start offset in decodeDNSName")
+	}
+	// 4 labels of 62 bytes = 4*(62+1) = 252 + 1 root = 253 <= 255 (valid).
+	// 4 labels of 63 bytes = 4*(63+1) = 256 + 1 root = 257 > 255 (invalid).
+	// Exact boundary: 3*64 + 62 + 1 root = 255 (valid), vs 3*64 + 63 + 1 root = 256 (invalid).
+	validBoundary := encodeDNSNameRaw(strings.Repeat("a", 63) + "." + strings.Repeat("b", 63) + "." + strings.Repeat("c", 63) + "." + strings.Repeat("d", 61))
+	if len(validBoundary) != 255 {
+		t.Fatalf("expected 255-byte wire name, got %d", len(validBoundary))
+	}
+	if _, _, err := decodeDNSName(validBoundary, 0); err != nil {
+		t.Fatalf("expected 255-wire-octet name to succeed, got %v", err)
+	}
+	tooLongBoundary := encodeDNSNameRaw(strings.Repeat("a", 63) + "." + strings.Repeat("b", 63) + "." + strings.Repeat("c", 63) + "." + strings.Repeat("d", 62))
+	if len(tooLongBoundary) != 256 {
+		t.Fatalf("expected 256-byte wire name, got %d", len(tooLongBoundary))
+	}
+	if _, _, err := decodeDNSName(tooLongBoundary, 0); err == nil {
+		t.Fatal("expected 256-wire-octet name to fail RFC 1035 max length check")
+	}
+
+	// 3. Live server checks: header pointer rejection, TypeANY CNAME deduplication,
+	// DNS 0x20 case preservation, and TCP truncation (TC=1).
+	chunk40k := strings.Repeat("Z", 35000) // ~35138 wire bytes each; 2 records > 65535 TCP limit
+	srv, err := NewDNSServer(DNSConfig{
+		ListenAddr:  "127.0.0.1:0",
+		DefaultIPv4: "10.20.0.2",
+		Records: map[string]DNSRecord{
+			"c2.evil.example": {
+				A: []string{"10.20.0.99"},
+			},
+			"alias.evil.example": {
+				CNAME: "c2.evil.example",
+			},
+			"*.evil.example": {
+				A: []string{"10.20.0.55"},
+			},
+			"huge.evil.example": {
+				TXT: []string{chunk40k, chunk40k},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewDNSServer: %v", err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatalf("DNSServer.Start: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	// 3a. Compression pointer targeting the 12-byte header (offset 4) -> FormErr.
+	hdrPtrPkt := []byte{
+		0x33, 0x44, 0x01, 0x00,
+		0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		0xC0, 0x04, // pointer into header
+		0x00, 0x01, 0x00, 0x01,
+	}
+	resp := sendUDPQuery(t, srv.UDPAddr(), hdrPtrPkt)
+	_, rcode, _ := parseTestDNSResponse(t, resp)
+	if rcode != RCodeFormErr {
+		t.Fatalf("expected FormErr on header compression pointer, got rcode=%d", rcode)
+	}
+
+	// 3b. TypeANY on a CNAME-only record returns exactly 1 CNAME RR (not duplicated 3x).
+	resp = sendUDPQuery(t, srv.UDPAddr(), buildTestDNSQuery(0x3001, "alias.evil.example", TypeANY))
+	_, rcode, answers := parseTestDNSResponse(t, resp)
+	if rcode != RCodeNoError || len(answers) != 1 || answers[0].Type != TypeCNAME {
+		t.Fatalf("expected single CNAME RR for TypeANY on alias.evil.example, got rcode=%d answers=%+v", rcode, answers)
+	}
+
+	// 3c. Mixed-case QNAME (DNS 0x20) preserved verbatim in Question echo, lowercase in QueryEvent.
+	qnameMixed := encodeDNSNameRaw("BeAcOn.EvIl.ExAmPlE")
+	mixedPkt := make([]byte, dnsHeaderSize+len(qnameMixed)+4)
+	binary.BigEndian.PutUint16(mixedPkt[0:2], 0x3002)
+	binary.BigEndian.PutUint16(mixedPkt[2:4], 0x0100)
+	binary.BigEndian.PutUint16(mixedPkt[4:6], 1)
+	copy(mixedPkt[dnsHeaderSize:], qnameMixed)
+	off := dnsHeaderSize + len(qnameMixed)
+	binary.BigEndian.PutUint16(mixedPkt[off:off+2], TypeA)
+	binary.BigEndian.PutUint16(mixedPkt[off+2:off+4], ClassIN)
+
+	resp = sendUDPQuery(t, srv.UDPAddr(), mixedPkt)
+	echoedName, _, err := decodeDNSName(resp, dnsHeaderSize)
+	if err != nil {
+		t.Fatalf("decode echoed QNAME: %v", err)
+	}
+	if echoedName != "BeAcOn.EvIl.ExAmPlE" {
+		t.Fatalf("expected echoed Question QNAME case preserved as BeAcOn.EvIl.ExAmPlE, got %q", echoedName)
+	}
+	_, rcode, answers = parseTestDNSResponse(t, resp)
+	if rcode != RCodeNoError || len(answers) != 1 || net.IP(answers[0].RData).String() != "10.20.0.55" {
+		t.Fatalf("expected wildcard match 10.20.0.55 for mixed-case query, got rcode=%d answers=%+v", rcode, answers)
+	}
+
+	// 3d. TCP response exceeding 65535 bytes truncates cleanly with TC=1 instead of dropping.
+	resp = sendTCPQuery(t, srv.TCPAddr(), buildTestDNSQuery(0x3003, "huge.evil.example", TypeTXT))
+	if len(resp) > dnsMaxTCPMsgSize {
+		t.Fatalf("TCP response exceeded max size: %d", len(resp))
+	}
+	flags := binary.BigEndian.Uint16(resp[2:4])
+	if (flags & 0x0200) == 0 {
+		t.Fatalf("expected TC bit set on truncated oversized TCP response, flags=0x%04x", flags)
+	}
+	_, rcode, answers = parseTestDNSResponse(t, resp)
+	if rcode != RCodeNoError || len(answers) != 1 {
+		t.Fatalf("expected 1 TXT RR before TCP truncation, got rcode=%d len=%d", rcode, len(answers))
+	}
+}
+
+func TestFakeInternetConcurrentCancelAndClose(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "concurrent.jsonl")
+	srv, err := New(Config{
+		BindIP:     "127.0.0.1",
+		DNSPort:    0,
+		HTTPPort:   0,
+		HTTPSPort:  0,
+		SinkholeIP: "10.20.0.2",
+		LogFile:    logPath,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	if err := srv.Start(ctx); err != nil {
+		cancel()
+		t.Fatalf("Start: %v", err)
+	}
+
+	// Open an idle TCP connection to DNS to verify Close() tears down without blocking for dnsTCPTimeout.
+	idleTCP, err := net.DialTimeout("tcp", srv.DNSTCPAddr(), 2*time.Second)
+	if err != nil {
+		cancel()
+		_ = srv.Close()
+		t.Fatalf("dial idle DNS TCP: %v", err)
+	}
+	defer func() { _ = idleTCP.Close() }()
+
+	startClose := time.Now()
+	var wg sync.WaitGroup
+	errs := make([]error, 6)
+	cancel()
+	for i := range errs {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			errs[idx] = srv.Close()
+		}(i)
+	}
+	wg.Wait()
+
+	if elapsed := time.Since(startClose); elapsed > 2*time.Second {
+		t.Fatalf("concurrent cancel+Close took too long (%v), possible TCP shutdown hang", elapsed)
+	}
+	for i, cerr := range errs {
+		if cerr != nil {
+			t.Fatalf("Close caller %d returned error: %v", i, cerr)
+		}
 	}
 }
 

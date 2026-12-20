@@ -168,6 +168,12 @@ func NewDNSServer(cfg DNSConfig) (*DNSServer, error) {
 		defV6 = net.IP(addr.AsSlice())
 	}
 
+	if cfg.DefaultTXT != "" {
+		if _, err := encodeTXTRData(cfg.DefaultTXT); err != nil {
+			return nil, fmt.Errorf("fakeinet dns: default_txt: %w", err)
+		}
+	}
+
 	parsed := make(map[string]parsedDNSRecord, len(cfg.Records))
 	for rawDomain, rec := range cfg.Records {
 		key := normalizeDomainPattern(rawDomain)
@@ -216,6 +222,11 @@ func parseDNSRecord(rec DNSRecord, defaultTTL uint32) (parsedDNSRecord, error) {
 			return parsedDNSRecord{}, fmt.Errorf("invalid AAAA record IP %q", rawIP)
 		}
 		out.aaaa = append(out.aaaa, net.IP(addr.AsSlice()))
+	}
+	for _, txt := range rec.TXT {
+		if _, err := encodeTXTRData(txt); err != nil {
+			return parsedDNSRecord{}, fmt.Errorf("invalid TXT record: %w", err)
+		}
 	}
 	for _, mx := range rec.MX {
 		ex := normalizeDomain(mx.Exchange)
@@ -403,10 +414,15 @@ func (s *DNSServer) serveTCP() {
 			continue
 		}
 		s.mu.Lock()
+		if s.closing.Load() {
+			s.mu.Unlock()
+			_ = conn.Close()
+			return
+		}
 		s.activeConn[conn] = struct{}{}
+		s.wg.Add(1)
 		s.mu.Unlock()
 
-		s.wg.Add(1)
 		go s.handleTCPConn(conn)
 	}
 }
@@ -466,9 +482,10 @@ type dnsHeader struct {
 }
 
 type dnsQuestion struct {
-	Name   string
-	QType  uint16
-	QClass uint16
+	RawName string
+	Name    string
+	QType   uint16
+	QClass  uint16
 }
 
 type dnsRR struct {
@@ -598,9 +615,13 @@ func (s *DNSServer) resolve(q dnsQuestion) ([]dnsRR, uint16) {
 			}
 		}
 	case TypeANY:
-		answers = append(answers, s.resolveA(domain, rec, matched, 0)...)
-		answers = append(answers, s.resolveAAAA(domain, rec, matched, 0)...)
 		if matched {
+			for _, ip := range rec.a {
+				answers = append(answers, makeARR(domain, ip, rec.ttl))
+			}
+			for _, ip := range rec.aaaa {
+				answers = append(answers, makeAAAARR(domain, ip, rec.ttl))
+			}
 			if rec.cname != "" {
 				answers = append(answers, makeCNAMERR(domain, rec.cname, rec.ttl))
 			}
@@ -609,6 +630,16 @@ func (s *DNSServer) resolve(q dnsQuestion) ([]dnsRR, uint16) {
 			}
 			for _, mx := range rec.mx {
 				answers = append(answers, makeMXRR(domain, mx, rec.ttl))
+			}
+		} else {
+			if s.defaultIPv4 != nil {
+				answers = append(answers, makeARR(domain, s.defaultIPv4, s.defaultTTL))
+			}
+			if s.defaultIPv6 != nil {
+				answers = append(answers, makeAAAARR(domain, s.defaultIPv6, s.defaultTTL))
+			}
+			if s.cfg.DefaultTXT != "" {
+				answers = append(answers, makeTXTRR(domain, s.cfg.DefaultTXT, s.defaultTTL))
 			}
 		}
 	}
@@ -725,7 +756,7 @@ func makeCNAMERR(name, target string, ttl uint32) dnsRR {
 	}
 }
 
-func makeTXTRR(name, value string, ttl uint32) dnsRR {
+func encodeTXTRData(value string) ([]byte, error) {
 	raw := []byte(value)
 	var rdata []byte
 	if len(raw) == 0 {
@@ -740,6 +771,18 @@ func makeTXTRR(name, value string, ttl uint32) dnsRR {
 			rdata = append(rdata, raw[:chunkLen]...)
 			raw = raw[chunkLen:]
 		}
+	}
+	if len(rdata) > 65535 {
+		return nil, fmt.Errorf("TXT RDATA length %d exceeds 65535-byte RFC 1035 limit", len(rdata))
+	}
+	return rdata, nil
+}
+
+func makeTXTRR(name, value string, ttl uint32) dnsRR {
+	rdata, err := encodeTXTRData(value)
+	if err != nil {
+		// Defensive fallback if an unvalidated value somehow reached runtime.
+		rdata = rdata[:0]
 	}
 	return dnsRR{
 		Name:  name,
@@ -777,14 +820,15 @@ func parseDNSQuestion(packet []byte, offset int) (dnsQuestion, int, error) {
 	qtype := binary.BigEndian.Uint16(packet[nextOffset : nextOffset+2])
 	qclass := binary.BigEndian.Uint16(packet[nextOffset+2 : nextOffset+4])
 	return dnsQuestion{
-		Name:   normalizeDomain(name),
-		QType:  qtype,
-		QClass: qclass,
+		RawName: strings.TrimSuffix(name, "."),
+		Name:    normalizeDomain(name),
+		QType:   qtype,
+		QClass:  qclass,
 	}, nextOffset + 4, nil
 }
 
 func decodeDNSName(packet []byte, start int) (string, int, error) {
-	if start >= len(packet) {
+	if start < 0 || start >= len(packet) {
 		return "", 0, errDNSFormErr
 	}
 
@@ -793,7 +837,8 @@ func decodeDNSName(packet []byte, start int) (string, int, error) {
 	endOffset := 0
 	jumped := false
 	jumps := 0
-	totalLen := 0
+	// RFC 1035 section 2.3.4 limits wire domain names to 255 octets including the terminating root 0x00.
+	totalLen := 1
 
 	for {
 		if offset >= len(packet) {
@@ -813,7 +858,7 @@ func decodeDNSName(packet []byte, start int) (string, int, error) {
 				return "", 0, errDNSFormErr
 			}
 			ptr := ((length & 0x3F) << 8) | int(packet[offset+1])
-			if ptr >= len(packet) {
+			if ptr < dnsHeaderSize || ptr >= len(packet) {
 				return "", 0, errDNSFormErr
 			}
 			if !jumped {
@@ -851,7 +896,11 @@ func decodeDNSName(packet []byte, start int) (string, int, error) {
 }
 
 func encodeDNSName(name string) []byte {
-	clean := normalizeDomain(name)
+	return encodeDNSNameRaw(normalizeDomain(name))
+}
+
+func encodeDNSNameRaw(name string) []byte {
+	clean := strings.TrimSuffix(strings.TrimSpace(name), ".")
 	if clean == "" {
 		return []byte{0}
 	}
@@ -881,7 +930,11 @@ func buildDNSErrorResponse(id, rdFlag, rcode uint16) []byte {
 }
 
 func buildDNSResponse(id, rdFlag, rcode uint16, q dnsQuestion, answers []dnsRR, isUDP bool) []byte {
-	qNameEncoded := encodeDNSName(q.Name)
+	qNameForWire := q.RawName
+	if qNameForWire == "" {
+		qNameForWire = q.Name
+	}
+	qNameEncoded := encodeDNSNameRaw(qNameForWire)
 
 	// Start with header + question.
 	out := make([]byte, dnsHeaderSize, dnsHeaderSize+len(qNameEncoded)+4+len(answers)*32)
@@ -891,9 +944,18 @@ func buildDNSResponse(id, rdFlag, rcode uint16, q dnsQuestion, answers []dnsRR, 
 	binary.BigEndian.PutUint16(qTail[2:4], q.QClass)
 	out = append(out, qTail[:]...)
 
+	maxSize := dnsMaxTCPMsgSize
+	if isUDP {
+		maxSize = dnsMaxUDPSize
+	}
+
 	included := 0
 	truncated := false
 	for _, rr := range answers {
+		if len(rr.RData) > 65535 {
+			truncated = true
+			break
+		}
 		var rrBuf []byte
 		if normalizeDomain(rr.Name) == normalizeDomain(q.Name) {
 			// Compression pointer to QNAME at byte offset 12 (0xC00C).
@@ -909,7 +971,7 @@ func buildDNSResponse(id, rdFlag, rcode uint16, q dnsQuestion, answers []dnsRR, 
 		rrBuf = append(rrBuf, meta[:]...)
 		rrBuf = append(rrBuf, rr.RData...)
 
-		if isUDP && len(out)+len(rrBuf) > dnsMaxUDPSize {
+		if len(out)+len(rrBuf) > maxSize {
 			truncated = true
 			break
 		}

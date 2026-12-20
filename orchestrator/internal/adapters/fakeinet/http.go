@@ -271,7 +271,11 @@ func (s *HTTPServer) prepareTLSConfig() (*tls.Config, error) {
 	seenIP := map[string]struct{}{"127.0.0.1": {}, "::1": {}}
 	addIP := func(raw string) {
 		addr, err := netip.ParseAddr(strings.TrimSpace(raw))
-		if err != nil || addr.IsUnspecified() {
+		if err != nil {
+			return
+		}
+		addr = addr.Unmap()
+		if addr.IsUnspecified() {
 			return
 		}
 		norm := addr.String()
