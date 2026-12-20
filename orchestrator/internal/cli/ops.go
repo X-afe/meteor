@@ -6,9 +6,11 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -23,20 +25,29 @@ import (
 	"github.com/X-afe/meteor/orchestrator/internal/adapters/images"
 	"github.com/X-afe/meteor/orchestrator/internal/adapters/state"
 	"github.com/X-afe/meteor/orchestrator/internal/core/engine"
+	"github.com/X-afe/meteor/orchestrator/internal/core/ports"
 )
+
+type networkByNameDestroyer interface {
+	DestroyNetworkByName(ctx context.Context, fullName string) error
+}
 
 func newDoctorCmd(v *viper.Viper) *cobra.Command {
 	var bundlePath string
 
 	cmd := &cobra.Command{
 		Use:   "doctor",
-		Short: "Run preflight diagnostics on libvirt sockets, KVM, tools, workspace, and state reconciliation",
+		Short: "Run preflight diagnostics on hypervisor, KVM, tools, workspace, and state reconciliation",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			out := cmd.OutOrStdout()
 			homeDir := expandHome(v.GetString("home-dir"))
-			stateDB := expandHome(v.GetString("state-db"))
-			sock := strings.TrimSpace(v.GetString("libvirt-socket"))
+			stateDSN := resolveStateDSN(v)
+			hvCfg := buildHypervisorConfig(v, homeDir, nil)
+			hvType := strings.ToLower(strings.TrimSpace(hvCfg.Type))
+			if hvType == "" {
+				hvType = hypervisor.ProviderLibvirt
+			}
 
 			var reportBuf bytes.Buffer
 			hasFailure := false
@@ -51,18 +62,20 @@ func newDoctorCmd(v *viper.Viper) *cobra.Command {
 				reportBuf.WriteString(line)
 			}
 
-			if kvmFile, err := os.OpenFile("/dev/kvm", os.O_RDWR, 0); err == nil {
-				_ = kvmFile.Close()
-				checkLine("kvm", true, "/dev/kvm read/write accessible")
-			} else {
-				checkLine("kvm", false, fmt.Sprintf("/dev/kvm unavailable: %v", err))
-			}
-
-			for _, bin := range []string{"qemu-img", "qemu-system-x86_64"} {
-				if binPath, err := exec.LookPath(bin); err == nil {
-					checkLine(bin, true, binPath)
+			if hvType == hypervisor.ProviderLibvirt {
+				if kvmFile, err := os.OpenFile("/dev/kvm", os.O_RDWR, 0); err == nil {
+					_ = kvmFile.Close()
+					checkLine("kvm", true, "/dev/kvm read/write accessible")
 				} else {
-					checkLine(bin, false, err.Error())
+					checkLine("kvm", false, fmt.Sprintf("/dev/kvm unavailable: %v", err))
+				}
+
+				for _, bin := range []string{"qemu-img", "qemu-system-x86_64"} {
+					if binPath, err := exec.LookPath(bin); err == nil {
+						checkLine(bin, true, binPath)
+					} else {
+						checkLine(bin, false, err.Error())
+					}
 				}
 			}
 
@@ -74,40 +87,56 @@ func newDoctorCmd(v *viper.Viper) *cobra.Command {
 				}
 			}
 
-			var store *state.SQLiteStore
+			var store ports.StatePort
 			var rangeSummaries []map[string]any
-			if _, statErr := os.Stat(stateDB); os.IsNotExist(statErr) {
-				checkLine("state-db", false, fmt.Sprintf("%s missing (run `meteor init`)", stateDB))
-			} else if statErr != nil {
-				checkLine("state-db", false, statErr.Error())
-			} else {
-				opened, dbErr := state.OpenSQLite(stateDB)
+			if state.IsPostgresDSN(stateDSN) {
+				opened, _, closeStore, dbErr := openCLIStateStore(v, nil, nil)
 				if dbErr != nil {
 					checkLine("state-db", false, dbErr.Error())
 				} else {
 					store = opened
-					defer func() { _ = store.Close() }()
+					defer closeStore()
 					ranges, _ := store.ListRanges(cmd.Context())
-					checkLine("state-db", true, fmt.Sprintf("%s (ranges=%d)", stateDB, len(ranges)))
+					checkLine("state-db", true, fmt.Sprintf("%s (ranges=%d)", redactStateDSN(stateDSN), len(ranges)))
+				}
+			} else if _, statErr := os.Stat(stateDSN); os.IsNotExist(statErr) {
+				checkLine("state-db", false, fmt.Sprintf("%s missing (run `meteor init`)", stateDSN))
+			} else if statErr != nil {
+				checkLine("state-db", false, statErr.Error())
+			} else {
+				opened, _, closeStore, dbErr := openCLIStateStore(v, nil, nil)
+				if dbErr != nil {
+					checkLine("state-db", false, dbErr.Error())
+				} else {
+					store = opened
+					defer closeStore()
+					ranges, _ := store.ListRanges(cmd.Context())
+					checkLine("state-db", true, fmt.Sprintf("%s (ranges=%d)", stateDSN, len(ranges)))
 				}
 			}
 
 			var managedDoms, managedNets []string
-			hv, hvErr := hypervisor.ConnectLibvirt(sock)
+			hv, hvErr := hypervisor.NewHypervisor(cmd.Context(), hvCfg)
 			if hvErr != nil {
-				checkLine("libvirt", false, hvErr.Error())
+				checkLine(hvType, false, hvErr.Error())
 			} else {
-				defer func() { _ = hv.Close() }()
-				doms, dErr := hv.ListManagedDomains(cmd.Context())
-				nets, nErr := hv.ListManagedNetworks(cmd.Context())
-				if dErr != nil || nErr != nil {
-					checkLine("libvirt", false, fmt.Sprintf("domainsErr=%v networksErr=%v", dErr, nErr))
-				} else {
-					for _, d := range doms {
-						managedDoms = append(managedDoms, d.Name)
+				if closer, ok := hv.(io.Closer); ok {
+					defer func() { _ = closer.Close() }()
+				}
+				if inspector, ok := hv.(engine.HypervisorInspector); ok {
+					doms, dErr := inspector.ListManagedDomains(cmd.Context())
+					nets, nErr := inspector.ListManagedNetworks(cmd.Context())
+					if dErr != nil || nErr != nil {
+						checkLine(hvType, false, fmt.Sprintf("domainsErr=%v networksErr=%v", dErr, nErr))
+					} else {
+						for _, d := range doms {
+							managedDoms = append(managedDoms, d.Name)
+						}
+						managedNets = append(managedNets, nets...)
+						checkLine(hvType, true, fmt.Sprintf("connected (managed_domains=%d, managed_networks=%d)", len(doms), len(nets)))
 					}
-					managedNets = append(managedNets, nets...)
-					checkLine("libvirt", true, fmt.Sprintf("connected (managed_domains=%d, managed_networks=%d)", len(doms), len(nets)))
+				} else {
+					checkLine(hvType, true, "connected")
 				}
 
 				if store != nil {
@@ -232,39 +261,50 @@ func newCleanupCmd(v *viper.Viper) *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "cleanup",
-		Short: "Detect and optionally remove orphaned meteor-* libvirt domains and networks",
+		Short: "Detect and optionally remove orphaned meteor-* domains and networks",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			homeDir := expandHome(v.GetString("home-dir"))
-			stateDB := expandHome(v.GetString("state-db"))
-			sock := strings.TrimSpace(v.GetString("libvirt-socket"))
+			stateDSN := resolveStateDSN(v)
+			hvCfg := buildHypervisorConfig(v, homeDir, nil)
 
-			hv, err := hypervisor.ConnectLibvirt(sock)
+			hv, err := hypervisor.NewHypervisor(cmd.Context(), hvCfg)
 			if err != nil {
 				return err
 			}
-			defer func() { _ = hv.Close() }()
+			if closer, ok := hv.(io.Closer); ok {
+				defer func() { _ = closer.Close() }()
+			}
 
 			var report engine.ReconcileReport
-			if _, statErr := os.Stat(stateDB); errors.Is(statErr, os.ErrNotExist) {
-				doms, dErr := hv.ListManagedDomains(cmd.Context())
-				if dErr != nil {
-					return dErr
+			hasSQLiteMissing := false
+			if !state.IsPostgresDSN(stateDSN) {
+				if _, statErr := os.Stat(stateDSN); errors.Is(statErr, os.ErrNotExist) {
+					hasSQLiteMissing = true
+				} else if statErr != nil {
+					return statErr
 				}
-				nets, nErr := hv.ListManagedNetworks(cmd.Context())
-				if nErr != nil {
-					return nErr
+			}
+
+			if hasSQLiteMissing {
+				if inspector, ok := hv.(engine.HypervisorInspector); ok {
+					doms, dErr := inspector.ListManagedDomains(cmd.Context())
+					if dErr != nil {
+						return dErr
+					}
+					nets, nErr := inspector.ListManagedNetworks(cmd.Context())
+					if nErr != nil {
+						return nErr
+					}
+					report.OrphanDomains = doms
+					report.OrphanNetworks = nets
 				}
-				report.OrphanDomains = doms
-				report.OrphanNetworks = nets
-			} else if statErr != nil {
-				return statErr
 			} else {
-				store, err := state.OpenSQLite(stateDB)
+				store, _, closeStore, err := openCLIStateStore(v, nil, nil)
 				if err != nil {
 					return err
 				}
-				defer func() { _ = store.Close() }()
+				defer closeStore()
 
 				eng := engine.NewRangeEngine(hv, store, &imageAssetPreparer{store: images.NewStore(homeDir)})
 				report, err = eng.Reconcile(cmd.Context())
@@ -297,7 +337,11 @@ func newCleanupCmd(v *viper.Viper) *cobra.Command {
 				_, _ = fmt.Fprintf(out, "Destroyed orphan domain %q\n", d.Name)
 			}
 			for _, n := range report.OrphanNetworks {
-				if err := hv.DestroyNetworkByName(cmd.Context(), n); err != nil {
+				if byName, ok := hv.(networkByNameDestroyer); ok {
+					if err := byName.DestroyNetworkByName(cmd.Context(), n); err != nil {
+						return err
+					}
+				} else if err := hv.DestroyNetwork(cmd.Context(), "", n); err != nil {
 					return err
 				}
 				_, _ = fmt.Fprintf(out, "Destroyed orphan network %q\n", n)
@@ -306,6 +350,6 @@ func newCleanupCmd(v *viper.Viper) *cobra.Command {
 		},
 	}
 
-	cmd.Flags().BoolVar(&force, "force", false, "Destroy orphaned meteor-* libvirt domains and networks")
+	cmd.Flags().BoolVar(&force, "force", false, "Destroy orphaned meteor-* domains and networks")
 	return cmd
 }

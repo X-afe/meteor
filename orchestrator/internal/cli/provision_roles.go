@@ -36,14 +36,20 @@ func orderNodesForProvisioning(nodes []domain.Node) []domain.Node {
 	}
 	bucket(func(n domain.Node) bool { return nodeHasRole(n, "siem-wazuh") })
 	bucket(func(n domain.Node) bool {
-		return !nodeHasRole(n, "siem-wazuh") && (nodeHasRole(n, "ad-dc") || nodeHasRole(n, "domain-controller"))
+		return !nodeHasRole(n, "siem-wazuh") && nodeHasRole(n, "fake-internet")
 	})
 	bucket(func(n domain.Node) bool {
-		return !nodeHasRole(n, "siem-wazuh") && !nodeHasRole(n, "ad-dc") && !nodeHasRole(n, "domain-controller") &&
+		return !nodeHasRole(n, "siem-wazuh") && !nodeHasRole(n, "fake-internet") &&
+			(nodeHasRole(n, "ad-dc") || nodeHasRole(n, "domain-controller"))
+	})
+	bucket(func(n domain.Node) bool {
+		return !nodeHasRole(n, "siem-wazuh") && !nodeHasRole(n, "fake-internet") &&
+			!nodeHasRole(n, "ad-dc") && !nodeHasRole(n, "domain-controller") &&
 			(nodeHasRole(n, "ad-member") || nodeHasRole(n, "domain-member"))
 	})
 	bucket(func(n domain.Node) bool {
-		return !nodeHasRole(n, "siem-wazuh") && !nodeHasRole(n, "ad-dc") && !nodeHasRole(n, "domain-controller") &&
+		return !nodeHasRole(n, "siem-wazuh") && !nodeHasRole(n, "fake-internet") &&
+			!nodeHasRole(n, "ad-dc") && !nodeHasRole(n, "domain-controller") &&
 			!nodeHasRole(n, "ad-member") && !nodeHasRole(n, "domain-member")
 	})
 	return ordered
@@ -132,6 +138,11 @@ func provisionNodeRoles(
 		adDomain := resolveADDomain(node, topo)
 		if err := provisionADRole(ctx, prov, target, srv, "ad-member-join.ps1", dcIP, adDomain, adAuthKind, waitTimeout, warnLog); err != nil {
 			return fmt.Errorf("provision ad-member on %q: %w", node.ID, err)
+		}
+	}
+	if nodeHasRole(node, "fake-internet") && !isWin {
+		if err := provisionFakeInternet(ctx, prov, target, node, topo, srv, warnLog); err != nil {
+			return fmt.Errorf("provision fake-internet on %q: %w", node.ID, err)
 		}
 	}
 	if nodeHasRole(node, "meteor-bot") {
@@ -390,6 +401,79 @@ func provisionWazuhAgent(
 	}
 
 	warnLog("wazuh-agent.deb/.rpm not staged in artifact cache; skipping wazuh-agent install on %q", target.NodeID)
+	return nil
+}
+
+func nodeDataIP(node domain.Node, topo domain.Topology) string {
+	mgmtName := ""
+	for _, n := range topo.Networks {
+		if n.Management {
+			mgmtName = n.Name
+			break
+		}
+	}
+	for _, iface := range node.Interfaces {
+		if iface.Network != mgmtName && strings.TrimSpace(iface.IP) != "" {
+			return strings.TrimSpace(iface.IP)
+		}
+	}
+	return nodeManagementIP(node, topo)
+}
+
+func resolveFakeInternetNodeIP(topo domain.Topology) (string, string) {
+	for _, n := range topo.Nodes {
+		if nodeHasRole(n, "fake-internet") {
+			if ip := nodeDataIP(n, topo); ip != "" {
+				return n.ID, ip
+			}
+		}
+	}
+	return "", ""
+}
+
+func provisionFakeInternet(
+	ctx context.Context,
+	prov ports.ProvisionerPort,
+	target ports.Target,
+	node domain.Node,
+	topo domain.Topology,
+	srv *staging.EphemeralServer,
+	warnLog func(format string, args ...any),
+) error {
+	url, err := srv.ArtifactURL("meteor-linux-amd64")
+	if err != nil {
+		warnLog("meteor-linux-amd64 not staged in artifact cache; skipping remote fake-internet launch on %q (stage meteor-linux-amd64 or run `meteor load --fake-internet`)", target.NodeID)
+		return nil
+	}
+	expectedSHA, err := srv.ArtifactSHA256("meteor-linux-amd64")
+	if err != nil {
+		return fmt.Errorf("meteor-linux-amd64 sha256 unavailable: %w", err)
+	}
+
+	bindIP := nodeDataIP(node, topo)
+	if bindIP == "" {
+		bindIP = target.Host
+	}
+	verifyCmd := shVerifySHA256Cmd("/usr/local/bin/meteor", expectedSHA)
+	cmd := fmt.Sprintf(
+		"sudo mkdir -p /usr/local/bin /var/log/meteor && sudo chown \"$(id -u):$(id -g)\" /var/log/meteor && sudo chmod 0750 /var/log/meteor && "+
+			"sudo curl -fsSL -H %s %s -o /usr/local/bin/meteor && %s && sudo chmod 0755 /usr/local/bin/meteor && "+
+			"if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then "+
+			"UNIT=$(printf '[Unit]\\nDescription=METEOR Fake Internet Responder\\nAfter=network-online.target\\n\\n[Service]\\nType=simple\\nUser=%%s\\nGroup=%%s\\nExecStart=/usr/local/bin/meteor fakeinet start --bind \"%%s\" --sinkhole-ip \"%%s\" --dns-port 5353 --http-port 8080 --https-port 8443 --log-file /var/log/meteor/fakeinet.jsonl\\nStandardOutput=append:/var/log/meteor/fakeinet.log\\nStandardError=append:/var/log/meteor/fakeinet.log\\nRestart=on-failure\\n\\n[Install]\\nWantedBy=multi-user.target\\n' \"$(id -un)\" \"$(id -gn)\" %s %s); "+
+			"printf '%%s' \"$UNIT\" | sudo tee /etc/systemd/system/meteor-fakeinet.service >/dev/null && sudo systemctl daemon-reload && sudo systemctl enable --now meteor-fakeinet.service && sleep 0.5 && (sudo systemctl is-active --quiet meteor-fakeinet.service || { sudo tail -n 20 /var/log/meteor/fakeinet.log >&2; exit 1; }); "+
+			"else nohup /usr/local/bin/meteor fakeinet start --bind %s --sinkhole-ip %s --dns-port 5353 --http-port 8080 --https-port 8443 --log-file /var/log/meteor/fakeinet.jsonl >/var/log/meteor/fakeinet.log 2>&1 </dev/null & pid=$!; sleep 0.5; kill -0 \"$pid\"; fi",
+		shQuote("Authorization: Bearer "+srv.Token()),
+		shQuote(url),
+		verifyCmd,
+		shQuote(bindIP),
+		shQuote(bindIP),
+		shQuote(bindIP),
+		shQuote(bindIP),
+	)
+	res, execErr := prov.Exec(ctx, target, cmd)
+	if execErr != nil || res.ExitCode != 0 {
+		return fmt.Errorf("linux fake-internet launch failed (exit=%d stderr=%q): %v", res.ExitCode, res.Stderr, execErr)
+	}
 	return nil
 }
 

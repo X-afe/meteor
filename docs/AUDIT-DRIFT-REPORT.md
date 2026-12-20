@@ -2,14 +2,14 @@
 
 - **Audit Date:** 2026-12-20 (updated from initial 2026-12-03 baseline)
 - **Repository:** `/home/danny/allprojects/meteor` (`main`)
-- **Audited Against:** `AGENTS.md`, `docs/ROADMAP.md`, `docs/adr/0001-initial-architecture.md`, `README.md`, `.no-mistakes.yaml`, `Makefile`, `.golangci.yml`, `.github/workflows/ci.yml`, `schemas/topology.schema.json`, `schemas/scenario.schema.json`, and original METEOR SRS / Architecture / Security / Risk specifications.
+- **Audited Against:** `AGENTS.md`, `docs/ROADMAP.md`, `docs/adr/0001-initial-architecture.md`, `docs/adr/0002-v02-platform-and-adapters.md`, `README.md`, `.no-mistakes.yaml`, `Makefile`, `.golangci.yml`, `.github/workflows/ci.yml`, `schemas/topology.schema.json`, `schemas/scenario.schema.json`, and original METEOR SRS / Architecture / Security / Risk specifications.
 
 ---
 
 ## 1. Executive Summary
 
-- **Open Drifts & Bugs:** **0 remaining (`0 P0`, `0 P1`, `0 P2`, `0 P3`)** - all 4 previously open drifts (`DRIFT-P2-01` through `DRIFT-P3-01`) plus 5 additional real-world live-KVM integration bugs uncovered during QEMU/libvirt execution have been resolved and verified.
-- **Verification Baseline:** `make check` (`gofmt`, `go vet`, `golangci-lint` with `0 issues`, `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `schemas/*.json`), `make build-agents` (`x86_64-unknown-linux-musl` + `x86_64-pc-windows-gnu`), Windows `cargo clippy --target x86_64-pc-windows-gnu --all-targets -- -D warnings`, uncached `CGO_ENABLED=0 go test -count=1 ./...` (all 13 Go test packages), `go test -race -count=1 ./...`, `25/25` Rust tests, `make proto` zero-diff check, schema parity checks, and isolated live multi-VM KVM/QEMU E2E (`init`, `doctor`, `image import`, `validate`, `apply`, `load` with TLS 1.3 mTLS C2 + TLS 1.3 Wazuh webhook 100% 4-key MTTD correlation, `snapshot create/revert`, `stop`, `destroy`, `cleanup`) all passed.
+- **Open Drifts & Bugs:** **0 remaining (`0 P0`, `0 P1`, `0 P2`, `0 P3`)** - all v0.1 drifts, live-KVM integration bugs, and v0.2 platform expansion milestones have been integrated, cross-wired, and verified.
+- **Verification Baseline (v0.2):** `make check` (`gofmt`, `go vet`, `golangci-lint` with `0 issues`, `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `web/` `tsc --noEmit` + Vitest `4 files / 19 tests` + `vite build`, `schemas/*.json`), `make build-agents` (`x86_64-unknown-linux-musl` + `x86_64-pc-windows-gnu`), uncached `CGO_ENABLED=0 go test -count=1 ./...` (all **16** Go test packages), `go test -race -count=1 ./...` (all **16** Go test packages), `25/25` Rust tests, `make proto` zero-diff check, Hexagonal boundary audit (empty), zero-`cgo` dependency audit (empty), schema parity checks, and live `api.Server` + built `web/dist` SPA + RFC 6455 WebSocket E2E all passed.
 - **Windows Media Note:** Live Windows Server 2022 VM boot and AD promotion E2E remain external/pending user-supplied Windows Server 2022 evaluation ISO and `virtio-win.iso` media (verified up through `meteor image build win2022 --dry-run`, `OEMDRV` `autounattend.xml` + `unattend.xml` (`sysprep`) ISO generation, WinRM HTTPS/NTLM and Kerberos wire tests, and `x86_64-pc-windows-gnu` cross-compilation/clippy).
 
 ---
@@ -103,3 +103,31 @@ A full Phase 1-5 re-audit against `ROADMAP.md` and `docs/adr/0001-initial-archit
    - Hardened `TestThreeNodeWazuhLabEndToEnd` to validate unmodified `templates/three-node-wazuh-lab/topology.yaml` and `scenario.yaml` (executing `linux-system-info-discovery` on real `meteor-bot`), exercise real staging + PKI + TLS 1.3 mTLS + TLS 1.3 Bearer webhook + live `ControlStream` `Pause -> Prioritize -> Resume` + run-scoped 4-key MTTD + Bubble Tea v2 TUI rendering.
 4. **Toolchain, Makefile & Gate Alignment:**
    - Aligned local `mise` `go@1.27.5` binaries (`golangci-lint`, `protoc-gen-go`, `protoc-gen-go-grpc`), added `make stage-artifacts`, aligned `.no-mistakes.yaml` on `agy -p`, and verified full `make check` (`25/25` Rust tests, all 13 Go test packages, `golangci-lint` `0 issues`), `make build-agents`, `make proto` zero-diff, `go test -race -count=1 ./...`, Hexagonal boundary, and `CGO_ENABLED=0` checks.
+
+---
+
+## 6. v0.2 Platform Expansion Integration & Verification (2026-12-20)
+
+All five v0.2 workstreams were independently verified and merged cleanly into `main`, then cross-wired across the CLI, core engine, API server, Makefile, CI, and documentation (see [ADR 0002](./adr/0002-v02-platform-and-adapters.md)):
+
+1. **Multi-Backend Hypervisor Adapters (`swarm-v2-hypervisors-74ff0198`):**
+   - Added pure-Go `ProxmoxAdapter` (`/api2/json`), `VMwareAdapter` (`/api/session` + `/api/vcenter/*`), and `OpenTofuAdapter` (pure-Go HCL for `aws`/`gcp`/`azure`) plus `NewHypervisor` factory (`factory.go`), all implementing `ports.HypervisorPort` and `engine.HypervisorInspector`.
+   - Cross-wired persistent `--hypervisor libvirt|proxmox|vmware|opentofu` (`METEOR_HYPERVISOR` / `hypervisor.*` Viper config) across `apply`, `stop`, `destroy`, `snapshot`, `doctor`, and `cleanup`.
+2. **Built-In Fake Internet Node (`swarm-v2-fakeinet-a9e733b9`):**
+   - Added pure-Go RFC 1035 UDP/TCP DNS and INetSim-compatible HTTP/HTTPS responder (`adapters/fakeinet`) with `RangePKI` dynamic SNI TLS, wildcard bind protection, `meteor fakeinet start`, and `templates/airgapped-c2-fakeinet/`.
+   - Cross-wired `fake-internet` node role ordering and provisioning in `cli/provision_roles.go`, in-process `meteor load --fake-internet`, and schema/CLI validation tests for `templates/airgapped-c2-fakeinet/`.
+3. **Multi-SIEM Telemetry & Purple Team Scoring (`swarm-v2-purple-siem-1cc66936`):**
+   - Added `ELKNormalizer` (Kibana Detection Engine + Watcher + ECS + NDJSON), `CustomMappingNormalizer` (JSONPath `FieldMapping` with Splunk/Sentinel presets), Purple Team webhook ingestion (`/api/v1/webhooks/{provider}/triage|contain`), `engine.PurpleTracker`, and `meteor purple scorecard|triage|contain`.
+   - Cross-wired `SIEMProvider` attribution in `engine.MTTDCorrelator`, full `domain.MTTDRecord` analyst/provider ingestion in `engine.PurpleTracker`, direct `StatePort.RecordTriage`/`RecordContainment` calls in `cli/purple.go`, and live `SubscribePurpleEvents` -> `PurpleTracker` -> `StatePort` persistence in `cli/load.go`.
+4. **Pure-Go PostgreSQL `StatePort` & Multi-User RBAC API Server (`swarm-v2-core-api-adbab245`):**
+   - Added pure-Go `pgx/v5` PostgreSQL adapter (`adapters/state/postgres.go`), unified `state.OpenStore`, RBAC (`viewer`/`operator`/`admin`), SHA-256 API tokens, owner-scoped ranges, `adapters/api` REST + RFC 6455 WebSocket (`coder/websocket`) server with `os.OpenRoot` SPA handler, and `meteor serve`.
+   - Cross-wired persistent `--state-dsn` (`METEOR_STATE_DSN`) and `--state-key-file` uniformly across all CLI commands (`init`, `apply`, `load`, `stop`, `destroy`, `snapshot`, `doctor`, `cleanup`, `tui`, `serve`, `purple`).
+5. **React + TypeScript Web Dashboard & Topology Visualizer (`swarm-v2-dashboard-24140303`):**
+   - Added `web/` React 19 + TypeScript + Vite SPA featuring interactive SVG `TopologyVisualizer`, `PurpleScorecard`, `C2Console`, and `AuthGate` with zero mock data (`4 files, 19/19` Vitest tests).
+   - Wired `make test-web`, `make build-web`, `make check`, `.github/workflows/ci.yml` (`oven-sh/setup-bun@v2`), and `TestDashboardAndAPILiveE2E` verifying `api.Server` serving the built `web/dist` bundle alongside live REST and RFC 6455 WebSocket streaming.
+6. **Full Verification Gate Results:**
+   - `make check` (`gofmt`, `go vet`, `golangci-lint` `0 issues`, `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `web` typecheck + `19/19` Vitest + `vite build`, all **16** Go test packages, `25/25` Rust tests, static builds): **PASS**.
+   - `make build-agents` (`x86_64-unknown-linux-musl` + `x86_64-pc-windows-gnu`): **PASS**.
+   - `make proto`: **PASS (0 diff)**.
+   - `CGO_ENABLED=0 go test -count=1 ./...` and `go test -race -count=1 ./...`: **PASS (16/16 packages)**.
+   - Hexagonal boundary audit, zero-`cgo` dependency audit, and zero em-dash audit: **PASS (clean)**.

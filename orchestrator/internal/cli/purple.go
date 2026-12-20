@@ -13,20 +13,10 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 
-	"github.com/X-afe/meteor/orchestrator/internal/adapters/state"
 	"github.com/X-afe/meteor/orchestrator/internal/core/domain"
 	"github.com/X-afe/meteor/orchestrator/internal/core/engine"
 	"github.com/X-afe/meteor/orchestrator/internal/core/ports"
 )
-
-// purpleStateStore captures the v0.2 StatePort triage/containment persistence extension.
-// When the active StatePort implements these methods, CLI mutations persist full analyst,
-// notes, and containment action metadata natively; otherwise they fall back cleanly to
-// validating via PurpleTracker and persisting timestamps through RecordMTTD.
-type purpleStateStore interface {
-	RecordTriage(ctx context.Context, rangeID, taskID, analyst, notes string, triagedAt time.Time) (*domain.MTTDRecord, error)
-	RecordContainment(ctx context.Context, rangeID, taskID, analyst, action string, containedAt time.Time) (*domain.MTTDRecord, error)
-}
 
 // NewPurpleCmd exports the Purple Team scoring and lifecycle command group.
 func NewPurpleCmd(v *viper.Viper) *cobra.Command {
@@ -56,11 +46,11 @@ func newPurpleScorecardCmd(v *viper.Viper) *cobra.Command {
 		Short: "Display the Purple Team MTTD/MTTT/MTTC scorecard for a range",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			store, err := state.OpenSQLite(expandHome(v.GetString("state-db")))
+			store, _, closeStore, err := openCLIStateStore(v, nil, nil)
 			if err != nil {
 				return err
 			}
-			defer func() { _ = store.Close() }()
+			defer closeStore()
 
 			resolvedRange, err := resolvePurpleRangeID(cmd.Context(), store, rangeID)
 			if err != nil {
@@ -117,11 +107,11 @@ func newPurpleTriageCmd(v *viper.Viper) *cobra.Command {
 				return err
 			}
 
-			store, err := state.OpenSQLite(expandHome(v.GetString("state-db")))
+			store, _, closeStore, err := openCLIStateStore(v, nil, nil)
 			if err != nil {
 				return err
 			}
-			defer func() { _ = store.Close() }()
+			defer closeStore()
 
 			resolvedRange, err := resolvePurpleRangeID(cmd.Context(), store, rangeID)
 			if err != nil {
@@ -185,11 +175,11 @@ func newPurpleContainCmd(v *viper.Viper) *cobra.Command {
 				return err
 			}
 
-			store, err := state.OpenSQLite(expandHome(v.GetString("state-db")))
+			store, _, closeStore, err := openCLIStateStore(v, nil, nil)
 			if err != nil {
 				return err
 			}
-			defer func() { _ = store.Close() }()
+			defer closeStore()
 
 			resolvedRange, err := resolvePurpleRangeID(cmd.Context(), store, rangeID)
 			if err != nil {
@@ -305,53 +295,30 @@ func recordPurpleMilestone(
 		persistTS = *validated.ContainedAt
 	}
 
-	if ps, ok := store.(purpleStateStore); ok {
-		var rec *domain.MTTDRecord
-		if evt.Kind == engine.PurpleEventTriage {
-			rec, err = ps.RecordTriage(ctx, evt.RangeID, evt.TaskID, evt.Analyst, evt.Notes, persistTS)
-		} else {
-			rec, err = ps.RecordContainment(ctx, evt.RangeID, evt.TaskID, evt.Analyst, evt.Action, persistTS)
-		}
-		if err != nil {
-			return engine.PurpleTimelineEntry{}, err
-		}
-		if rec == nil {
-			return engine.PurpleTimelineEntry{}, fmt.Errorf("state: %s returned nil record for range %q task %q", evt.Kind, evt.RangeID, evt.TaskID)
-		}
-
-		// Preserve store-persisted timestamps while attaching CLI analyst/notes/action metadata.
-		persistedTracker := engine.NewPurpleTracker(engine.WithAllowPreDetectionLifecycle(true))
-		persistedTracker.IngestMTTDRecord(*rec)
-		entries := persistedTracker.Entries()
-		if len(entries) == 0 {
-			return engine.PurpleTimelineEntry{}, fmt.Errorf("state: %s returned record with empty task_id for range %q", evt.Kind, evt.RangeID)
-		}
-		entry := entries[0]
-		if evt.Kind == engine.PurpleEventTriage {
-			entry.TriageAnalyst = evt.Analyst
-			entry.TriageNotes = evt.Notes
-		} else {
-			entry.ContainmentAnalyst = evt.Analyst
-			entry.ContainmentAction = evt.Action
-		}
-		if entry.SIEMProvider == "" {
-			entry.SIEMProvider = evt.Provider
-		}
-		return entry, nil
-	}
-
-	// Fallback path when StatePort does not yet expose RecordTriage/RecordContainment:
-	// persist validated TriagedAt/ContainedAt via RecordMTTD.
-	updated := *target
+	var rec *domain.MTTDRecord
 	if evt.Kind == engine.PurpleEventTriage {
-		updated.TriagedAt = validated.TriagedAt
+		rec, err = store.RecordTriage(ctx, evt.RangeID, evt.TaskID, evt.Analyst, evt.Notes, persistTS)
 	} else {
-		updated.ContainedAt = validated.ContainedAt
+		rec, err = store.RecordContainment(ctx, evt.RangeID, evt.TaskID, evt.Analyst, evt.Action, persistTS)
 	}
-	if err := store.RecordMTTD(ctx, updated); err != nil {
+	if err != nil {
 		return engine.PurpleTimelineEntry{}, err
 	}
-	return validated, nil
+	if rec == nil {
+		return engine.PurpleTimelineEntry{}, fmt.Errorf("state: %s returned nil record for range %q task %q", evt.Kind, evt.RangeID, evt.TaskID)
+	}
+
+	persistedTracker := engine.NewPurpleTracker(engine.WithAllowPreDetectionLifecycle(true))
+	persistedTracker.IngestMTTDRecord(*rec)
+	entries := persistedTracker.Entries()
+	if len(entries) == 0 {
+		return engine.PurpleTimelineEntry{}, fmt.Errorf("state: %s returned record with empty task_id for range %q", evt.Kind, evt.RangeID)
+	}
+	entry := entries[0]
+	if entry.SIEMProvider == "" {
+		entry.SIEMProvider = evt.Provider
+	}
+	return entry, nil
 }
 
 func renderPurpleScorecardTable(

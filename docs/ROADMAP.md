@@ -32,10 +32,10 @@
 
 ---
 
-## v0.2+ (Deferred Post-MVP)
+## v0.2 Platform Expansion (Completed)
 
-- [ ] Additional `HypervisorPort` adapters: Proxmox, VMware, and OpenTofu/Terraform cloud providers
-- [ ] Built-in Fake Internet node (INetSim / mock DNS & HTTP responder) for air-gapped C2 chains
-- [ ] ELK / custom SIEM webhook adapters + Time-to-Triage and Time-to-Contain Purple Team scoring
-- [ ] Multi-user PostgreSQL server mode (`StatePort`)
-- [ ] Web Dashboard (TypeScript + React/Vue + WebSockets + interactive Network Topology Visualizer)
+- [x] Additional `HypervisorPort` adapters: Proxmox VE (`/api2/json` SDN/QEMU), VMware vSphere (`/api/vcenter/*`), and OpenTofu/Terraform (`aws`/`gcp`/`azure` pure-Go HCL) with `NewHypervisor` factory (`--hypervisor`)
+- [x] Built-in Fake Internet node (`adapters/fakeinet` RFC 1035 UDP/TCP DNS + INetSim HTTP/HTTPS with `RangePKI` SNI TLS, `meteor fakeinet start`, `meteor load --fake-internet`, `fake-internet` provisioning role, and `templates/airgapped-c2-fakeinet/`)
+- [x] ELK/Elastic & declarative custom JSONPath SIEM webhook adapters (`Splunk`/`Sentinel` presets) + Time-to-Triage (MTTT) and Time-to-Contain (MTTC) Purple Team scoring (`engine.PurpleTracker`, `POST /api/v1/webhooks/{provider}/triage|contain`, `meteor purple scorecard|triage|contain`)
+- [x] Multi-user PostgreSQL server mode (`StatePort` via pure-Go `pgx/v5` + `OpenStore` + `--state-dsn`, RBAC `viewer`/`operator`/`admin`, SHA-256 API tokens, and `meteor serve` REST + RFC 6455 WebSocket API)
+- [x] Web Dashboard (`web/` React 19 + TypeScript + Vite SPA over WebSockets with interactive SVG Network Topology Visualizer, Purple Team Scorecard, C2 Console, and AuthGate)

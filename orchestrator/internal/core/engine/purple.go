@@ -223,11 +223,26 @@ func (t *PurpleTracker) IngestMTTDRecord(rec domain.MTTDRecord) {
 		entry.TriagedAt = &tri
 		entry.Triaged = true
 	}
+	if analyst := strings.TrimSpace(rec.TriageAnalyst); analyst != "" {
+		entry.TriageAnalyst = analyst
+	}
+	if notes := strings.TrimSpace(rec.TriageNotes); notes != "" {
+		entry.TriageNotes = notes
+	}
 
 	if rec.ContainedAt != nil {
 		con := rec.ContainedAt.UTC()
 		entry.ContainedAt = &con
 		entry.Contained = true
+	}
+	if analyst := strings.TrimSpace(rec.ContainmentAnalyst); analyst != "" {
+		entry.ContainmentAnalyst = analyst
+	}
+	if action := strings.TrimSpace(rec.ContainmentAction); action != "" {
+		entry.ContainmentAction = action
+	}
+	if prov := strings.ToLower(strings.TrimSpace(rec.SIEMProvider)); prov != "" {
+		entry.SIEMProvider = prov
 	}
 
 	recomputeEntryMetrics(entry)

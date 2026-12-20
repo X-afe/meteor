@@ -5,7 +5,6 @@ package cli
 import (
 	"context"
 	"fmt"
-	"io"
 	"net"
 	"os/signal"
 	"strings"
@@ -29,8 +28,6 @@ func NewServeCmd(v *viper.Viper) *cobra.Command {
 func newServeCmd(v *viper.Viper) *cobra.Command {
 	var (
 		listenAddr          string
-		stateDSN            string
-		stateKeyFile        string
 		authRequired        bool
 		bootstrapAdminUser  string
 		bootstrapAdminToken string
@@ -48,16 +45,6 @@ func newServeCmd(v *viper.Viper) *cobra.Command {
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if !cmd.Flags().Changed("listen") && v.IsSet("serve.listen") {
 				listenAddr = v.GetString("serve.listen")
-			}
-			if !cmd.Flags().Changed("state-dsn") {
-				if v.IsSet("serve.state-dsn") && strings.TrimSpace(v.GetString("serve.state-dsn")) != "" {
-					stateDSN = v.GetString("serve.state-dsn")
-				} else {
-					stateDSN = expandHome(v.GetString("state-db"))
-				}
-			}
-			if !cmd.Flags().Changed("state-key-file") && v.IsSet("serve.state-key-file") {
-				stateKeyFile = expandHome(v.GetString("serve.state-key-file"))
 			}
 			if !cmd.Flags().Changed("auth-required") && v.IsSet("serve.auth-required") {
 				authRequired = v.GetBool("serve.auth-required")
@@ -85,16 +72,11 @@ func newServeCmd(v *viper.Viper) *cobra.Command {
 				return fmt.Errorf("serve: refusing to bind non-loopback address %q without --auth-required=true", listenAddr)
 			}
 
-			if !state.IsPostgresDSN(stateDSN) {
-				stateDSN = expandHome(stateDSN)
-			}
-			store, err := state.OpenStore(stateDSN, stateKeyFile)
+			store, _, closeStore, err := openCLIStateStore(v, []string{"serve.state-dsn"}, []string{"serve.state-key-file"})
 			if err != nil {
 				return err
 			}
-			if closer, ok := store.(io.Closer); ok {
-				defer func() { _ = closer.Close() }()
-			}
+			defer closeStore()
 
 			baseCtx := cmd.Context()
 			if baseCtx == nil {
@@ -158,8 +140,6 @@ func newServeCmd(v *viper.Viper) *cobra.Command {
 
 	flags := cmd.Flags()
 	flags.StringVar(&listenAddr, "listen", "127.0.0.1:8080", "HTTP/HTTPS listen address")
-	flags.StringVar(&stateDSN, "state-dsn", "", "State store DSN (postgres://... or SQLite path; defaults to --state-db)")
-	flags.StringVar(&stateKeyFile, "state-key-file", "", "Optional path to 32-byte AES-256-GCM state encryption key")
 	flags.BoolVar(&authRequired, "auth-required", false, "Require Bearer token authentication and RBAC enforcement")
 	flags.StringVar(&bootstrapAdminUser, "bootstrap-admin-user", "admin", "Username for bootstrapped admin account")
 	flags.StringVar(&bootstrapAdminToken, "bootstrap-admin-token", "", "Initial plaintext admin API token to hash and persist on startup")
@@ -169,8 +149,6 @@ func newServeCmd(v *viper.Viper) *cobra.Command {
 	flags.StringSliceVar(&corsOrigins, "cors-origins", nil, "Allowed CORS origins (empty enforces strict same-origin)")
 
 	_ = v.BindPFlag("serve.listen", flags.Lookup("listen"))
-	_ = v.BindPFlag("serve.state-dsn", flags.Lookup("state-dsn"))
-	_ = v.BindPFlag("serve.state-key-file", flags.Lookup("state-key-file"))
 	_ = v.BindPFlag("serve.auth-required", flags.Lookup("auth-required"))
 	_ = v.BindPFlag("serve.bootstrap-admin-user", flags.Lookup("bootstrap-admin-user"))
 	_ = v.BindPFlag("serve.bootstrap-admin-token", flags.Lookup("bootstrap-admin-token"))

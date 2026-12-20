@@ -78,6 +78,24 @@ func TestLoadReferenceTemplates(t *testing.T) {
 	if len(sc.Selectors) != 2 || len(sc.Steps) != 2 {
 		t.Fatalf("unexpected scenario counts: selectors=%d steps=%d", len(sc.Selectors), len(sc.Steps))
 	}
+
+	fiTopoPath := filepath.Join(root, "templates", "airgapped-c2-fakeinet", "topology.yaml")
+	fiTopo, err := LoadTopology(fiTopoPath)
+	if err != nil {
+		t.Fatalf("LoadTopology(%q) failed: %v", fiTopoPath, err)
+	}
+	if fiTopo.Metadata.Name != "airgapped-c2-fakeinet" || len(fiTopo.Networks) != 2 || len(fiTopo.Nodes) != 3 {
+		t.Fatalf("unexpected airgapped-c2-fakeinet topology: name=%q networks=%d nodes=%d", fiTopo.Metadata.Name, len(fiTopo.Networks), len(fiTopo.Nodes))
+	}
+
+	fiScPath := filepath.Join(root, "templates", "airgapped-c2-fakeinet", "scenario.yaml")
+	fiSc, err := LoadScenario(fiScPath)
+	if err != nil {
+		t.Fatalf("LoadScenario(%q) failed: %v", fiScPath, err)
+	}
+	if fiSc.Metadata.Name != "airgapped-c2-fakeinet" || len(fiSc.Steps) != 2 {
+		t.Fatalf("unexpected airgapped-c2-fakeinet scenario: name=%q steps=%d", fiSc.Metadata.Name, len(fiSc.Steps))
+	}
 }
 
 func TestTopologyValidationFailures(t *testing.T) {

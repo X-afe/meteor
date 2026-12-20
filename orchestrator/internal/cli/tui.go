@@ -11,7 +11,6 @@ import (
 	"github.com/spf13/viper"
 
 	"github.com/X-afe/meteor/orchestrator/internal/adapters/c2"
-	"github.com/X-afe/meteor/orchestrator/internal/adapters/state"
 	"github.com/X-afe/meteor/orchestrator/internal/core/ports"
 	"github.com/X-afe/meteor/orchestrator/internal/tui"
 )
@@ -25,12 +24,11 @@ func newTUICmd(v *viper.Viper) *cobra.Command {
 		Short:   "Launch the Bubble Tea v2 command center dashboard",
 		Args:    cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			stateDB := expandHome(v.GetString("state-db"))
-			store, err := state.OpenSQLite(stateDB)
+			store, _, closeStore, err := openCLIStateStore(v, nil, nil)
 			if err != nil {
 				return err
 			}
-			defer func() { _ = store.Close() }()
+			defer closeStore()
 
 			if !cmd.Flags().Changed("range") && v.IsSet("tui.range") {
 				rangeID = v.GetString("tui.range")

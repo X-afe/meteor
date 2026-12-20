@@ -16,9 +16,9 @@ import (
 	"github.com/spf13/viper"
 
 	"github.com/X-afe/meteor/orchestrator/internal/adapters/c2"
+	"github.com/X-afe/meteor/orchestrator/internal/adapters/fakeinet"
 	"github.com/X-afe/meteor/orchestrator/internal/adapters/images"
 	"github.com/X-afe/meteor/orchestrator/internal/adapters/pki"
-	"github.com/X-afe/meteor/orchestrator/internal/adapters/state"
 	"github.com/X-afe/meteor/orchestrator/internal/adapters/telemetry"
 	adaptertui "github.com/X-afe/meteor/orchestrator/internal/adapters/tui"
 	"github.com/X-afe/meteor/orchestrator/internal/core/config"
@@ -37,10 +37,15 @@ func newLoadCmd(v *viper.Viper) *cobra.Command {
 	var timeout time.Duration
 	var mttdGrace time.Duration
 	var launchTUI bool
+	var enableFakeInet bool
+	var fakeInetBind string
+	var fakeInetDNSPort int
+	var fakeInetHTTPPort int
+	var fakeInetHTTPSPort int
 
 	cmd := &cobra.Command{
 		Use:   "load",
-		Short: "Execute an attack scenario on an active range with live C2, telemetry, and MTTD correlation",
+		Short: "Execute an attack scenario on an active range with live C2, telemetry, and MTTD/MTTT/MTTC correlation",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			path := strings.TrimSpace(scenarioPath)
@@ -56,12 +61,11 @@ func newLoadCmd(v *viper.Viper) *cobra.Command {
 				return err
 			}
 
-			stateDB := expandHome(v.GetString("state-db"))
-			store, err := state.OpenSQLite(stateDB)
+			store, _, closeStore, err := openCLIStateStore(v, nil, nil)
 			if err != nil {
 				return err
 			}
-			defer func() { _ = store.Close() }()
+			defer closeStore()
 
 			if !cmd.Flags().Changed("range") && v.IsSet("load.range") {
 				rangeID = v.GetString("load.range")
@@ -229,15 +233,91 @@ func newLoadCmd(v *viper.Viper) *cobra.Command {
 			atk.SetImageOSResolver(osResolver)
 			atk.SetScenarioDir(filepath.Dir(path))
 
+			if enableFakeInet {
+				bind := strings.TrimSpace(fakeInetBind)
+				if bind == "" {
+					if mgmtIP != "" {
+						bind = mgmtIP
+					} else {
+						bind = "127.0.0.1"
+					}
+				}
+				fiSrv, fiErr := fakeinet.New(fakeinet.Config{
+					BindIP:    bind,
+					DNSPort:   fakeInetDNSPort,
+					HTTPPort:  fakeInetHTTPPort,
+					HTTPSPort: fakeInetHTTPSPort,
+					RangePKI:  rangePKI,
+				})
+				if fiErr != nil {
+					return fmt.Errorf("configure fake-internet responder: %w", fiErr)
+				}
+				if fiErr := fiSrv.Start(runCtx); fiErr != nil {
+					return fmt.Errorf("start fake-internet responder: %w", fiErr)
+				}
+				defer func() {
+					_ = fiSrv.Close()
+					st := fiSrv.Stats()
+					logVerbose(cmd, v, "fake-internet stopped: events=%d dns=%d http=%d https=%d",
+						st.TotalEvents, st.DNS.TotalQueries, st.HTTP.HTTPRequests, st.HTTP.HTTPSRequests)
+				}()
+				_, _ = fmt.Fprintf(
+					cmd.OutOrStdout(),
+					"FakeInternet active: dns_udp=%s http=%s https=%s\n",
+					displayAddr(fiSrv.DNSUDPAddr()),
+					displayAddr(fiSrv.HTTPAddr()),
+					displayAddr(fiSrv.HTTPSAddr()),
+				)
+			} else if fiNodeID, fiNodeIP := resolveFakeInternetNodeIP(rs.Topology); fiNodeID != "" {
+				logVerbose(cmd, v, "topology defines fake-internet node %q at %s", fiNodeID, fiNodeIP)
+			}
+
 			corrAlerts, cancelCorrAlerts := whListener.SubscribeAlerts(runCtx)
 			defer cancelCorrAlerts()
+
+			purpleWebhooks, cancelPurpleWebhooks := whListener.SubscribePurpleEvents(runCtx)
+			defer cancelPurpleWebhooks()
+
+			purpleTracker := engine.NewPurpleTracker(
+				engine.WithTopologyHosts(rs.Topology),
+				engine.WithErrorHandler(func(evt engine.PurpleLifecycleEvent, err error) {
+					logVerbose(cmd, v, "purple lifecycle event rejected (kind=%s task=%s): %v", evt.Kind, evt.TaskID, err)
+				}),
+			)
+			if existingRecs, listErr := store.ListMTTD(runCtx, rangeID); listErr == nil {
+				purpleTracker.IngestMTTDRecords(existingRecs)
+			}
+
+			purpleDone := make(chan struct{})
+			go func() {
+				defer close(purpleDone)
+				_ = runPurpleWebhookBridge(
+					runCtx,
+					rangeID,
+					store,
+					purpleTracker,
+					purpleWebhooks,
+					func(entry engine.PurpleTimelineEntry) {
+						logVerbose(cmd, v, "recorded purple event: task=%s triaged=%t mttt=%.2fs contained=%t mttc=%.2fs",
+							entry.TaskID, entry.Triaged, entry.MTTTSec, entry.Contained, entry.MTTCSec)
+					},
+					func(ev telemetry.PurpleWebhookEvent, err error) {
+						logVerbose(cmd, v, "purple webhook %s (task=%s) ignored: %v", ev.Kind, ev.TaskID, err)
+					},
+				)
+			}()
+			defer func() {
+				cancelPurpleWebhooks()
+				<-purpleDone
+			}()
 
 			correlator := engine.NewMTTDCorrelator(store, rs.Topology, sc.Expectations)
 			correlator.SetTaskFilter(atk.HasDispatchedTaskID)
 			corrErrCh := make(chan error, 1)
 			go func() {
 				corrErrCh <- correlator.Run(runCtx, rangeID, corrAlerts, func(rec domain.MTTDRecord) {
-					logVerbose(cmd, v, "correlated MTTD match: task=%s mitre=%s", rec.TaskID, rec.MitreTechniqueID)
+					purpleTracker.IngestMTTDRecord(rec)
+					logVerbose(cmd, v, "correlated MTTD match: task=%s mitre=%s provider=%s", rec.TaskID, rec.MitreTechniqueID, rec.SIEMProvider)
 				})
 			}()
 
@@ -274,12 +354,23 @@ func newLoadCmd(v *viper.Viper) *cobra.Command {
 			}
 			scopedRecords := engine.FilterMTTDRecordsByTaskIDs(records, atk.DispatchedTaskIDs())
 			scorecard := engine.ComputeScorecard(scopedRecords)
+			purpleSC, _ := engine.ComputePurpleScorecard(scopedRecords)
 			if stepCount == 0 {
 				stepCount = scorecard.TotalSteps
 			}
+			purpleSuffix := ""
+			if purpleSC.TriagedSteps > 0 || purpleSC.ContainedSteps > 0 {
+				purpleSuffix = fmt.Sprintf(
+					" | Triage: %.0f%% (MTTT %.2fs) | Containment: %.0f%% (MTTC %.2fs)",
+					purpleSC.TriageRatePct,
+					purpleSC.MeanMTTTSec,
+					purpleSC.ContainmentRatePct,
+					purpleSC.MeanMTTCSec,
+				)
+			}
 			_, err = fmt.Fprintf(
 				cmd.OutOrStdout(),
-				"Completed scenario %q on range %q (%d steps) | Detection: %.0f%% (%d/%d) | Mean MTTD: %s\n",
+				"Completed scenario %q on range %q (%d steps) | Detection: %.0f%% (%d/%d) | Mean MTTD: %s%s\n",
 				sc.Metadata.Name,
 				rangeID,
 				stepCount,
@@ -287,6 +378,7 @@ func newLoadCmd(v *viper.Viper) *cobra.Command {
 				scorecard.DetectedSteps,
 				scorecard.TotalSteps,
 				scorecard.MeanMTTD.Round(time.Millisecond),
+				purpleSuffix,
 			)
 			return err
 		},
@@ -302,12 +394,107 @@ func newLoadCmd(v *viper.Viper) *cobra.Command {
 	cmd.Flags().DurationVar(&timeout, "timeout", 5*time.Minute, "Maximum scenario execution timeout")
 	cmd.Flags().DurationVar(&mttdGrace, "mttd-grace", 5*time.Second, "Grace window after scenario completion for trailing SIEM alerts")
 	cmd.Flags().BoolVar(&launchTUI, "tui", false, "Launch live Bubble Tea v2 command center during scenario execution")
+	cmd.Flags().BoolVar(&enableFakeInet, "fake-internet", false, "Start an in-process Fake Internet (INetSim DNS/HTTP/HTTPS) responder during scenario execution")
+	cmd.Flags().StringVar(&fakeInetBind, "fake-internet-bind", "", "Bind IP for in-process Fake Internet responder (defaults to management bridge IP or 127.0.0.1)")
+	cmd.Flags().IntVar(&fakeInetDNSPort, "fake-internet-dns-port", 5353, "UDP/TCP port for in-process Fake Internet DNS responder (-1 to disable)")
+	cmd.Flags().IntVar(&fakeInetHTTPPort, "fake-internet-http-port", 8080, "TCP port for in-process Fake Internet HTTP responder (-1 to disable)")
+	cmd.Flags().IntVar(&fakeInetHTTPSPort, "fake-internet-https-port", 8443, "TCP port for in-process Fake Internet HTTPS responder (-1 to disable)")
 
 	_ = v.BindPFlag("load.range", cmd.Flags().Lookup("range"))
 	_ = v.BindPFlag("load.c2-listen", cmd.Flags().Lookup("c2-listen"))
 	_ = v.BindPFlag("load.webhook-listen", cmd.Flags().Lookup("webhook-listen"))
 
 	return cmd
+}
+
+func runPurpleWebhookBridge(
+	ctx context.Context,
+	rangeID string,
+	store ports.StatePort,
+	tracker *engine.PurpleTracker,
+	webhookCh <-chan telemetry.PurpleWebhookEvent,
+	onUpdate func(engine.PurpleTimelineEntry),
+	onErr func(telemetry.PurpleWebhookEvent, error),
+) error {
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case ev, ok := <-webhookCh:
+			if !ok {
+				return nil
+			}
+			if evRange := strings.TrimSpace(ev.RangeID); evRange != "" && evRange != rangeID {
+				continue
+			}
+			if latest, err := store.ListMTTD(ctx, rangeID); err == nil {
+				tracker.IngestMTTDRecords(latest)
+			}
+
+			kind := engine.PurpleEventKind(strings.ToLower(strings.TrimSpace(ev.Kind)))
+			lifecycleEvt := engine.PurpleLifecycleEvent{
+				Kind:      kind,
+				RangeID:   rangeID,
+				TaskID:    strings.TrimSpace(ev.TaskID),
+				TargetIP:  strings.TrimSpace(ev.TargetIP),
+				MitreID:   strings.TrimSpace(ev.MitreID),
+				Analyst:   strings.TrimSpace(ev.Analyst),
+				Notes:     strings.TrimSpace(ev.Notes),
+				Action:    strings.TrimSpace(ev.Action),
+				Provider:  strings.TrimSpace(ev.Provider),
+				Timestamp: ev.Timestamp,
+			}
+			entry, matched, err := tracker.RecordLifecycleEvent(lifecycleEvt)
+			if err != nil {
+				if onErr != nil {
+					onErr(ev, err)
+				}
+				continue
+			}
+			if !matched {
+				continue
+			}
+
+			analyst := lifecycleEvt.Analyst
+			if analyst == "" {
+				analyst = lifecycleEvt.Provider
+			}
+			if analyst == "" {
+				analyst = "webhook"
+			}
+			if entry.Triaged && (kind == engine.PurpleEventTriage) {
+				ts := ev.Timestamp
+				if entry.TriagedAt != nil {
+					ts = *entry.TriagedAt
+				}
+				if _, err := store.RecordTriage(ctx, rangeID, entry.TaskID, analyst, lifecycleEvt.Notes, ts); err != nil {
+					if onErr != nil {
+						onErr(ev, err)
+					}
+					continue
+				}
+			} else if entry.Contained && (kind == engine.PurpleEventContainment || kind == "contain") {
+				ts := ev.Timestamp
+				if entry.ContainedAt != nil {
+					ts = *entry.ContainedAt
+				}
+				action := lifecycleEvt.Action
+				if action == "" {
+					action = "contained"
+				}
+				if _, err := store.RecordContainment(ctx, rangeID, entry.TaskID, analyst, action, ts); err != nil {
+					if onErr != nil {
+						onErr(ev, err)
+					}
+					continue
+				}
+			}
+
+			if onUpdate != nil {
+				onUpdate(entry)
+			}
+		}
+	}
 }
 
 type loadAttackResult struct {

@@ -151,6 +151,9 @@ func (c *MTTDCorrelator) CorrelateAlert(
 			recordedTS = rec.StartedAt
 		}
 		rec.AlertedAt = &recordedTS
+		if prov := strings.ToLower(strings.TrimSpace(alert.Provider)); prov != "" {
+			rec.SIEMProvider = prov
+		}
 		if err := c.state.RecordMTTD(ctx, rec); err != nil {
 			return domain.MTTDRecord{}, false, err
 		}

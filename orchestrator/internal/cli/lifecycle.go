@@ -9,10 +9,12 @@ import (
 	"encoding/hex"
 	"encoding/pem"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -25,7 +27,6 @@ import (
 	"github.com/X-afe/meteor/orchestrator/internal/adapters/pki"
 	"github.com/X-afe/meteor/orchestrator/internal/adapters/provisioner"
 	"github.com/X-afe/meteor/orchestrator/internal/adapters/staging"
-	"github.com/X-afe/meteor/orchestrator/internal/adapters/state"
 	"github.com/X-afe/meteor/orchestrator/internal/core/config"
 	"github.com/X-afe/meteor/orchestrator/internal/core/domain"
 	"github.com/X-afe/meteor/orchestrator/internal/core/engine"
@@ -315,29 +316,148 @@ func stageAndLaunchAgent(
 	return nil
 }
 
-func openRangeEngine(v *viper.Viper) (*engine.RangeEngine, *state.SQLiteStore, func(), error) {
-	homeDir := expandHome(v.GetString("home-dir"))
-	stateDB := expandHome(v.GetString("state-db"))
-	sock := strings.TrimSpace(v.GetString("libvirt-socket"))
+type nwFilterUpdater interface {
+	UpdateManagementNWFilter(ctx context.Context, rangeID string, net domain.Network, allowPorts []int) error
+}
 
-	store, err := state.OpenSQLite(stateDB)
+func buildHypervisorConfig(v *viper.Viper, homeDir string, allowPorts []int) hypervisor.ProviderConfig {
+	hvType := ""
+	if v != nil {
+		hvType = strings.TrimSpace(v.GetString("hypervisor.type"))
+		if hvType == "" {
+			hvType = strings.TrimSpace(v.GetString("hypervisor"))
+		}
+	}
+	if hvType == "" {
+		hvType = hypervisor.ProviderLibvirt
+	}
+
+	imgStore := images.NewStore(homeDir)
+	sock := ""
+	if v != nil {
+		sock = strings.TrimSpace(v.GetString("libvirt-socket"))
+		if sock == "" {
+			sock = strings.TrimSpace(v.GetString("hypervisor.libvirt.socket_path"))
+		}
+	}
+
+	cfg := hypervisor.ProviderConfig{
+		Type: hvType,
+		Libvirt: hypervisor.LibvirtConfig{
+			SocketPath:     sock,
+			VirtIOISOPath:  imgStore.ResolveVirtIOWinISO(),
+			HostAllowPorts: append([]int(nil), allowPorts...),
+		},
+	}
+
+	if v == nil {
+		return cfg
+	}
+
+	cfg.Proxmox = hypervisor.ProxmoxConfig{
+		Endpoint:           strings.TrimSpace(v.GetString("hypervisor.proxmox.endpoint")),
+		Node:               strings.TrimSpace(v.GetString("hypervisor.proxmox.node")),
+		User:               strings.TrimSpace(v.GetString("hypervisor.proxmox.user")),
+		TokenID:            strings.TrimSpace(v.GetString("hypervisor.proxmox.token_id")),
+		TokenSecret:        strings.TrimSpace(v.GetString("hypervisor.proxmox.token_secret")),
+		Storage:            strings.TrimSpace(v.GetString("hypervisor.proxmox.storage")),
+		ISOStorage:         strings.TrimSpace(v.GetString("hypervisor.proxmox.iso_storage")),
+		SDNZone:            strings.TrimSpace(v.GetString("hypervisor.proxmox.sdn_zone")),
+		DefaultBridge:      strings.TrimSpace(v.GetString("hypervisor.proxmox.default_bridge")),
+		TemplateVMIDs:      viperStringIntMap(v, "hypervisor.proxmox.template_vmids"),
+		VMIDMin:            v.GetInt("hypervisor.proxmox.vmid_min"),
+		VMIDMax:            v.GetInt("hypervisor.proxmox.vmid_max"),
+		CACertPath:         expandHome(strings.TrimSpace(v.GetString("hypervisor.proxmox.ca_cert_path"))),
+		InsecureSkipVerify: v.GetBool("hypervisor.proxmox.insecure_skip_verify"),
+		RequestTimeout:     v.GetDuration("hypervisor.proxmox.request_timeout"),
+		TaskPollInterval:   v.GetDuration("hypervisor.proxmox.task_poll_interval"),
+		TaskTimeout:        v.GetDuration("hypervisor.proxmox.task_timeout"),
+	}
+
+	cfg.VMware = hypervisor.VMwareConfig{
+		Endpoint:           strings.TrimSpace(v.GetString("hypervisor.vmware.endpoint")),
+		Username:           strings.TrimSpace(v.GetString("hypervisor.vmware.username")),
+		Password:           v.GetString("hypervisor.vmware.password"),
+		Datacenter:         strings.TrimSpace(v.GetString("hypervisor.vmware.datacenter")),
+		Cluster:            strings.TrimSpace(v.GetString("hypervisor.vmware.cluster")),
+		ResourcePool:       strings.TrimSpace(v.GetString("hypervisor.vmware.resource_pool")),
+		Folder:             strings.TrimSpace(v.GetString("hypervisor.vmware.folder")),
+		Datastore:          strings.TrimSpace(v.GetString("hypervisor.vmware.datastore")),
+		DistributedSwitch:  strings.TrimSpace(v.GetString("hypervisor.vmware.distributed_switch")),
+		CACertPath:         expandHome(strings.TrimSpace(v.GetString("hypervisor.vmware.ca_cert_path"))),
+		InsecureSkipVerify: v.GetBool("hypervisor.vmware.insecure_skip_verify"),
+		RequestTimeout:     v.GetDuration("hypervisor.vmware.request_timeout"),
+		StopPollInterval:   v.GetDuration("hypervisor.vmware.stop_poll_interval"),
+		StopTimeout:        v.GetDuration("hypervisor.vmware.stop_timeout"),
+	}
+
+	workDir := strings.TrimSpace(v.GetString("hypervisor.opentofu.work_dir"))
+	if workDir != "" {
+		workDir = expandHome(workDir)
+	}
+	cfg.OpenTofu = hypervisor.OpenTofuConfig{
+		CloudProvider:  strings.TrimSpace(v.GetString("hypervisor.opentofu.cloud_provider")),
+		Binary:         strings.TrimSpace(v.GetString("hypervisor.opentofu.binary")),
+		WorkDir:        workDir,
+		Region:         strings.TrimSpace(v.GetString("hypervisor.opentofu.region")),
+		ProjectID:      strings.TrimSpace(v.GetString("hypervisor.opentofu.project_id")),
+		Zone:           strings.TrimSpace(v.GetString("hypervisor.opentofu.zone")),
+		SubscriptionID: strings.TrimSpace(v.GetString("hypervisor.opentofu.subscription_id")),
+		ResourceGroup:  strings.TrimSpace(v.GetString("hypervisor.opentofu.resource_group")),
+		VPCCIDR:        strings.TrimSpace(v.GetString("hypervisor.opentofu.vpc_cidr")),
+		DefaultImage:   strings.TrimSpace(v.GetString("hypervisor.opentofu.default_image")),
+		ImageMap:       v.GetStringMapString("hypervisor.opentofu.image_map"),
+		Env:            v.GetStringSlice("hypervisor.opentofu.env"),
+	}
+
+	return cfg
+}
+
+func viperStringIntMap(v *viper.Viper, key string) map[string]int {
+	raw := v.GetStringMap(key)
+	if len(raw) == 0 {
+		return nil
+	}
+	out := make(map[string]int, len(raw))
+	for k, val := range raw {
+		switch n := val.(type) {
+		case int:
+			out[k] = n
+		case int64:
+			out[k] = int(n)
+		case float64:
+			out[k] = int(n)
+		case string:
+			if parsed, err := strconv.Atoi(strings.TrimSpace(n)); err == nil {
+				out[k] = parsed
+			}
+		}
+	}
+	return out
+}
+
+func openRangeEngine(ctx context.Context, v *viper.Viper) (*engine.RangeEngine, ports.StatePort, func(), error) {
+	homeDir := expandHome(v.GetString("home-dir"))
+
+	store, _, closeStore, err := openCLIStateStore(v, nil, nil)
 	if err != nil {
 		return nil, nil, nil, err
 	}
 
-	hv, err := hypervisor.ConnectLibvirt(sock)
+	hvCfg := buildHypervisorConfig(v, homeDir, nil)
+	hv, err := hypervisor.NewHypervisor(ctx, hvCfg)
 	if err != nil {
-		_ = store.Close()
+		closeStore()
 		return nil, nil, nil, err
 	}
 
 	imgStore := images.NewStore(homeDir)
-	hv.SetVirtIOISOPath(imgStore.ResolveVirtIOWinISO())
-
 	eng := engine.NewRangeEngine(hv, store, &imageAssetPreparer{store: imgStore})
 	cleanup := func() {
-		_ = hv.Close()
-		_ = store.Close()
+		if closer, ok := hv.(io.Closer); ok {
+			_ = closer.Close()
+		}
+		closeStore()
 	}
 	return eng, store, cleanup, nil
 }
@@ -407,25 +527,24 @@ func newApplyCmd(v *viper.Viper) *cobra.Command {
 			}
 
 			homeDir := expandHome(v.GetString("home-dir"))
-			stateDB := expandHome(v.GetString("state-db"))
-			sock := strings.TrimSpace(v.GetString("libvirt-socket"))
 
-			store, err := state.OpenSQLite(stateDB)
+			store, _, closeStore, err := openCLIStateStore(v, nil, nil)
 			if err != nil {
 				return err
 			}
-			defer func() { _ = store.Close() }()
+			defer closeStore()
 
-			hv, err := hypervisor.ConnectLibvirt(sock)
+			baseAllowPorts := baseHostAllowPorts(topo)
+			hvCfg := buildHypervisorConfig(v, homeDir, baseAllowPorts)
+			hv, err := hypervisor.NewHypervisor(cmd.Context(), hvCfg)
 			if err != nil {
 				return err
 			}
-			defer func() { _ = hv.Close() }()
+			if closer, ok := hv.(io.Closer); ok {
+				defer func() { _ = closer.Close() }()
+			}
 
 			imgStore := images.NewStore(homeDir)
-			hv.SetVirtIOISOPath(imgStore.ResolveVirtIOWinISO())
-			baseAllowPorts := baseHostAllowPorts(topo)
-			hv.SetHostAllowPorts(baseAllowPorts)
 
 			eng := engine.NewRangeEngine(hv, store, &imageAssetPreparer{
 				store:         imgStore,
@@ -438,6 +557,30 @@ func newApplyCmd(v *viper.Viper) *cobra.Command {
 				logWarn(cmd, "startup reconcile: missing_vms=%d missing_nets=%d orphan_vms=%d orphan_nets=%d",
 					len(report.MissingDomains), len(report.MissingNetworks), len(report.OrphanDomains), len(report.OrphanNetworks))
 			}
+
+			var onStagingReady func(ctx context.Context, stagingPort int) func()
+			if nwUpdater, ok := hv.(nwFilterUpdater); ok {
+				onStagingReady = func(ctx context.Context, stagingPort int) func() {
+					withStaging := append(append([]int(nil), baseAllowPorts...), stagingPort)
+					for _, n := range topo.Networks {
+						if n.Management {
+							if err := nwUpdater.UpdateManagementNWFilter(ctx, sanitizeRangeIDForCLI(topo.Metadata.Name), n, withStaging); err != nil {
+								logVerbose(cmd, v, "warning: failed to open staging port %d in nwfilter for %q: %v", stagingPort, n.Name, err)
+							}
+						}
+					}
+					return func() {
+						restoreCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+						defer cancel()
+						for _, n := range topo.Networks {
+							if n.Management {
+								_ = nwUpdater.UpdateManagementNWFilter(restoreCtx, sanitizeRangeIDForCLI(topo.Metadata.Name), n, baseAllowPorts)
+							}
+						}
+					}
+				}
+			}
+
 			eng.SetProvisioner(&applyProvisioner{
 				store:         store,
 				homeDir:       homeDir,
@@ -455,25 +598,7 @@ func newApplyCmd(v *viper.Viper) *cobra.Command {
 				warnLog: func(format string, args ...any) {
 					logWarn(cmd, format, args...)
 				},
-				onStagingReady: func(ctx context.Context, stagingPort int) func() {
-					withStaging := append(append([]int(nil), baseAllowPorts...), stagingPort)
-					for _, n := range topo.Networks {
-						if n.Management {
-							if err := hv.UpdateManagementNWFilter(ctx, sanitizeRangeIDForCLI(topo.Metadata.Name), n, withStaging); err != nil {
-								logVerbose(cmd, v, "warning: failed to open staging port %d in nwfilter for %q: %v", stagingPort, n.Name, err)
-							}
-						}
-					}
-					return func() {
-						restoreCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-						defer cancel()
-						for _, n := range topo.Networks {
-							if n.Management {
-								_ = hv.UpdateManagementNWFilter(restoreCtx, sanitizeRangeIDForCLI(topo.Metadata.Name), n, baseAllowPorts)
-							}
-						}
-					}
-				},
+				onStagingReady: onStagingReady,
 			})
 
 			rs, err := eng.Apply(cmd.Context(), topo)
@@ -526,7 +651,7 @@ func newStopCmd(v *viper.Viper) *cobra.Command {
 		Short: "Pause/shut down running range VMs cleanly",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			eng, _, cleanup, err := openRangeEngine(v)
+			eng, _, cleanup, err := openRangeEngine(cmd.Context(), v)
 			if err != nil {
 				return err
 			}
@@ -562,7 +687,7 @@ func newDestroyCmd(v *viper.Viper) *cobra.Command {
 		Short: "Tear down range VMs, overlays, networks, and persisted state",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			eng, _, cleanup, err := openRangeEngine(v)
+			eng, _, cleanup, err := openRangeEngine(cmd.Context(), v)
 			if err != nil {
 				return err
 			}

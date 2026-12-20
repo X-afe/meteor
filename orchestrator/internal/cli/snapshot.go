@@ -32,7 +32,7 @@ func newSnapshotActionCmd(v *viper.Viper, action, shortDesc string) *cobra.Comma
 		Short: shortDesc,
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			eng, _, cleanup, err := openRangeEngine(v)
+			eng, _, cleanup, err := openRangeEngine(cmd.Context(), v)
 			if err != nil {
 				return err
 			}

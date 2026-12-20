@@ -11,7 +11,6 @@ import (
 	"github.com/spf13/viper"
 
 	"github.com/X-afe/meteor/orchestrator/internal/adapters/images"
-	"github.com/X-afe/meteor/orchestrator/internal/adapters/state"
 )
 
 func newInitCmd(v *viper.Viper) *cobra.Command {
@@ -21,7 +20,6 @@ func newInitCmd(v *viper.Viper) *cobra.Command {
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			homeDir := expandHome(v.GetString("home-dir"))
-			stateDB := expandHome(v.GetString("state-db"))
 
 			dirs := []string{
 				filepath.Join(homeDir, "images"),
@@ -35,11 +33,11 @@ func newInitCmd(v *viper.Viper) *cobra.Command {
 			images.EnsureTraversePerm(homeDir)
 			images.EnsureTraversePerm(filepath.Join(homeDir, "images"))
 
-			store, err := state.OpenSQLite(stateDB)
+			store, dsn, closeStore, err := openCLIStateStore(v, nil, nil)
 			if err != nil {
 				return err
 			}
-			defer func() { _ = store.Close() }()
+			defer closeStore()
 
 			ranges, err := store.ListRanges(cmd.Context())
 			if err != nil {
@@ -50,7 +48,7 @@ func newInitCmd(v *viper.Viper) *cobra.Command {
 				cmd.OutOrStdout(),
 				"Initialized METEOR workspace: home=%s state_db=%s ranges=%d\n",
 				homeDir,
-				stateDB,
+				redactStateDSN(dsn),
 				len(ranges),
 			)
 			return err

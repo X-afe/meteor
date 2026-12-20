@@ -5,12 +5,16 @@ package cli
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
+
+	"github.com/X-afe/meteor/orchestrator/internal/adapters/state"
+	"github.com/X-afe/meteor/orchestrator/internal/core/ports"
 )
 
 // NewRootCmd builds the root Cobra command with a command-local Viper configuration.
@@ -27,7 +31,7 @@ func NewRootCmd(version string) *cobra.Command {
 	rootCmd := &cobra.Command{
 		Use:           "meteor",
 		Short:         "METEOR - Cyber Range Orchestrator-as-Code",
-		Long:          "METEOR deploys isolated KVM/QEMU cyber ranges, runs modular attack chains, and computes automated MTTD scores.",
+		Long:          "METEOR deploys isolated cyber ranges across KVM/QEMU, Proxmox, VMware, and OpenTofu, runs modular attack chains, and computes automated Purple Team MTTD/MTTT/MTTC scorecards.",
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		PersistentPreRunE: func(_ *cobra.Command, _ []string) error {
@@ -50,11 +54,18 @@ func NewRootCmd(version string) *cobra.Command {
 	pf := rootCmd.PersistentFlags()
 	pf.String("home-dir", defaultHome, "METEOR home directory for golden images and artifact cache")
 	pf.String("state-db", ".meteor.db", "Path to the local SQLite state database")
+	pf.String("state-dsn", "", "State store DSN (postgres://... or SQLite path; overrides --state-db; env METEOR_STATE_DSN)")
+	pf.String("state-key-file", "", "Optional path to 32-byte AES-256-GCM state encryption key (env METEOR_STATE_KEY_FILE)")
+	pf.String("hypervisor", "libvirt", "Hypervisor backend (libvirt, proxmox, vmware, opentofu; env METEOR_HYPERVISOR)")
 	pf.String("libvirt-socket", "", "Libvirt Unix socket path (empty auto-detects monolithic or modular sockets)")
 	pf.BoolP("verbose", "v", false, "Enable verbose diagnostic output")
 
 	_ = v.BindPFlag("home-dir", pf.Lookup("home-dir"))
 	_ = v.BindPFlag("state-db", pf.Lookup("state-db"))
+	_ = v.BindPFlag("state-dsn", pf.Lookup("state-dsn"))
+	_ = v.BindPFlag("state-key-file", pf.Lookup("state-key-file"))
+	_ = v.BindPFlag("hypervisor.type", pf.Lookup("hypervisor"))
+	_ = v.BindEnv("hypervisor.type", "METEOR_HYPERVISOR", "METEOR_HYPERVISOR_TYPE")
 	_ = v.BindPFlag("libvirt-socket", pf.Lookup("libvirt-socket"))
 	_ = v.BindPFlag("verbose", pf.Lookup("verbose"))
 
@@ -72,6 +83,9 @@ func NewRootCmd(version string) *cobra.Command {
 		newDoctorCmd(v),
 		newCleanupCmd(v),
 		newTUICmd(v),
+		newServeCmd(v),
+		newFakeInetCmd(v),
+		newPurpleCmd(v),
 	)
 
 	return rootCmd
@@ -122,4 +136,70 @@ func logWarn(cmd *cobra.Command, format string, args ...any) {
 	if cmd != nil {
 		_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "[meteor:warn] "+format+"\n", args...)
 	}
+}
+
+func resolveStateDSN(v *viper.Viper, fallbackKeys ...string) string {
+	if v != nil {
+		if dsn := strings.TrimSpace(v.GetString("state-dsn")); dsn != "" {
+			if state.IsPostgresDSN(dsn) {
+				return dsn
+			}
+			return expandHome(dsn)
+		}
+		for _, k := range fallbackKeys {
+			if dsn := strings.TrimSpace(v.GetString(k)); dsn != "" {
+				if state.IsPostgresDSN(dsn) {
+					return dsn
+				}
+				return expandHome(dsn)
+			}
+		}
+		if db := strings.TrimSpace(v.GetString("state-db")); db != "" {
+			if state.IsPostgresDSN(db) {
+				return db
+			}
+			return expandHome(db)
+		}
+	}
+	return ".meteor.db"
+}
+
+func resolveStateKeyFile(v *viper.Viper, fallbackKeys ...string) string {
+	if v == nil {
+		return ""
+	}
+	if kp := strings.TrimSpace(v.GetString("state-key-file")); kp != "" {
+		return expandHome(kp)
+	}
+	for _, k := range fallbackKeys {
+		if kp := strings.TrimSpace(v.GetString(k)); kp != "" {
+			return expandHome(kp)
+		}
+	}
+	return ""
+}
+
+func redactStateDSN(dsn string) string {
+	if state.IsPostgresDSN(dsn) {
+		if info, err := state.ParsePostgresDSN(dsn); err == nil {
+			return fmt.Sprintf("postgres://%s:%s/%s", info.Host, info.Port, info.Database)
+		}
+		return "postgres://<redacted>"
+	}
+	return dsn
+}
+
+func openCLIStateStore(v *viper.Viper, fallbackDSNKeys, fallbackKeyFileKeys []string) (ports.StatePort, string, func(), error) {
+	dsn := resolveStateDSN(v, fallbackDSNKeys...)
+	keyFile := resolveStateKeyFile(v, fallbackKeyFileKeys...)
+	store, err := state.OpenStore(dsn, keyFile)
+	if err != nil {
+		return nil, "", nil, err
+	}
+	cleanup := func() {
+		if closer, ok := store.(io.Closer); ok {
+			_ = closer.Close()
+		}
+	}
+	return store, dsn, cleanup, nil
 }
