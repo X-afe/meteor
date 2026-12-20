@@ -2052,3 +2052,26 @@ func TestCLIHypervisorFlagAndConfig(t *testing.T) {
 		t.Fatalf("expected unsupported METEOR_HYPERVISOR env error, got: %v", err)
 	}
 }
+
+func TestLoadFakeInetDefaultHTTPSPortDoesNotCollideWithWebhook(t *testing.T) {
+	loadOut, err := executeCLI(t, "load", "--help")
+	if err != nil {
+		t.Fatalf("load --help failed: %v", err)
+	}
+	if !strings.Contains(loadOut, "--fake-internet-https-port int") || !strings.Contains(loadOut, "(default 8444)") {
+		t.Fatalf("expected --fake-internet-https-port default 8444 in load --help:\n%s", loadOut)
+	}
+
+	// Default 8444 does not collide with default webhook 8443.
+	if got := resolveLoadFakeInetHTTPSPort("10.250.0.1:8443", "10.250.0.1", 8444, false); got != 8444 {
+		t.Fatalf("expected 8444 when webhook is on 8443, got %d", got)
+	}
+	// If a topology sets webhook_port: 8444 and flag is implicit, auto-shift to 8445.
+	if got := resolveLoadFakeInetHTTPSPort("10.250.0.1:8444", "10.250.0.1", 8444, false); got != 8445 {
+		t.Fatalf("expected implicit collision on 8444 to shift to 8445, got %d", got)
+	}
+	// Explicit user flag is preserved as-is.
+	if got := resolveLoadFakeInetHTTPSPort("10.250.0.1:8444", "10.250.0.1", 8444, true); got != 8444 {
+		t.Fatalf("expected explicit --fake-internet-https-port 8444 to be preserved, got %d", got)
+	}
+}

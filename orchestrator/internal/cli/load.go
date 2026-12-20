@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -242,11 +243,12 @@ func newLoadCmd(v *viper.Viper) *cobra.Command {
 						bind = "127.0.0.1"
 					}
 				}
+				httpsPort := resolveLoadFakeInetHTTPSPort(boundWH, bind, fakeInetHTTPSPort, cmd.Flags().Changed("fake-internet-https-port"))
 				fiSrv, fiErr := fakeinet.New(fakeinet.Config{
 					BindIP:    bind,
 					DNSPort:   fakeInetDNSPort,
 					HTTPPort:  fakeInetHTTPPort,
-					HTTPSPort: fakeInetHTTPSPort,
+					HTTPSPort: httpsPort,
 					RangePKI:  rangePKI,
 				})
 				if fiErr != nil {
@@ -398,13 +400,34 @@ func newLoadCmd(v *viper.Viper) *cobra.Command {
 	cmd.Flags().StringVar(&fakeInetBind, "fake-internet-bind", "", "Bind IP for in-process Fake Internet responder (defaults to management bridge IP or 127.0.0.1)")
 	cmd.Flags().IntVar(&fakeInetDNSPort, "fake-internet-dns-port", 5353, "UDP/TCP port for in-process Fake Internet DNS responder (-1 to disable)")
 	cmd.Flags().IntVar(&fakeInetHTTPPort, "fake-internet-http-port", 8080, "TCP port for in-process Fake Internet HTTP responder (-1 to disable)")
-	cmd.Flags().IntVar(&fakeInetHTTPSPort, "fake-internet-https-port", 8443, "TCP port for in-process Fake Internet HTTPS responder (-1 to disable)")
+	cmd.Flags().IntVar(&fakeInetHTTPSPort, "fake-internet-https-port", 8444, "TCP port for in-process Fake Internet HTTPS responder (-1 to disable; defaults to 8444 to avoid colliding with SIEM webhook port 8443)")
 
 	_ = v.BindPFlag("load.range", cmd.Flags().Lookup("range"))
 	_ = v.BindPFlag("load.c2-listen", cmd.Flags().Lookup("c2-listen"))
 	_ = v.BindPFlag("load.webhook-listen", cmd.Flags().Lookup("webhook-listen"))
 
 	return cmd
+}
+
+func resolveLoadFakeInetHTTPSPort(boundWebhookAddr, fakeInetBind string, configuredPort int, explicitFlag bool) int {
+	if explicitFlag || configuredPort <= 0 {
+		return configuredPort
+	}
+	whHost, whPortStr, err := net.SplitHostPort(strings.TrimSpace(boundWebhookAddr))
+	if err != nil {
+		return configuredPort
+	}
+	whPort, err := strconv.Atoi(whPortStr)
+	if err != nil || whPort != configuredPort {
+		return configuredPort
+	}
+	if strings.EqualFold(strings.TrimSpace(whHost), strings.TrimSpace(fakeInetBind)) || whHost == "0.0.0.0" || whHost == "::" || whHost == "" {
+		if configuredPort < 65535 {
+			return configuredPort + 1
+		}
+		return 0
+	}
+	return configuredPort
 }
 
 func runPurpleWebhookBridge(

@@ -563,3 +563,60 @@ func TestOpenTofuHCLSecurityEscapingAzureValidationAndConcurrency(t *testing.T) 
 	}
 	wg.Wait()
 }
+
+func TestOpenTofuAdapterDestroyNetworkByName(t *testing.T) {
+	workDir := t.TempDir()
+	runner := newFakeCommandRunner()
+	adapter, err := NewOpenTofuAdapter(OpenTofuConfig{
+		CloudProvider: CloudProviderAWS,
+		WorkDir:       workDir,
+		Region:        "us-east-1",
+		Runner:        runner,
+	})
+	if err != nil {
+		t.Fatalf("NewOpenTofuAdapter: %v", err)
+	}
+
+	ctx := context.Background()
+	if err := adapter.CreateNetwork(ctx, "orp", domain.Network{Name: "corp", CIDR: "10.0.30.0/24"}); err != nil {
+		t.Fatalf("CreateNetwork(corp): %v", err)
+	}
+	if err := adapter.CreateNetwork(ctx, "orp", domain.Network{Name: "mgmt", CIDR: "10.0.31.0/24", Management: true}); err != nil {
+		t.Fatalf("CreateNetwork(mgmt): %v", err)
+	}
+
+	wsDir := filepath.Join(workDir, "orp")
+	runner.showPayload[wsDir] = []byte(`{"values":{"root_module":{"resources":[
+		{"address":"aws_subnet.net_corp","type":"aws_subnet","name":"net_corp","values":{"tags":{"Name":"meteor-orp-corp"}}},
+		{"address":"aws_subnet.net_mgmt","type":"aws_subnet","name":"net_mgmt","values":{"tags":{"Name":"meteor-orp-mgmt"}}}
+	]}}}`)
+
+	nets, err := adapter.ListManagedNetworks(ctx)
+	if err != nil || len(nets) != 2 || nets[0] != "meteor-orp-corp" || nets[1] != "meteor-orp-mgmt" {
+		t.Fatalf("expected [meteor-orp-corp meteor-orp-mgmt], got %v (err=%v)", nets, err)
+	}
+
+	// Destroying one of two networks keeps the workspace and re-applies without corp.
+	if err := adapter.DestroyNetworkByName(ctx, "meteor-orp-corp"); err != nil {
+		t.Fatalf("DestroyNetworkByName(corp): %v", err)
+	}
+	tfBytes, err := os.ReadFile(filepath.Join(wsDir, "main.tf"))
+	if err != nil {
+		t.Fatalf("read main.tf after first DestroyNetworkByName: %v", err)
+	}
+	if strings.Contains(string(tfBytes), "meteor-orp-corp") || !strings.Contains(string(tfBytes), "meteor-orp-mgmt") {
+		t.Fatalf("expected main.tf to retain only meteor-orp-mgmt:\n%s", string(tfBytes))
+	}
+
+	// Destroying the last remaining network destroys the workspace completely.
+	if err := adapter.DestroyNetworkByName(ctx, "meteor-orp-mgmt"); err != nil {
+		t.Fatalf("DestroyNetworkByName(mgmt): %v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(wsDir, "main.tf")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected main.tf in %q to be removed after last network destroyed, statErr=%v", wsDir, statErr)
+	}
+	nets, err = adapter.ListManagedNetworks(ctx)
+	if err != nil || len(nets) != 0 {
+		t.Fatalf("expected 0 managed networks after workspace destroy, got %v (err=%v)", nets, err)
+	}
+}

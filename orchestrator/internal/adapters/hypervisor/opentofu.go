@@ -278,6 +278,49 @@ func (a *OpenTofuAdapter) DestroyNetwork(ctx context.Context, rangeID string, ne
 	return a.syncAndApply(ctx, ws, wsDir)
 }
 
+// DestroyNetworkByName removes an orphaned METEOR-managed network by its full managed name
+// (e.g. "meteor-<range>-<network>") across OpenTofu workspaces.
+func (a *OpenTofuAdapter) DestroyNetworkByName(ctx context.Context, fullName string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	trimmed := strings.TrimSpace(fullName)
+	if trimmed == "" {
+		return fmt.Errorf("hypervisor/opentofu: network full name must not be empty")
+	}
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	dirs, err := a.listWorkspaceDirs()
+	if err != nil {
+		return err
+	}
+
+	for _, wsDir := range dirs {
+		manifestPath := filepath.Join(wsDir, workspaceManifestFile)
+		raw, readErr := os.ReadFile(manifestPath)
+		if readErr != nil {
+			continue
+		}
+		var ws tofuWorkspaceState
+		if unmarshalErr := json.Unmarshal(raw, &ws); unmarshalErr != nil {
+			continue
+		}
+		for netName := range ws.Networks {
+			if NetworkName(ws.RangeID, netName) == trimmed {
+				delete(ws.Networks, netName)
+				if len(ws.Networks) == 0 && len(ws.VMs) == 0 {
+					return a.destroyWorkspace(ctx, &ws, wsDir)
+				}
+				return a.syncAndApply(ctx, &ws, wsDir)
+			}
+		}
+	}
+
+	return nil
+}
+
 // CreateVM adds a cloud VM instance to the range OpenTofu workspace, applies the HCL, and returns its handle.
 func (a *OpenTofuAdapter) CreateVM(ctx context.Context, spec ports.VMSpec) (domain.VMHandle, error) {
 	if err := ctx.Err(); err != nil {

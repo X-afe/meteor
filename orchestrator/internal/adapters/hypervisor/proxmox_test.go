@@ -835,3 +835,69 @@ func TestProxmoxAdapterConcurrentVMIDMultiNodeUPIDAndNetworkRollback(t *testing.
 		t.Fatalf("expected waitUPID to poll UPID owning node pve-cluster-2, polled: %v", polledNodes)
 	}
 }
+
+func TestProxmoxAdapterDestroyNetworkByName(t *testing.T) {
+	_, srv, caPEM := newFakeProxmoxServer("pve1", "PVEAPIToken=root@pam!tok=sec")
+	defer srv.Close()
+
+	ctx := context.Background()
+
+	// 1. Node bridge mode orphan network cleanup by full managed name.
+	brAdapter, err := NewProxmoxAdapter(ProxmoxConfig{
+		Endpoint:         srv.URL,
+		Node:             "pve1",
+		TokenID:          "root@pam!tok",
+		TokenSecret:      "sec",
+		CACertPEM:        caPEM,
+		TaskPollInterval: 2 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewProxmoxAdapter(bridge): %v", err)
+	}
+	defer func() { _ = brAdapter.Close() }()
+
+	if err := brAdapter.CreateNetwork(ctx, "orp", domain.Network{Name: "corp", CIDR: "10.70.0.0/24"}); err != nil {
+		t.Fatalf("CreateNetwork(bridge): %v", err)
+	}
+	nets, err := brAdapter.ListManagedNetworks(ctx)
+	if err != nil || len(nets) != 1 || nets[0] != "meteor-orp-corp" {
+		t.Fatalf("expected [meteor-orp-corp], got %v (err=%v)", nets, err)
+	}
+	if err := brAdapter.DestroyNetworkByName(ctx, nets[0]); err != nil {
+		t.Fatalf("DestroyNetworkByName(bridge): %v", err)
+	}
+	nets, err = brAdapter.ListManagedNetworks(ctx)
+	if err != nil || len(nets) != 0 {
+		t.Fatalf("expected 0 managed bridges after DestroyNetworkByName, got %v (err=%v)", nets, err)
+	}
+
+	// 2. Cluster SDN mode orphan network cleanup by full managed name.
+	sdnAdapter, err := NewProxmoxAdapter(ProxmoxConfig{
+		Endpoint:         srv.URL,
+		Node:             "pve1",
+		TokenID:          "root@pam!tok",
+		TokenSecret:      "sec",
+		SDNZone:          "z1",
+		CACertPEM:        caPEM,
+		TaskPollInterval: 2 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewProxmoxAdapter(sdn): %v", err)
+	}
+	defer func() { _ = sdnAdapter.Close() }()
+
+	if err := sdnAdapter.CreateNetwork(ctx, "orp", domain.Network{Name: "sdn", CIDR: "10.71.0.0/24"}); err != nil {
+		t.Fatalf("CreateNetwork(sdn): %v", err)
+	}
+	nets, err = sdnAdapter.ListManagedNetworks(ctx)
+	if err != nil || len(nets) != 1 || nets[0] != "meteor-orp-sdn" {
+		t.Fatalf("expected [meteor-orp-sdn], got %v (err=%v)", nets, err)
+	}
+	if err := sdnAdapter.DestroyNetworkByName(ctx, nets[0]); err != nil {
+		t.Fatalf("DestroyNetworkByName(sdn): %v", err)
+	}
+	nets, err = sdnAdapter.ListManagedNetworks(ctx)
+	if err != nil || len(nets) != 0 {
+		t.Fatalf("expected 0 managed SDN vnets after DestroyNetworkByName, got %v (err=%v)", nets, err)
+	}
+}

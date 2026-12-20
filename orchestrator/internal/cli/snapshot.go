@@ -16,8 +16,8 @@ func newSnapshotCmd(v *viper.Viper) *cobra.Command {
 	}
 
 	cmd.AddCommand(
-		newSnapshotActionCmd(v, "create", "Create a named libvirt snapshot for a range node"),
-		newSnapshotActionCmd(v, "revert", "Revert a range node to a named libvirt snapshot"),
+		newSnapshotActionCmd(v, "create", "Create a named VM snapshot for a range node"),
+		newSnapshotActionCmd(v, "revert", "Revert a range node to a named VM snapshot"),
 	)
 	return cmd
 }

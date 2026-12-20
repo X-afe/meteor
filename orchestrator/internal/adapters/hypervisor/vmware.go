@@ -426,22 +426,30 @@ func (a *VMwareAdapter) CreateNetwork(ctx context.Context, rangeID string, net d
 
 // DestroyNetwork deletes a vCenter network/portgroup associated with rangeID and networkName.
 func (a *VMwareAdapter) DestroyNetwork(ctx context.Context, rangeID string, networkName string) error {
+	return a.DestroyNetworkByName(ctx, NetworkName(rangeID, networkName))
+}
+
+// DestroyNetworkByName deletes an orphaned METEOR-managed vCenter network/portgroup by its full name.
+func (a *VMwareAdapter) DestroyNetworkByName(ctx context.Context, fullName string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	fullName := NetworkName(rangeID, networkName)
-	netID, err := a.resolveNetworkID(ctx, fullName)
+	trimmed := strings.TrimSpace(fullName)
+	if trimmed == "" {
+		return fmt.Errorf("hypervisor/vmware: network full name must not be empty")
+	}
+	netID, err := a.resolveNetworkID(ctx, trimmed)
 	if err != nil {
 		return err
 	}
 
 	path := fmt.Sprintf("/api/vcenter/network/%s", url.PathEscape(netID))
 	if _, err := a.doJSON(ctx, http.MethodDelete, path, nil); err != nil {
-		return fmt.Errorf("hypervisor/vmware: delete network %q (%s): %w", fullName, netID, err)
+		return fmt.Errorf("hypervisor/vmware: delete network %q (%s): %w", trimmed, netID, err)
 	}
 
 	a.mu.Lock()
-	delete(a.netIDs, fullName)
+	delete(a.netIDs, trimmed)
 	a.mu.Unlock()
 	return nil
 }

@@ -422,38 +422,80 @@ func (a *ProxmoxAdapter) DestroyNetwork(ctx context.Context, rangeID string, net
 	fullName := NetworkName(rangeID, networkName)
 
 	if a.sdnZone != "" {
-		vnetID := proxmoxVNetID(rangeID, networkName)
-		subPath := fmt.Sprintf("/api2/json/cluster/sdn/vnets/%s/subnets", url.PathEscape(vnetID))
-		var subnets []proxmoxSDNSubnet
-		if err := a.doRequest(ctx, http.MethodGet, subPath, nil, &subnets); err == nil {
-			for _, sub := range subnets {
-				id := strings.TrimSpace(sub.ID)
-				if id == "" {
-					id = strings.TrimSpace(sub.Subnet)
-				}
-				if id != "" {
-					_ = a.doRequest(ctx, http.MethodDelete, fmt.Sprintf("%s/%s", subPath, url.PathEscape(id)), nil, nil)
-				}
-			}
-		}
-		vnetPath := fmt.Sprintf("/api2/json/cluster/sdn/vnets/%s", url.PathEscape(vnetID))
-		if err := a.doRequest(ctx, http.MethodDelete, vnetPath, nil, nil); err != nil {
-			return fmt.Errorf("hypervisor/proxmox: delete SDN vnet %q (%s): %w", fullName, vnetID, err)
-		}
-		var upid string
-		if err := a.doForm(ctx, http.MethodPut, "/api2/json/cluster/sdn", nil, &upid); err != nil {
-			return fmt.Errorf("hypervisor/proxmox: reload cluster SDN after deleting %q: %w", fullName, err)
-		}
-		if err := a.waitUPID(ctx, upid); err != nil {
-			return fmt.Errorf("hypervisor/proxmox: wait SDN reload after deleting %q: %w", fullName, err)
-		}
-		a.mu.Lock()
-		delete(a.nets, fullName)
-		a.mu.Unlock()
-		return nil
+		return a.destroySDNVNet(ctx, fullName, proxmoxVNetID(rangeID, networkName))
+	}
+	return a.destroyNodeBridge(ctx, fullName, BridgeName(rangeID, networkName))
+}
+
+// DestroyNetworkByName removes an orphaned METEOR-managed Proxmox SDN VNet or node Linux bridge
+// identified by its full managed name (e.g. "meteor-<range>-<network>").
+func (a *ProxmoxAdapter) DestroyNetworkByName(ctx context.Context, fullName string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	trimmed := strings.TrimSpace(fullName)
+	if trimmed == "" {
+		return fmt.Errorf("hypervisor/proxmox: network full name must not be empty")
 	}
 
-	bridgeName := BridgeName(rangeID, networkName)
+	if a.sdnZone != "" {
+		var vnets []proxmoxSDNVNet
+		if err := a.doRequest(ctx, http.MethodGet, "/api2/json/cluster/sdn/vnets", nil, &vnets); err != nil {
+			return fmt.Errorf("hypervisor/proxmox: list SDN vnets for delete %q: %w", trimmed, err)
+		}
+		for _, v := range vnets {
+			if v.Alias == trimmed || v.VNet == trimmed {
+				return a.destroySDNVNet(ctx, trimmed, v.VNet)
+			}
+		}
+		return fmt.Errorf("hypervisor/proxmox: SDN vnet %q not found", trimmed)
+	}
+
+	var items []proxmoxNodeNetItem
+	netEndpoint := fmt.Sprintf("/api2/json/nodes/%s/network", url.PathEscape(a.node))
+	if err := a.doRequest(ctx, http.MethodGet, netEndpoint, nil, &items); err != nil {
+		return fmt.Errorf("hypervisor/proxmox: list node networks for delete %q: %w", trimmed, err)
+	}
+	for _, item := range items {
+		if parseProxmoxMeteorNetworkComment(item.Comments) == trimmed || item.Iface == trimmed {
+			return a.destroyNodeBridge(ctx, trimmed, item.Iface)
+		}
+	}
+	return fmt.Errorf("hypervisor/proxmox: node bridge %q not found", trimmed)
+}
+
+func (a *ProxmoxAdapter) destroySDNVNet(ctx context.Context, fullName, vnetID string) error {
+	subPath := fmt.Sprintf("/api2/json/cluster/sdn/vnets/%s/subnets", url.PathEscape(vnetID))
+	var subnets []proxmoxSDNSubnet
+	if err := a.doRequest(ctx, http.MethodGet, subPath, nil, &subnets); err == nil {
+		for _, sub := range subnets {
+			id := strings.TrimSpace(sub.ID)
+			if id == "" {
+				id = strings.TrimSpace(sub.Subnet)
+			}
+			if id != "" {
+				_ = a.doRequest(ctx, http.MethodDelete, fmt.Sprintf("%s/%s", subPath, url.PathEscape(id)), nil, nil)
+			}
+		}
+	}
+	vnetPath := fmt.Sprintf("/api2/json/cluster/sdn/vnets/%s", url.PathEscape(vnetID))
+	if err := a.doRequest(ctx, http.MethodDelete, vnetPath, nil, nil); err != nil {
+		return fmt.Errorf("hypervisor/proxmox: delete SDN vnet %q (%s): %w", fullName, vnetID, err)
+	}
+	var upid string
+	if err := a.doForm(ctx, http.MethodPut, "/api2/json/cluster/sdn", nil, &upid); err != nil {
+		return fmt.Errorf("hypervisor/proxmox: reload cluster SDN after deleting %q: %w", fullName, err)
+	}
+	if err := a.waitUPID(ctx, upid); err != nil {
+		return fmt.Errorf("hypervisor/proxmox: wait SDN reload after deleting %q: %w", fullName, err)
+	}
+	a.mu.Lock()
+	delete(a.nets, fullName)
+	a.mu.Unlock()
+	return nil
+}
+
+func (a *ProxmoxAdapter) destroyNodeBridge(ctx context.Context, fullName, bridgeName string) error {
 	netEndpoint := fmt.Sprintf("/api2/json/nodes/%s/network", url.PathEscape(a.node))
 	if err := a.doRequest(ctx, http.MethodDelete, fmt.Sprintf("%s/%s", netEndpoint, url.PathEscape(bridgeName)), nil, nil); err != nil {
 		return fmt.Errorf("hypervisor/proxmox: delete bridge %q (%s): %w", fullName, bridgeName, err)

@@ -541,3 +541,35 @@ func TestVMwareAdapterConcurrentSessionRefreshNoLeak(t *testing.T) {
 		t.Fatalf("expected exactly 2 total sessions (initial + 1 deduplicated refresh), got %d", totalSessions)
 	}
 }
+
+func TestVMwareAdapterDestroyNetworkByName(t *testing.T) {
+	_, srv, caPEM := newFakeVMwareServer("admin", "secret")
+	defer srv.Close()
+
+	adapter, err := NewVMwareAdapter(VMwareConfig{
+		Endpoint:  srv.URL,
+		Username:  "admin",
+		Password:  "secret",
+		CACertPEM: caPEM,
+	})
+	if err != nil {
+		t.Fatalf("NewVMwareAdapter: %v", err)
+	}
+	defer func() { _ = adapter.Close() }()
+
+	ctx := context.Background()
+	if err := adapter.CreateNetwork(ctx, "orp", domain.Network{Name: "corp", CIDR: "10.80.0.0/24", VLANID: 80}); err != nil {
+		t.Fatalf("CreateNetwork: %v", err)
+	}
+	nets, err := adapter.ListManagedNetworks(ctx)
+	if err != nil || len(nets) != 1 || nets[0] != "meteor-orp-corp" {
+		t.Fatalf("expected [meteor-orp-corp], got %v (err=%v)", nets, err)
+	}
+	if err := adapter.DestroyNetworkByName(ctx, nets[0]); err != nil {
+		t.Fatalf("DestroyNetworkByName: %v", err)
+	}
+	nets, err = adapter.ListManagedNetworks(ctx)
+	if err != nil || len(nets) != 0 {
+		t.Fatalf("expected 0 managed networks after DestroyNetworkByName, got %v (err=%v)", nets, err)
+	}
+}
