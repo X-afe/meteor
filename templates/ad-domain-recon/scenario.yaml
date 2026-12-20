@@ -23,14 +23,38 @@ steps:
     art_test: "Network Service Discovery"
     target_ref: domain_controller
     executor: bash
-    command: "found=0; for p in 53 88 389 445; do if timeout 2 bash -c \"</dev/tcp/{{target_ip}}/$p\" 2>/dev/null; then echo \"open:$p\"; found=$((found+1)); fi; done; test \"$found\" -gt 0"
+    command: |
+      attack_technique: T1046
+      display_name: "Network Service Discovery"
+      atomic_tests:
+        - name: "Network Service Discovery"
+          supported_platforms:
+            - linux
+          input_arguments:
+            target_host:
+              default: "{{target_ip}}"
+          executor:
+            name: bash
+            command: 'found=0; for p in 53 88 389 445; do if timeout 2 bash -c "</dev/tcp/#{target_host}/$p" 2>/dev/null; then echo "open:$p"; found=$((found+1)); fi; done; test "$found" -gt 0'
     delay_sec: 5
   - id: step-member-host-discovery
     technique_id: T1018
     art_test: "Remote System Discovery"
     target_ref: primary_target
     executor: bash
-    command: "getent hosts {{target_ip}} || timeout 2 bash -c '</dev/tcp/{{target_ip}}/445' 2>/dev/null"
+    command: |
+      attack_technique: T1018
+      display_name: "Remote System Discovery"
+      atomic_tests:
+        - name: "Remote System Discovery"
+          supported_platforms:
+            - linux
+          input_arguments:
+            target_host:
+              default: "{{target_ip}}"
+          executor:
+            name: bash
+            command: 'getent hosts #{target_host} || timeout 2 bash -c "</dev/tcp/#{target_host}/445" 2>/dev/null'
     depends_on:
       - step-dc-service-discovery
     delay_sec: 5

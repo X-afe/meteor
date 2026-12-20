@@ -2,7 +2,7 @@ apiVersion: meteor.x-afe.org/v1alpha1
 kind: Scenario
 metadata:
   name: basic-ad-discovery
-  description: Minimal Atomic Red Team discovery chain with multi-key MTTD expectations
+  description: Atomic Red Team Active Directory discovery chain for domain-joined Windows targets (use templates/three-node-wazuh-lab/scenario.yaml for Workgroup labs)
   author: X-afe Community
   license: MIT
   mitre_tactics:
@@ -20,14 +20,32 @@ steps:
     art_test: "System Owner/User Discovery"
     target_ref: primary_target
     executor: powershell
-    command: "whoami /all"
+    command: |
+      attack_technique: T1033
+      display_name: "System Owner/User Discovery"
+      atomic_tests:
+        - name: "System Owner/User Discovery"
+          supported_platforms:
+            - windows
+          executor:
+            name: powershell
+            command: "whoami /all"
     delay_sec: 5
   - id: step-net-users
     technique_id: T1087.002
     art_test: "Domain Account Discovery"
     target_ref: primary_target
     executor: powershell
-    command: "net user /domain"
+    command: |
+      attack_technique: T1087.002
+      display_name: "Account Discovery: Domain Account"
+      atomic_tests:
+        - name: "Domain Account Discovery"
+          supported_platforms:
+            - windows
+          executor:
+            name: powershell
+            command: "net user /domain"
     depends_on:
       - step-whoami
     delay_sec: 10

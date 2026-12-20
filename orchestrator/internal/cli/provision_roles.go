@@ -20,6 +20,11 @@ type postRebootAuthSwitcher interface {
 	SetPostRebootAuth(targetID string, auth ports.AuthConfig) error
 }
 
+type krbConfigurer interface {
+	SetKrbConfigPath(path string)
+	SetKrbKDC(realm, kdcAddr string)
+}
+
 func orderNodesForProvisioning(nodes []domain.Node) []domain.Node {
 	ordered := make([]domain.Node, 0, len(nodes))
 	bucket := func(pred func(domain.Node) bool) {
@@ -104,6 +109,7 @@ func provisionNodeRoles(
 	mgmtBridgeIP string,
 	webhookToken string,
 	forceWebhookTLS bool,
+	adAuthKind ports.AuthKind,
 	waitTimeout time.Duration,
 	verboseLog func(format string, args ...any),
 	warnLog func(format string, args ...any),
@@ -117,14 +123,14 @@ func provisionNodeRoles(
 	isWin := target.OS == "windows"
 	if isWin && (nodeHasRole(node, "ad-dc") || nodeHasRole(node, "domain-controller")) {
 		adDomain := resolveADDomain(node, topo)
-		if err := provisionADRole(ctx, prov, target, srv, "ad-dc-setup.ps1", "", adDomain, waitTimeout, warnLog); err != nil {
+		if err := provisionADRole(ctx, prov, target, srv, "ad-dc-setup.ps1", "", adDomain, adAuthKind, waitTimeout, warnLog); err != nil {
 			return fmt.Errorf("provision ad-dc on %q: %w", node.ID, err)
 		}
 	}
 	if isWin && (nodeHasRole(node, "ad-member") || nodeHasRole(node, "domain-member")) {
 		dcIP := resolveADDCIP(topo)
 		adDomain := resolveADDomain(node, topo)
-		if err := provisionADRole(ctx, prov, target, srv, "ad-member-join.ps1", dcIP, adDomain, waitTimeout, warnLog); err != nil {
+		if err := provisionADRole(ctx, prov, target, srv, "ad-member-join.ps1", dcIP, adDomain, adAuthKind, waitTimeout, warnLog); err != nil {
 			return fmt.Errorf("provision ad-member on %q: %w", node.ID, err)
 		}
 	}
@@ -160,6 +166,7 @@ func provisionADRole(
 	scriptName string,
 	dcIP string,
 	adDomain string,
+	adAuthKind ports.AuthKind,
 	waitTimeout time.Duration,
 	warnLog func(format string, args ...any),
 ) error {
@@ -167,6 +174,10 @@ func provisionADRole(
 	if err != nil {
 		warnLog("%s not staged in artifact cache; skipping AD provisioning on %q", scriptName, target.NodeID)
 		return nil
+	}
+	expectedSHA, err := srv.ArtifactSHA256(scriptName)
+	if err != nil {
+		return fmt.Errorf("%s sha256 unavailable: %w", scriptName, err)
 	}
 	resolvedDomain := strings.TrimSpace(adDomain)
 	if resolvedDomain == "" {
@@ -183,11 +194,14 @@ func provisionADRole(
 		args = append(args, "-AdminPassword $pw")
 	}
 	escapedScript := psSingleQuote(scriptName)
+	remotePath := `C:\ProgramData\meteor\` + scriptName
+	verifyCmd := psVerifySHA256Cmd(remotePath, expectedSHA, scriptName)
 	cmd := fmt.Sprintf(
-		"powershell -NoProfile -Command \"New-Item -ItemType Directory -Force -Path 'C:\\ProgramData\\meteor' | Out-Null; Invoke-WebRequest -UseBasicParsing -Uri '%s' -Headers @{Authorization='Bearer %s'} -OutFile 'C:\\ProgramData\\meteor\\%s'; %s& 'C:\\ProgramData\\meteor\\%s' %s; if ($LASTEXITCODE -eq 3010) { exit 3010 } elseif (-not $?) { if ($LASTEXITCODE) { exit $LASTEXITCODE }; exit 1 }\"",
+		"powershell -NoProfile -Command \"New-Item -ItemType Directory -Force -Path 'C:\\ProgramData\\meteor' | Out-Null; Invoke-WebRequest -UseBasicParsing -Uri '%s' -Headers @{Authorization='Bearer %s'} -OutFile 'C:\\ProgramData\\meteor\\%s'; %s; %s& 'C:\\ProgramData\\meteor\\%s' %s; if ($LASTEXITCODE -eq 3010) { exit 3010 } elseif (-not $?) { if ($LASTEXITCODE) { exit $LASTEXITCODE }; exit 1 }\"",
 		psSingleQuote(url),
 		psSingleQuote(srv.Token()),
 		escapedScript,
+		verifyCmd,
 		pwSetup,
 		escapedScript,
 		strings.Join(args, " "),
@@ -196,8 +210,22 @@ func provisionADRole(
 	if execErr != nil || (res.ExitCode != 0 && res.ExitCode != 3010) {
 		return fmt.Errorf("%s failed (exit=%d stderr=%q): %v", scriptName, res.ExitCode, res.Stderr, execErr)
 	}
+	if adAuthKind == "" {
+		adAuthKind = ports.AuthNTLM
+	}
+	if adAuthKind == ports.AuthKerberos {
+		if krbCfg, ok := prov.(krbConfigurer); ok {
+			kdcIP := strings.TrimSpace(dcIP)
+			if kdcIP == "" {
+				kdcIP = strings.TrimSpace(target.Host)
+			}
+			if kdcIP != "" {
+				krbCfg.SetKrbKDC(resolvedDomain, kdcIP)
+			}
+		}
+	}
 	domainAuth := target.Auth
-	domainAuth.Kind = ports.AuthNTLM
+	domainAuth.Kind = adAuthKind
 	if domainAuth.Domain == "" {
 		domainAuth.Domain = resolvedDomain
 	}
@@ -229,9 +257,14 @@ func provisionWazuhManager(
 	warnLog func(format string, args ...any),
 ) error {
 	if url, err := srv.ArtifactURL("wazuh-install.sh"); err == nil {
+		expectedSHA, shaErr := srv.ArtifactSHA256("wazuh-install.sh")
+		if shaErr != nil {
+			return fmt.Errorf("wazuh-install.sh sha256 unavailable: %w", shaErr)
+		}
+		verifyCmd := shVerifySHA256Cmd("/opt/meteor/wazuh-install.sh", expectedSHA)
 		installCmd := fmt.Sprintf(
-			"sudo mkdir -p /opt/meteor && sudo curl -fsSL -H %s %s -o /opt/meteor/wazuh-install.sh && sudo chmod 0750 /opt/meteor/wazuh-install.sh && sudo bash /opt/meteor/wazuh-install.sh -a -i",
-			shQuote("Authorization: Bearer "+srv.Token()), shQuote(url),
+			"sudo mkdir -p /opt/meteor && sudo curl -fsSL -H %s %s -o /opt/meteor/wazuh-install.sh && %s && sudo chmod 0750 /opt/meteor/wazuh-install.sh && sudo bash /opt/meteor/wazuh-install.sh -a -i",
+			shQuote("Authorization: Bearer "+srv.Token()), shQuote(url), verifyCmd,
 		)
 		res, execErr := prov.Exec(ctx, target, installCmd)
 		if execErr != nil || res.ExitCode != 0 {
@@ -310,9 +343,14 @@ func provisionWazuhAgent(
 			warnLog("wazuh-agent.msi not staged in artifact cache; skipping wazuh-agent install on %q", target.NodeID)
 			return nil
 		}
+		expectedSHA, err := srv.ArtifactSHA256("wazuh-agent.msi")
+		if err != nil {
+			return fmt.Errorf("wazuh-agent.msi sha256 unavailable: %w", err)
+		}
+		verifyCmd := psVerifySHA256Cmd(`C:\ProgramData\meteor\wazuh-agent.msi`, expectedSHA, "wazuh-agent.msi")
 		cmd := fmt.Sprintf(
-			"powershell -NoProfile -Command \"New-Item -ItemType Directory -Force -Path 'C:\\ProgramData\\meteor' | Out-Null; Invoke-WebRequest -UseBasicParsing -Uri '%s' -Headers @{Authorization='Bearer %s'} -OutFile 'C:\\ProgramData\\meteor\\wazuh-agent.msi'; $p = Start-Process msiexec.exe -Wait -PassThru -ArgumentList '/i','C:\\ProgramData\\meteor\\wazuh-agent.msi','/qn',('WAZUH_MANAGER=' + '%s'),('WAZUH_AGENT_NAME=' + '%s'); if ($p.ExitCode -ne 0 -and $p.ExitCode -ne 3010) { exit $p.ExitCode }; Start-Service -Name WazuhSvc; if ($p.ExitCode -eq 3010) { exit 3010 }\"",
-			psSingleQuote(url), psSingleQuote(srv.Token()), psSingleQuote(wazuhIP), psSingleQuote(target.NodeID),
+			"powershell -NoProfile -Command \"New-Item -ItemType Directory -Force -Path 'C:\\ProgramData\\meteor' | Out-Null; Invoke-WebRequest -UseBasicParsing -Uri '%s' -Headers @{Authorization='Bearer %s'} -OutFile 'C:\\ProgramData\\meteor\\wazuh-agent.msi'; %s; $p = Start-Process msiexec.exe -Wait -PassThru -ArgumentList '/i','C:\\ProgramData\\meteor\\wazuh-agent.msi','/qn',('WAZUH_MANAGER=' + '%s'),('WAZUH_AGENT_NAME=' + '%s'); if ($p.ExitCode -ne 0 -and $p.ExitCode -ne 3010) { exit $p.ExitCode }; Start-Service -Name WazuhSvc; if ($p.ExitCode -eq 3010) { exit 3010 }\"",
+			psSingleQuote(url), psSingleQuote(srv.Token()), verifyCmd, psSingleQuote(wazuhIP), psSingleQuote(target.NodeID),
 		)
 		res, execErr := prov.Exec(ctx, target, cmd)
 		if execErr != nil || (res.ExitCode != 0 && res.ExitCode != 3010) {
@@ -331,13 +369,18 @@ func provisionWazuhAgent(
 		if err != nil {
 			continue
 		}
+		expectedSHA, shaErr := srv.ArtifactSHA256(pkg)
+		if shaErr != nil {
+			return fmt.Errorf("%s sha256 unavailable: %w", pkg, shaErr)
+		}
+		verifyCmd := shVerifySHA256Cmd("/tmp/wazuh-agent.pkg", expectedSHA)
 		installLine := "sudo dpkg -i /tmp/wazuh-agent.pkg"
 		if strings.HasSuffix(pkg, ".rpm") {
 			installLine = "sudo rpm -Uvh /tmp/wazuh-agent.pkg"
 		}
 		cmd := fmt.Sprintf(
-			"sudo curl -fsSL -H %s %s -o /tmp/wazuh-agent.pkg && sudo WAZUH_MANAGER=%s WAZUH_AGENT_NAME=%s %s && sudo systemctl enable --now wazuh-agent",
-			shQuote("Authorization: Bearer "+srv.Token()), shQuote(url), shQuote(wazuhIP), shQuote(target.NodeID), strings.TrimPrefix(installLine, "sudo "),
+			"sudo curl -fsSL -H %s %s -o /tmp/wazuh-agent.pkg && %s && sudo WAZUH_MANAGER=%s WAZUH_AGENT_NAME=%s %s && sudo systemctl enable --now wazuh-agent",
+			shQuote("Authorization: Bearer "+srv.Token()), shQuote(url), verifyCmd, shQuote(wazuhIP), shQuote(target.NodeID), strings.TrimPrefix(installLine, "sudo "),
 		)
 		res, execErr := prov.Exec(ctx, target, cmd)
 		if execErr != nil || res.ExitCode != 0 {
@@ -362,18 +405,28 @@ func provisionSysmon(
 		warnLog("Sysmon64.exe not staged in artifact cache; skipping Sysmon install on %q", target.NodeID)
 		return nil
 	}
+	expectedSHA, err := srv.ArtifactSHA256("Sysmon64.exe")
+	if err != nil {
+		return fmt.Errorf("Sysmon64.exe sha256 unavailable: %w", err)
+	}
+	verifyExeCmd := psVerifySHA256Cmd(`C:\ProgramData\meteor\Sysmon64.exe`, expectedSHA, "Sysmon64.exe")
 	cfgSetup := ""
 	installFlag := "-accepteula -i"
 	if cfgURL, cfgErr := srv.ArtifactURL("sysmonconfig.xml"); cfgErr == nil {
+		cfgSHA, cfgSHAErr := srv.ArtifactSHA256("sysmonconfig.xml")
+		if cfgSHAErr != nil {
+			return fmt.Errorf("sysmonconfig.xml sha256 unavailable: %w", cfgSHAErr)
+		}
+		verifyCfgCmd := psVerifySHA256Cmd(`C:\ProgramData\meteor\sysmonconfig.xml`, cfgSHA, "sysmonconfig.xml")
 		cfgSetup = fmt.Sprintf(
-			"Invoke-WebRequest -UseBasicParsing -Uri '%s' -Headers @{Authorization='Bearer %s'} -OutFile 'C:\\ProgramData\\meteor\\sysmonconfig.xml'; ",
-			psSingleQuote(cfgURL), psSingleQuote(srv.Token()),
+			"Invoke-WebRequest -UseBasicParsing -Uri '%s' -Headers @{Authorization='Bearer %s'} -OutFile 'C:\\ProgramData\\meteor\\sysmonconfig.xml'; %s; ",
+			psSingleQuote(cfgURL), psSingleQuote(srv.Token()), verifyCfgCmd,
 		)
 		installFlag = "-accepteula -i C:\\ProgramData\\meteor\\sysmonconfig.xml"
 	}
 	cmd := fmt.Sprintf(
-		"powershell -NoProfile -Command \"New-Item -ItemType Directory -Force -Path 'C:\\ProgramData\\meteor' | Out-Null; Invoke-WebRequest -UseBasicParsing -Uri '%s' -Headers @{Authorization='Bearer %s'} -OutFile 'C:\\ProgramData\\meteor\\Sysmon64.exe'; %s& 'C:\\ProgramData\\meteor\\Sysmon64.exe' %s; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\"",
-		psSingleQuote(url), psSingleQuote(srv.Token()), cfgSetup, installFlag,
+		"powershell -NoProfile -Command \"New-Item -ItemType Directory -Force -Path 'C:\\ProgramData\\meteor' | Out-Null; Invoke-WebRequest -UseBasicParsing -Uri '%s' -Headers @{Authorization='Bearer %s'} -OutFile 'C:\\ProgramData\\meteor\\Sysmon64.exe'; %s; %s& 'C:\\ProgramData\\meteor\\Sysmon64.exe' %s; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\"",
+		psSingleQuote(url), psSingleQuote(srv.Token()), verifyExeCmd, cfgSetup, installFlag,
 	)
 	res, execErr := prov.Exec(ctx, target, cmd)
 	if execErr != nil || res.ExitCode != 0 {
@@ -417,6 +470,27 @@ def main():
 if __name__ == "__main__":
     main()
 `, filepath.ToSlash(webhookURL), bearerToken)
+}
+
+func psVerifySHA256Cmd(remotePath, expectedSHA, artifactName string) string {
+	want := strings.ToLower(strings.TrimSpace(expectedSHA))
+	return fmt.Sprintf(
+		"$h = (Get-FileHash -Algorithm SHA256 '%s').Hash.ToLowerInvariant(); if ($h -ne '%s') { Remove-Item -Force -ErrorAction SilentlyContinue '%s'; throw ('SHA256 mismatch for %s: got ' + $h) }",
+		psSingleQuote(remotePath),
+		psSingleQuote(want),
+		psSingleQuote(remotePath),
+		psSingleQuote(artifactName),
+	)
+}
+
+func shVerifySHA256Cmd(remotePath, expectedSHA string) string {
+	want := strings.ToLower(strings.TrimSpace(expectedSHA))
+	return fmt.Sprintf(
+		"(printf '%%s  %%s\\n' %s %s | sudo sha256sum -c - || { sudo rm -f %s; exit 1; })",
+		shQuote(want),
+		shQuote(remotePath),
+		shQuote(remotePath),
+	)
 }
 
 func psSingleQuote(s string) string {

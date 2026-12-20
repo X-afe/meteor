@@ -1,0 +1,61 @@
+apiVersion: meteor.x-afe.org/v1alpha1
+kind: Scenario
+metadata:
+  name: three-node-wazuh-lab
+  description: Workgroup Windows and Linux Atomic Red Team discovery chain matching templates/three-node-wazuh-lab/topology.yaml
+  author: X-afe Community
+  license: MIT
+  mitre_tactics:
+    - Discovery
+selectors:
+  executor_node:
+    role: meteor-bot
+    os: windows
+  primary_target:
+    role: target
+    os: windows
+  attacker_node:
+    role: attacker
+    os: linux
+steps:
+  - id: win-local-account-discovery
+    technique_id: T1087.001
+    art_test: "Enumerate all accounts (Local)"
+    target_ref: primary_target
+    executor: powershell
+    command: |
+      attack_technique: T1087.001
+      display_name: "Account Discovery: Local Account"
+      atomic_tests:
+        - name: "Enumerate all accounts (Local)"
+          supported_platforms:
+            - windows
+          executor:
+            name: powershell
+            command: "net user"
+    delay_sec: 5
+  - id: linux-system-info-discovery
+    technique_id: T1082
+    art_test: "System Information Discovery"
+    target_ref: attacker_node
+    executor: bash
+    command: |
+      attack_technique: T1082
+      display_name: "System Information Discovery"
+      atomic_tests:
+        - name: "System Information Discovery"
+          supported_platforms:
+            - linux
+          executor:
+            name: bash
+            command: "uname -a && id"
+    depends_on:
+      - win-local-account-discovery
+    delay_sec: 5
+expectations:
+  mttd_window_sec: 120
+  match_keys:
+    - target_ip
+    - mitre_technique_id
+    - time_window
+    - command_hash

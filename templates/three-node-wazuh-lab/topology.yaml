@@ -50,6 +50,7 @@ nodes:
       - network: corp-vlan10
         ip: 192.168.10.30
     roles:
+      - attacker
       - meteor-bot
 telemetry:
   provider: wazuh

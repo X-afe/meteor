@@ -70,3 +70,23 @@ func (r *Router) SwitchAuthContext(targetID string, auth ports.AuthConfig) error
 func (r *Router) SetPostRebootAuth(targetID string, auth ports.AuthConfig) error {
 	return r.winrm.SetPostRebootAuth(targetID, auth)
 }
+
+// SetKrbConfigPath configures an explicit krb5.conf path on the WinRM adapter.
+func (r *Router) SetKrbConfigPath(path string) {
+	r.winrm.SetKrbConfigPath(path)
+}
+
+// SetKrbKDC configures the Kerberos KDC address for a realm on the WinRM adapter.
+func (r *Router) SetKrbKDC(realm, kdcAddr string) {
+	r.winrm.SetKrbKDC(realm, kdcAddr)
+}
+
+// SetKrbSPN configures an explicit Kerberos SPN override for targetID on the WinRM adapter.
+func (r *Router) SetKrbSPN(targetID, spn string) {
+	r.winrm.SetKrbSPN(targetID, spn)
+}
+
+// Close releases temporary resources owned by the underlying adapters (such as generated krb5.conf files).
+func (r *Router) Close() error {
+	return r.winrm.Close()
+}

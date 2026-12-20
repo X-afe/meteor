@@ -3,6 +3,7 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -22,9 +23,6 @@ func NewRootCmd(version string) *cobra.Command {
 	defaultHome := defaultHomeDir()
 	v.SetConfigName(".meteor")
 	v.SetConfigType("yaml")
-	v.AddConfigPath(".")
-	v.AddConfigPath(defaultHome)
-	_ = v.ReadInConfig()
 
 	rootCmd := &cobra.Command{
 		Use:           "meteor",
@@ -32,6 +30,21 @@ func NewRootCmd(version string) *cobra.Command {
 		Long:          "METEOR deploys isolated KVM/QEMU cyber ranges, runs modular attack chains, and computes automated MTTD scores.",
 		SilenceUsage:  true,
 		SilenceErrors: true,
+		PersistentPreRunE: func(_ *cobra.Command, _ []string) error {
+			v.AddConfigPath(".")
+			if homeDir := expandHome(strings.TrimSpace(v.GetString("home-dir"))); homeDir != "" {
+				v.AddConfigPath(homeDir)
+			} else if defaultHome != "" {
+				v.AddConfigPath(defaultHome)
+			}
+			if err := v.ReadInConfig(); err != nil {
+				var notFound viper.ConfigFileNotFoundError
+				if !errors.As(err, &notFound) {
+					return fmt.Errorf("load meteor config: %w", err)
+				}
+			}
+			return nil
+		},
 	}
 
 	pf := rootCmd.PersistentFlags()
@@ -50,6 +63,7 @@ func NewRootCmd(version string) *cobra.Command {
 		newInitCmd(v),
 		newValidateCmd(),
 		newImageCmd(v),
+		newArtifactCmd(v),
 		newApplyCmd(v),
 		newLoadCmd(v),
 		newStopCmd(v),

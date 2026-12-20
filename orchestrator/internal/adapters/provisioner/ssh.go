@@ -203,6 +203,11 @@ func (a *SSHAdapter) Upload(ctx context.Context, target ports.Target, localPath 
 	if err != nil {
 		return fmt.Errorf("provisioner: create remote file %q on %q: %w", remotePath, target.NodeID, err)
 	}
+	// Restrict permissions to 0600 before writing payload bytes to eliminate any umask exposure window.
+	if err := dst.Chmod(0o600); err != nil {
+		_ = dst.Close()
+		return fmt.Errorf("provisioner: chmod 0600 on %q before write: %w", remotePath, err)
+	}
 
 	if _, err := io.Copy(dst, src); err != nil {
 		_ = dst.Close()
@@ -212,7 +217,7 @@ func (a *SSHAdapter) Upload(ctx context.Context, target ports.Target, localPath 
 		return fmt.Errorf("provisioner: close remote file %q: %w", remotePath, err)
 	}
 
-	if mode != 0 {
+	if mode != 0 && mode.Perm() != 0o600 {
 		if err := sftpClient.Chmod(remotePath, mode); err != nil {
 			return fmt.Errorf("provisioner: chmod %o on %q: %w", mode, remotePath, err)
 		}

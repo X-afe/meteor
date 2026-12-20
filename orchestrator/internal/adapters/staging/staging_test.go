@@ -30,10 +30,10 @@ func TestArtifactCachePutGetListAndSecurityGuards(t *testing.T) {
 
 	ctx := context.Background()
 
-	// Reject secret-bearing filenames and extensions.
-	for _, secretName := range []string{"node.key", "ca.pem", "bundle.pfx", "tls.crt", ".env", ".env.local", ".env.production", "id_ed25519", "vpn.ovpn", "vault.kdbx", "putty.ppk"} {
+	// Reject secret-bearing filenames, extensions, and reserved manifest.json.
+	for _, secretName := range []string{"manifest.json", "node.key", "ca.pem", "bundle.pfx", "tls.crt", ".env", ".env.local", ".env.production", "id_ed25519", "vpn.ovpn", "vault.kdbx", "putty.ppk"} {
 		if _, err := cache.Put(ctx, secretName, srcFile, ""); err == nil {
-			t.Fatalf("expected secret artifact %q to be rejected", secretName)
+			t.Fatalf("expected secret/reserved artifact %q to be rejected", secretName)
 		}
 	}
 
@@ -179,5 +179,100 @@ func TestEphemeralServerAuthAndTeardown(t *testing.T) {
 	}
 	if _, err := http.Get(url); err == nil {
 		t.Fatalf("expected request after Close to fail")
+	}
+}
+
+func TestArtifactCacheManifestIntegrityAndFailClosedServe(t *testing.T) {
+	homeDir := filepath.Join(t.TempDir(), "meteor-home")
+	cache := NewArtifactCache(homeDir)
+
+	srcFile := filepath.Join(t.TempDir(), "meteor-bot-linux-amd64")
+	payload := []byte("ELF-VALID-AGENT-BINARY")
+	if err := os.WriteFile(srcFile, payload, 0o600); err != nil {
+		t.Fatalf("write source: %v", err)
+	}
+
+	art, err := cache.Put(context.Background(), "meteor-bot-linux-amd64", srcFile, "")
+	if err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+
+	// Verify manifest.json was created and records the artifact SHA-256.
+	manifestRaw, err := os.ReadFile(cache.ManifestPath())
+	if err != nil {
+		t.Fatalf("read manifest.json: %v", err)
+	}
+	if !strings.Contains(string(manifestRaw), art.SHA256) {
+		t.Fatalf("manifest.json missing expected sha256 %q:\n%s", art.SHA256, string(manifestRaw))
+	}
+
+	// Tamper with the cached file on disk -> Get() and List() must fail closed against manifest.json.
+	tamperedBytes := []byte("ELF-TAMPERED-BINARY")
+	if err := os.WriteFile(art.Path, tamperedBytes, 0o640); err != nil {
+		t.Fatalf("tamper file: %v", err)
+	}
+	if _, err := cache.Get("meteor-bot-linux-amd64"); err == nil || !strings.Contains(err.Error(), "manifest sha256 mismatch") {
+		t.Fatalf("expected Get to fail closed on manifest mismatch, got: %v", err)
+	}
+	if _, err := cache.List(); err == nil || !strings.Contains(err.Error(), "manifest sha256 mismatch") {
+		t.Fatalf("expected List to fail closed on manifest mismatch, got: %v", err)
+	}
+
+	// Even if a caller passes an Artifact struct matching the tampered bytes on disk,
+	// EphemeralServer must check manifest.json on serve and fail closed with HTTP 500.
+	tamperedSum := sha256.Sum256(tamperedBytes)
+	tamperedArt := Artifact{
+		Name:      "meteor-bot-linux-amd64",
+		Path:      art.Path,
+		SHA256:    hex.EncodeToString(tamperedSum[:]),
+		SizeBytes: int64(len(tamperedBytes)),
+	}
+	srv, err := StartEphemeralServer("127.0.0.1", []Artifact{tamperedArt})
+	if err != nil {
+		t.Fatalf("StartEphemeralServer: %v", err)
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = srv.Close(ctx)
+	}()
+
+	gotSHA, err := srv.ArtifactSHA256("meteor-bot-linux-amd64")
+	if err != nil || gotSHA != tamperedArt.SHA256 {
+		t.Fatalf("ArtifactSHA256 = %q err=%v, want %q", gotSHA, err, tamperedArt.SHA256)
+	}
+	dlURL, err := srv.ArtifactURL("meteor-bot-linux-amd64")
+	if err != nil {
+		t.Fatalf("ArtifactURL: %v", err)
+	}
+	req, _ := http.NewRequest(http.MethodGet, dlURL, nil)
+	req.Header.Set("Authorization", "Bearer "+srv.Token())
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET tampered artifact: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("expected HTTP 500 when file conflicts with manifest.json, got %d", resp.StatusCode)
+	}
+
+	// Corrupt manifest.json must also fail closed on List() and serve.
+	if err := os.WriteFile(cache.ManifestPath(), []byte("{corrupt-json"), 0o640); err != nil {
+		t.Fatalf("corrupt manifest.json: %v", err)
+	}
+	if _, err := cache.List(); err == nil || !strings.Contains(err.Error(), "parse artifact manifest") {
+		t.Fatalf("expected parse error for corrupt manifest.json, got: %v", err)
+	}
+	reqCorrupt, _ := http.NewRequest(http.MethodGet, dlURL, nil)
+	reqCorrupt.Header.Set("Authorization", "Bearer "+srv.Token())
+	respCorrupt, err := http.DefaultClient.Do(reqCorrupt)
+	if err != nil {
+		t.Fatalf("GET with corrupt manifest: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, respCorrupt.Body)
+	_ = respCorrupt.Body.Close()
+	if respCorrupt.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("expected HTTP 500 when manifest.json is corrupt, got %d", respCorrupt.StatusCode)
 	}
 }
