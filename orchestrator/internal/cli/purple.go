@@ -272,27 +272,6 @@ func recordPurpleMilestone(
 		return engine.PurpleTimelineEntry{}, err
 	}
 
-	if ps, ok := store.(purpleStateStore); ok {
-		var rec *domain.MTTDRecord
-		var err error
-		if evt.Kind == engine.PurpleEventTriage {
-			rec, err = ps.RecordTriage(ctx, evt.RangeID, evt.TaskID, evt.Analyst, evt.Notes, evt.Timestamp)
-		} else {
-			rec, err = ps.RecordContainment(ctx, evt.RangeID, evt.TaskID, evt.Analyst, evt.Action, evt.Timestamp)
-		}
-		if err != nil {
-			return engine.PurpleTimelineEntry{}, err
-		}
-		tracker := engine.NewPurpleTracker(engine.WithAllowPreDetectionLifecycle(true))
-		if rec != nil {
-			tracker.IngestMTTDRecord(*rec)
-		}
-		entry, _, _ := tracker.RecordLifecycleEvent(evt)
-		return entry, nil
-	}
-
-	// Fallback path when StatePort does not yet expose RecordTriage/RecordContainment:
-	// validate ordering and skew via PurpleTracker and persist TriagedAt/ContainedAt via RecordMTTD.
 	records, err := store.ListMTTD(ctx, evt.RangeID)
 	if err != nil {
 		return engine.PurpleTimelineEntry{}, err
@@ -308,9 +287,10 @@ func recordPurpleMilestone(
 		return engine.PurpleTimelineEntry{}, fmt.Errorf("%w: task %q in range %q", ports.ErrNotFound, evt.TaskID, evt.RangeID)
 	}
 
+	// Validate detection ordering and clock-skew clamping consistently before persistence.
 	tracker := engine.NewPurpleTracker()
 	tracker.IngestMTTDRecord(*target)
-	entry, matched, err := tracker.RecordLifecycleEvent(evt)
+	validated, matched, err := tracker.RecordLifecycleEvent(evt)
 	if err != nil {
 		return engine.PurpleTimelineEntry{}, err
 	}
@@ -318,16 +298,60 @@ func recordPurpleMilestone(
 		return engine.PurpleTimelineEntry{}, fmt.Errorf("%w: task %q in range %q", ports.ErrNotFound, evt.TaskID, evt.RangeID)
 	}
 
+	persistTS := evt.Timestamp
+	if evt.Kind == engine.PurpleEventTriage && validated.TriagedAt != nil {
+		persistTS = *validated.TriagedAt
+	} else if evt.Kind == engine.PurpleEventContainment && validated.ContainedAt != nil {
+		persistTS = *validated.ContainedAt
+	}
+
+	if ps, ok := store.(purpleStateStore); ok {
+		var rec *domain.MTTDRecord
+		if evt.Kind == engine.PurpleEventTriage {
+			rec, err = ps.RecordTriage(ctx, evt.RangeID, evt.TaskID, evt.Analyst, evt.Notes, persistTS)
+		} else {
+			rec, err = ps.RecordContainment(ctx, evt.RangeID, evt.TaskID, evt.Analyst, evt.Action, persistTS)
+		}
+		if err != nil {
+			return engine.PurpleTimelineEntry{}, err
+		}
+		if rec == nil {
+			return engine.PurpleTimelineEntry{}, fmt.Errorf("state: %s returned nil record for range %q task %q", evt.Kind, evt.RangeID, evt.TaskID)
+		}
+
+		// Preserve store-persisted timestamps while attaching CLI analyst/notes/action metadata.
+		persistedTracker := engine.NewPurpleTracker(engine.WithAllowPreDetectionLifecycle(true))
+		persistedTracker.IngestMTTDRecord(*rec)
+		entries := persistedTracker.Entries()
+		if len(entries) == 0 {
+			return engine.PurpleTimelineEntry{}, fmt.Errorf("state: %s returned record with empty task_id for range %q", evt.Kind, evt.RangeID)
+		}
+		entry := entries[0]
+		if evt.Kind == engine.PurpleEventTriage {
+			entry.TriageAnalyst = evt.Analyst
+			entry.TriageNotes = evt.Notes
+		} else {
+			entry.ContainmentAnalyst = evt.Analyst
+			entry.ContainmentAction = evt.Action
+		}
+		if entry.SIEMProvider == "" {
+			entry.SIEMProvider = evt.Provider
+		}
+		return entry, nil
+	}
+
+	// Fallback path when StatePort does not yet expose RecordTriage/RecordContainment:
+	// persist validated TriagedAt/ContainedAt via RecordMTTD.
 	updated := *target
 	if evt.Kind == engine.PurpleEventTriage {
-		updated.TriagedAt = entry.TriagedAt
+		updated.TriagedAt = validated.TriagedAt
 	} else {
-		updated.ContainedAt = entry.ContainedAt
+		updated.ContainedAt = validated.ContainedAt
 	}
 	if err := store.RecordMTTD(ctx, updated); err != nil {
 		return engine.PurpleTimelineEntry{}, err
 	}
-	return entry, nil
+	return validated, nil
 }
 
 func renderPurpleScorecardTable(

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"strconv"
 	"strings"
@@ -21,8 +22,10 @@ func NewNormalizer(provider string) (ports.SIEMNormalizer, error) {
 	switch strings.ToLower(strings.TrimSpace(provider)) {
 	case "", "wazuh":
 		return WazuhNormalizer{}, nil
-	case "elk", "elastic":
-		return ELKNormalizer{}, nil
+	case "elk":
+		return ELKNormalizer{Provider: "elk"}, nil
+	case "elastic":
+		return ELKNormalizer{Provider: "elastic"}, nil
 	case "custom":
 		return CustomNormalizer{}, nil
 	default:
@@ -398,7 +401,7 @@ func unwrapELKEnvelope(raw json.RawMessage) ([]elkExtractedDoc, error) {
 	}
 
 	// Kibana Detection Engine / Elastic Security webhook: context.alerts[]
-	if env.Context != nil && len(env.Context.Alerts) > 0 {
+	if env.Context != nil && env.Context.Alerts != nil {
 		out := make([]elkExtractedDoc, 0, len(env.Context.Alerts))
 		for _, item := range env.Context.Alerts {
 			out = append(out, unwrapSingleHit(item, envRule, envDate))
@@ -410,19 +413,19 @@ func unwrapELKEnvelope(raw json.RawMessage) ([]elkExtractedDoc, error) {
 		return []elkExtractedDoc{unwrapSingleHit(env.Context.Alert, envRule, envDate)}, nil
 	}
 	// Kibana Watcher / connector hits under context.hits[]
-	if env.Context != nil && len(env.Context.Hits) > 0 {
+	if env.Context != nil && env.Context.Hits != nil {
 		return convertELKHits(env.Context.Hits, envRule, envDate), nil
 	}
 	// Elasticsearch search / Watcher response: hits.hits[]._source
-	if env.Hits != nil && len(env.Hits.Hits) > 0 {
+	if env.Hits != nil && env.Hits.Hits != nil {
 		return convertELKHits(env.Hits.Hits, envRule, envDate), nil
 	}
 	// Elasticsearch Watcher payload wrapper: payload.hits.hits[]._source
-	if env.Payload != nil && env.Payload.Hits != nil && len(env.Payload.Hits.Hits) > 0 {
+	if env.Payload != nil && env.Payload.Hits != nil && env.Payload.Hits.Hits != nil {
 		return convertELKHits(env.Payload.Hits.Hits, envRule, envDate), nil
 	}
 	// Generic alerts[] wrapper
-	if len(env.Alerts) > 0 {
+	if env.Alerts != nil {
 		out := make([]elkExtractedDoc, 0, len(env.Alerts))
 		for _, item := range env.Alerts {
 			out = append(out, unwrapSingleHit(item, envRule, envDate))
@@ -866,8 +869,9 @@ func decodeJSONBatchOrNDJSON(trimmed []byte, provider string) ([]json.RawMessage
 }
 
 // resolveJSONPath traverses a decoded JSON tree along dot-separated segments,
-// supporting object keys, explicit array indices (e.g. "entities.0.ip"),
-// and wildcard/implicit array fan-out (e.g. "entities[].ip" or "entities.ip").
+// supporting object keys, dot or bracket array indices (e.g. "entities.0.ip", "ip[0]"),
+// wildcard/repeated bracket expansion (e.g. "entities[*].ip", "entities[].ip", "matrix[][]"),
+// and implicit array fan-out when traversing an object key across a JSON array.
 func resolveJSONPath(root any, path string) []any {
 	clean := strings.TrimSpace(path)
 	if clean == "" || root == nil {
@@ -886,41 +890,83 @@ func resolveJSONPath(root any, path string) []any {
 		if seg == "" {
 			continue
 		}
-		expandArray := strings.HasSuffix(seg, "[]")
-		key := strings.TrimSuffix(seg, "[]")
-
-		next := make([]any, 0, len(current))
-		for _, node := range current {
-			next = append(next, stepJSONNode(node, key, expandArray)...)
-		}
-		if len(next) == 0 {
+		key, brackets, ok := parsePathSegment(seg)
+		if !ok {
 			return nil
 		}
-		current = next
+
+		if key != "" {
+			next := make([]any, 0, len(current))
+			for _, node := range current {
+				next = append(next, stepJSONKey(node, key)...)
+			}
+			if len(next) == 0 {
+				return nil
+			}
+			current = next
+		}
+
+		for _, br := range brackets {
+			next := make([]any, 0, len(current))
+			for _, node := range current {
+				next = append(next, stepJSONBracket(node, br)...)
+			}
+			if len(next) == 0 {
+				return nil
+			}
+			current = next
+		}
 	}
 	return current
 }
 
-func stepJSONNode(node any, key string, expandArray bool) []any {
+func parsePathSegment(seg string) (key string, brackets []string, ok bool) {
+	firstIdx := strings.IndexByte(seg, '[')
+	if firstIdx == -1 {
+		if strings.ContainsRune(seg, ']') {
+			return "", nil, false
+		}
+		return seg, nil, true
+	}
+
+	key = strings.TrimSpace(seg[:firstIdx])
+	rest := seg[firstIdx:]
+	for len(rest) > 0 {
+		if rest[0] != '[' {
+			return "", nil, false
+		}
+		closeIdx := strings.IndexByte(rest, ']')
+		if closeIdx == -1 {
+			return "", nil, false
+		}
+		token := strings.TrimSpace(rest[1:closeIdx])
+		brackets = append(brackets, token)
+		rest = rest[closeIdx+1:]
+	}
+	return key, brackets, true
+}
+
+func stepJSONKey(node any, key string) []any {
 	if node == nil {
 		return nil
 	}
 	switch typed := node.(type) {
 	case map[string]any:
-		if key == "" {
-			return []any{typed}
-		}
 		val, ok := typed[key]
 		if !ok || val == nil {
 			return nil
 		}
-		if expandArray {
-			if arr, isArr := val.([]any); isArr {
-				return arr
-			}
-		}
 		return []any{val}
 	case []any:
+		if key == "*" {
+			out := make([]any, 0, len(typed))
+			for _, elem := range typed {
+				if elem != nil {
+					out = append(out, elem)
+				}
+			}
+			return out
+		}
 		if idx, err := strconv.Atoi(key); err == nil {
 			if idx >= 0 && idx < len(typed) && typed[idx] != nil {
 				return []any{typed[idx]}
@@ -929,12 +975,33 @@ func stepJSONNode(node any, key string, expandArray bool) []any {
 		}
 		var out []any
 		for _, elem := range typed {
-			out = append(out, stepJSONNode(elem, key, expandArray)...)
+			out = append(out, stepJSONKey(elem, key)...)
 		}
 		return out
 	default:
 		return nil
 	}
+}
+
+func stepJSONBracket(node any, token string) []any {
+	arr, isArr := node.([]any)
+	if !isArr {
+		return nil
+	}
+	if token == "" || token == "*" {
+		out := make([]any, 0, len(arr))
+		for _, elem := range arr {
+			if elem != nil {
+				out = append(out, elem)
+			}
+		}
+		return out
+	}
+	idx, err := strconv.Atoi(token)
+	if err != nil || idx < 0 || idx >= len(arr) || arr[idx] == nil {
+		return nil
+	}
+	return []any{arr[idx]}
 }
 
 func stringsAtPath(doc any, path string) []string {
@@ -991,6 +1058,31 @@ func extractMitreAtPath(doc any, path string) []string {
 
 func extractCommandAtPath(doc any, path string) string {
 	vals := resolveJSONPath(doc, path)
+	if len(vals) == 0 {
+		return ""
+	}
+	trimmedPath := strings.TrimSpace(path)
+	if strings.HasSuffix(trimmedPath, "[]") || strings.HasSuffix(trimmedPath, "[*]") {
+		parts := make([]string, 0, len(vals))
+		for _, v := range vals {
+			switch typed := v.(type) {
+			case []any:
+				for _, elem := range typed {
+					if s := scalarToString(elem); s != "" {
+						parts = append(parts, s)
+					}
+				}
+			default:
+				if s := scalarToString(typed); s != "" {
+					parts = append(parts, s)
+				}
+			}
+		}
+		if len(parts) > 0 {
+			return strings.TrimSpace(strings.Join(parts, " "))
+		}
+		return ""
+	}
 	for _, v := range vals {
 		switch typed := v.(type) {
 		case string:
@@ -1051,7 +1143,7 @@ func parseFlexibleTimestamp(raw string) (time.Time, error) {
 		}
 	}
 	// Support Unix epoch seconds or milliseconds (common in Splunk/QRadar/custom JSON).
-	if f, err := strconv.ParseFloat(raw, 64); err == nil && f > 0 {
+	if f, err := strconv.ParseFloat(raw, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) && f > 0 && f < 1e16 {
 		if f >= 1e12 {
 			sec := int64(f) / 1000
 			nsec := (int64(f) % 1000) * int64(time.Millisecond)

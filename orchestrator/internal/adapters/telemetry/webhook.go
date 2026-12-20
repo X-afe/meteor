@@ -94,9 +94,13 @@ func (w *WebhookListener) SetTLSConfig(cfg *tls.Config) error {
 	if cfg != nil && cfg.MinVersion < tls.VersionTLS13 {
 		return fmt.Errorf("telemetry: webhook TLS MinVersion must be TLS 1.3")
 	}
+	var cloned *tls.Config
+	if cfg != nil {
+		cloned = cfg.Clone()
+	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	w.tlsConfig = cfg
+	w.tlsConfig = cloned
 	return nil
 }
 
@@ -290,12 +294,12 @@ func (w *WebhookListener) handleWebhook(rw http.ResponseWriter, r *http.Request)
 	requireAuth := w.requireAuth
 	w.mu.RUnlock()
 
-	if !ok {
-		http.Error(rw, fmt.Sprintf("unknown telemetry provider %q", provider), http.StatusNotFound)
+	if !authenticateWebhook(rw, r, expectedToken, requireAuth) {
 		return
 	}
 
-	if !authenticateWebhook(rw, r, expectedToken, requireAuth) {
+	if !ok {
+		http.Error(rw, fmt.Sprintf("unknown telemetry provider %q", provider), http.StatusNotFound)
 		return
 	}
 

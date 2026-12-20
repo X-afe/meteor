@@ -408,6 +408,89 @@ func TestPurpleTrackerConcurrencyStreamAndSQLitePersistence(t *testing.T) {
 	}
 }
 
+func TestPurpleTrackerRunSurvivesRejectedEvents(t *testing.T) {
+	t0 := time.Date(2026, 12, 20, 15, 0, 0, 0, time.UTC)
+	d1 := t0.Add(10 * time.Second)
+
+	var errMu sync.Mutex
+	var rejected []string
+	tracker := NewPurpleTracker(
+		WithClockSkewGrace(2*time.Second),
+		WithErrorHandler(func(evt PurpleLifecycleEvent, _ error) {
+			errMu.Lock()
+			rejected = append(rejected, fmt.Sprintf("%s:%s", evt.TaskID, evt.Kind))
+			errMu.Unlock()
+		}),
+	)
+	tracker.IngestMTTDRecords([]domain.MTTDRecord{
+		{
+			RangeID:          "stream-resilience",
+			TaskID:           "task-undetected",
+			TargetHost:       "10.250.0.10",
+			MitreTechniqueID: "T1082",
+			StartedAt:        t0,
+			AlertedAt:        nil,
+		},
+		{
+			RangeID:          "stream-resilience",
+			TaskID:           "task-valid",
+			TargetHost:       "10.250.0.10",
+			MitreTechniqueID: "T1033",
+			StartedAt:        t0,
+			AlertedAt:        &d1,
+		},
+	})
+
+	eventsCh := make(chan PurpleLifecycleEvent, 4)
+	// 1. Pre-detection rejection (must NOT kill Run loop)
+	eventsCh <- PurpleLifecycleEvent{
+		Kind:      PurpleEventTriage,
+		TaskID:    "task-undetected",
+		Analyst:   "soc-l1",
+		Timestamp: t0.Add(15 * time.Second),
+	}
+	// 2. Out-of-grace pre-detection timestamp on detected task (must NOT kill Run loop)
+	eventsCh <- PurpleLifecycleEvent{
+		Kind:      PurpleEventTriage,
+		TaskID:    "task-valid",
+		Analyst:   "soc-l1",
+		Timestamp: d1.Add(-8 * time.Second),
+	}
+	// 3. Valid triage event after the two rejections (MUST still be processed!)
+	eventsCh <- PurpleLifecycleEvent{
+		Kind:      PurpleEventTriage,
+		TaskID:    "task-valid",
+		Analyst:   "soc-l1",
+		Timestamp: d1.Add(12 * time.Second),
+	}
+	// 4. Valid containment event (MUST still be processed!)
+	eventsCh <- PurpleLifecycleEvent{
+		Kind:      PurpleEventContainment,
+		TaskID:    "task-valid",
+		Analyst:   "soc-l2",
+		Action:    "isolate-host",
+		Timestamp: d1.Add(30 * time.Second),
+	}
+	close(eventsCh)
+
+	var updated []string
+	if err := tracker.Run(context.Background(), eventsCh, func(entry PurpleTimelineEntry) {
+		updated = append(updated, entry.TaskID)
+	}); err != nil {
+		t.Fatalf("Run() should survive per-event validation errors, got: %v", err)
+	}
+	if len(rejected) != 2 {
+		t.Fatalf("expected 2 rejected callbacks, got %v", rejected)
+	}
+	if len(updated) != 2 {
+		t.Fatalf("expected 2 valid updates after rejections, got %v", updated)
+	}
+	sc := tracker.Scorecard()
+	if sc.TriagedSteps != 1 || sc.ContainedSteps != 1 || !almostEqual(sc.MeanMTTTSec, 12.0) || !almostEqual(sc.MeanMTTCSec, 30.0) {
+		t.Fatalf("unexpected scorecard after surviving rejections: %+v", sc)
+	}
+}
+
 func almostEqual(a, b float64) bool {
 	return math.Abs(a-b) < 1e-6
 }

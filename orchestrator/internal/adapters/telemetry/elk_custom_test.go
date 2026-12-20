@@ -512,6 +512,168 @@ func TestWebhookListenerDefaultsCustomMappingAndPurpleEndpointsTLS13(t *testing.
 	}
 }
 
+func TestELKNormalizerEmptyEnvelopesAndElasticProviderAndTimestampGuards(t *testing.T) {
+	// Empty ELK/Kibana/Watcher envelopes with top-level rule metadata must NOT emit phantom alerts.
+	norm := ELKNormalizer{}
+	emptyPayloads := []string{
+		`{"rule":{"id":"r1","name":"Kibana Rule"},"context":{"alerts":[]}}`,
+		`{"rule":{"id":"r1"},"context":{"hits":[]}}`,
+		`{"rule":{"id":"r1"},"hits":{"hits":[]}}`,
+		`{"rule":{"id":"r1"},"payload":{"hits":{"hits":[]}}}`,
+		`{"rule":{"id":"r1"},"alerts":[]}`,
+	}
+	for i, raw := range emptyPayloads {
+		events, err := norm.Normalize([]byte(raw))
+		if err == nil || len(events) != 0 {
+			t.Fatalf("empty envelope[%d] expected zero-alert error, got events=%d err=%v", i, len(events), err)
+		}
+	}
+
+	// NewNormalizer("elastic") must emit Provider: "elastic", consistent with WebhookListener defaults.
+	elNorm, err := NewNormalizer("elastic")
+	if err != nil {
+		t.Fatalf("NewNormalizer(elastic): %v", err)
+	}
+	elEvents, err := elNorm.Normalize([]byte(`{"_id":"el-1","@timestamp":"2026-12-20T10:00:00Z","host":{"name":"h1"},"rule":{"id":"r1"}}`))
+	if err != nil || len(elEvents) != 1 || elEvents[0].Provider != "elastic" {
+		t.Fatalf("NewNormalizer(elastic) mismatch: events=%+v err=%v", elEvents, err)
+	}
+
+	// parseFlexibleTimestamp must reject +Inf, -Inf, NaN, and overflowing numeric strings.
+	for _, badTS := range []string{"+Inf", "-Inf", "Inf", "NaN", "1e30", "1e16", "-5"} {
+		if ts, err := parseFlexibleTimestamp(badTS); err == nil {
+			t.Fatalf("parseFlexibleTimestamp(%q) unexpectedly succeeded with %s", badTS, ts)
+		}
+	}
+}
+
+func TestCustomMappingJSONPathBracketAndNestedArrayEdgeCases(t *testing.T) {
+	norm, err := NewCustomMappingNormalizer("qradar", FieldMapping{
+		AlertIDPath:     "event.id",
+		TimestampPath:   "event.ts",
+		TargetIPPath:    "udm.target.ip[0]",
+		TargetHostPath:  "entities[*].properties.hostName",
+		RuleIDPath:      "event.ruleId",
+		MitreIDPath:     "matrix[][]",
+		CommandLinePath: "cmds.0[]",
+		SeverityPath:    "missing.path[0]",
+	})
+	if err != nil {
+		t.Fatalf("NewCustomMappingNormalizer(qradar): %v", err)
+	}
+
+	payload := []byte(`{
+		"event": {"id": "qr-1", "ts": "2026-12-20T16:00:00Z", "ruleId": "QR-900"},
+		"udm": {"target": {"ip": ["10.250.0.77", "10.250.0.78"]}},
+		"entities": [
+			{"properties": {"kind": "IP"}},
+			{"properties": {"hostName": "app-prod-01"}}
+		],
+		"matrix": [["T1033", "t1082"], ["T1087.001"]],
+		"cmds": [["bash", "-c", "id"], ["ignored"]]
+	}`)
+
+	events, err := norm.Normalize(payload)
+	if err != nil {
+		t.Fatalf("Normalize(qradar): %v", err)
+	}
+	if len(events) != 1 {
+		t.Fatalf("expected 1 event, got %d", len(events))
+	}
+	evt := events[0]
+	if evt.SourceIP != "10.250.0.77" {
+		t.Fatalf("ip[0] = %q, want 10.250.0.77", evt.SourceIP)
+	}
+	if evt.AgentName != "app-prod-01" {
+		t.Fatalf("entities[*].properties.hostName = %q, want app-prod-01", evt.AgentName)
+	}
+	if len(evt.MitreIDs) != 3 || !containsString(evt.MitreIDs, "T1033") || !containsString(evt.MitreIDs, "T1082") || !containsString(evt.MitreIDs, "T1087.001") {
+		t.Fatalf("matrix[][] MitreIDs = %v, want [T1033 T1082 T1087.001]", evt.MitreIDs)
+	}
+	if evt.CommandLine != "bash -c id" || evt.CommandHash != sha256Hex("bash -c id") {
+		t.Fatalf("cmds.0[] command = %q hash = %q", evt.CommandLine, evt.CommandHash)
+	}
+	if sev, _ := norm.ExtractMetadata(evt.RawPayloadJSON); sev != "" {
+		t.Fatalf("missing.path[0] should resolve empty, got %q", sev)
+	}
+	if got := resolveJSONPath(map[string]any{"a": []any{"x"}}, "a[5]"); len(got) != 0 {
+		t.Fatalf("out-of-bounds bracket index expected nil, got %v", got)
+	}
+	if got := resolveJSONPath(map[string]any{"a": []any{"x"}}, "a[unclosed"); len(got) != 0 {
+		t.Fatalf("malformed bracket path expected nil, got %v", got)
+	}
+}
+
+func TestWebhookListenerAuthBeforeProviderLookupAndTLSConfigClone(t *testing.T) {
+	rangePKI, err := pki.NewRangePKI("wh-sec", time.Hour)
+	if err != nil {
+		t.Fatalf("NewRangePKI: %v", err)
+	}
+	srvBundle, err := rangePKI.IssueServerCert("meteor-webhook", []string{"localhost"}, []net.IP{net.ParseIP("127.0.0.1")})
+	if err != nil {
+		t.Fatalf("IssueServerCert: %v", err)
+	}
+	whTLS, err := rangePKI.WebhookTLSConfig(srvBundle)
+	if err != nil {
+		t.Fatalf("WebhookTLSConfig: %v", err)
+	}
+
+	listener := NewWebhookListener()
+	listener.SetRequireAuth(true)
+	listener.SetBearerToken("strict-secret")
+	if err := listener.SetTLSConfig(whTLS); err != nil {
+		t.Fatalf("SetTLSConfig: %v", err)
+	}
+	// Mutating the caller's tls.Config after SetTLSConfig must NOT downgrade the listener.
+	whTLS.MinVersion = tls.VersionTLS12
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		_ = listener.StartListener(ctx, "127.0.0.1:0")
+	}()
+	addr, err := listener.Addr(ctx)
+	if err != nil {
+		t.Fatalf("Addr: %v", err)
+	}
+
+	pool := x509.NewCertPool()
+	pool.AppendCertsFromPEM(rangePKI.CAPEM())
+
+	// TLS 1.2 client must be rejected because listener cloned TLS 1.3 config.
+	tls12Cli := &http.Client{
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{
+				MinVersion: tls.VersionTLS12,
+				MaxVersion: tls.VersionTLS12,
+				RootCAs:    pool,
+			},
+		},
+	}
+	if resp, err := tls12Cli.Get("https://" + addr + "/healthz"); err == nil {
+		_ = resp.Body.Close()
+		t.Fatalf("expected TLS 1.2 handshake to fail after caller mutated MinVersion")
+	}
+
+	// Unauthenticated request to an unregistered provider must fail closed with 401 (no provider enumeration).
+	tls13Cli := &http.Client{
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{
+				MinVersion: tls.VersionTLS13,
+				RootCAs:    pool,
+			},
+		},
+	}
+	resp, err := tls13Cli.Post("https://"+addr+"/api/v1/webhooks/nonexistent-siem", "application/json", bytes.NewReader([]byte(`{}`)))
+	if err != nil {
+		t.Fatalf("POST unauthenticated unknown provider: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 (not 404) for unauthenticated unknown provider, got %d", resp.StatusCode)
+	}
+}
+
 func containsString(haystack []string, needle string) bool {
 	for _, s := range haystack {
 		if s == needle {

@@ -134,6 +134,14 @@ func WithStepMapping(taskToStep map[string]string) PurpleTrackerOption {
 	}
 }
 
+// WithErrorHandler installs an optional callback invoked by Run() when an individual
+// lifecycle event fails validation so callers can log/observe rejections without halting the stream.
+func WithErrorHandler(fn func(PurpleLifecycleEvent, error)) PurpleTrackerOption {
+	return func(t *PurpleTracker) {
+		t.errorHandler = fn
+	}
+}
+
 // PurpleTracker correlates MTTDRecords with Purple Team triage and containment lifecycle
 // events in a thread-safe manner and computes MTTD, MTTT, MTTC, and total response scorecards.
 type PurpleTracker struct {
@@ -143,6 +151,7 @@ type PurpleTracker struct {
 	stepByTask        map[string]string
 	clockSkewGrace    time.Duration
 	allowPreDetection bool
+	errorHandler      func(PurpleLifecycleEvent, error)
 }
 
 // NewPurpleTracker creates a thread-safe PurpleTracker with optional configuration.
@@ -337,6 +346,8 @@ func (t *PurpleTracker) RecordLifecycleEvent(evt PurpleLifecycleEvent) (PurpleTi
 }
 
 // Run consumes streaming PurpleLifecycleEvents until ctx cancels or events closes.
+// Per-event validation errors (such as a pre-detection or out-of-grace webhook) are
+// reported to the optional WithErrorHandler callback without terminating the stream.
 func (t *PurpleTracker) Run(
 	ctx context.Context,
 	events <-chan PurpleLifecycleEvent,
@@ -352,7 +363,13 @@ func (t *PurpleTracker) Run(
 			}
 			entry, matched, err := t.RecordLifecycleEvent(evt)
 			if err != nil {
-				return err
+				t.mu.RLock()
+				handler := t.errorHandler
+				t.mu.RUnlock()
+				if handler != nil {
+					handler(evt, err)
+				}
+				continue
 			}
 			if matched && onUpdate != nil {
 				onUpdate(entry)
