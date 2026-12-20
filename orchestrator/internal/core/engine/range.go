@@ -134,15 +134,26 @@ func (e *RangeEngine) Apply(ctx context.Context, topo domain.Topology) (ports.Ra
 			return ports.RangeState{}, rollback(fmt.Errorf("engine: prepare assets for node %q: %w", node.ID, err))
 		}
 
+		enforceNWFilter := false
+		for _, iface := range node.Interfaces {
+			if netSpec, ok := networksMap[iface.Network]; ok {
+				if netSpec.Egress == "" || strings.EqualFold(strings.TrimSpace(netSpec.Egress), "deny") {
+					enforceNWFilter = true
+					break
+				}
+			}
+		}
+
 		handle, err := e.hv.CreateVM(ctx, ports.VMSpec{
-			RangeID:       rangeID,
-			Node:          node,
-			OS:            nodeAssets.OS,
-			OverlayQCOW2:  nodeAssets.OverlayQCOW2,
-			SeedISOPath:   nodeAssets.SeedISOPath,
-			VirtIOISOPath: nodeAssets.VirtIOISOPath,
-			ManagementNet: mgmtNet,
-			EnableTPM:     nodeAssets.EnableTPM,
+			RangeID:         rangeID,
+			Node:            node,
+			OS:              nodeAssets.OS,
+			OverlayQCOW2:    nodeAssets.OverlayQCOW2,
+			SeedISOPath:     nodeAssets.SeedISOPath,
+			VirtIOISOPath:   nodeAssets.VirtIOISOPath,
+			ManagementNet:   mgmtNet,
+			EnforceNWFilter: enforceNWFilter,
+			EnableTPM:       nodeAssets.EnableTPM,
 		})
 		if err != nil {
 			return ports.RangeState{}, rollback(fmt.Errorf("engine: create VM for node %q: %w", node.ID, err))

@@ -116,6 +116,7 @@ func newImageImportCmd(v *viper.Viper) *cobra.Command {
 func newImageSeedISOCmd(v *viper.Viper) *cobra.Command {
 	var topologyPath string
 	var nodeID string
+	var rangeID string
 	var outPath string
 	var osKind string
 	var sshPubKey string
@@ -159,13 +160,14 @@ func newImageSeedISOCmd(v *viper.Viper) *cobra.Command {
 				}
 			}
 
+			trimmedRangeID := strings.TrimSpace(rangeID)
 			switch resolvedOS {
 			case "linux":
-				if err := images.BuildLinuxCloudInitISO(outPath, *targetNode, networks, sshPubKey); err != nil {
+				if err := images.BuildLinuxCloudInitISOForRange(outPath, trimmedRangeID, *targetNode, networks, sshPubKey); err != nil {
 					return err
 				}
 			case "windows":
-				if err := images.BuildWindowsUnattendISO(outPath, *targetNode, networks, adminPassword); err != nil {
+				if err := images.BuildWindowsUnattendISOForRange(outPath, trimmedRangeID, *targetNode, networks, adminPassword); err != nil {
 					return err
 				}
 			default:
@@ -185,6 +187,7 @@ func newImageSeedISOCmd(v *viper.Viper) *cobra.Command {
 
 	cmd.Flags().StringVarP(&topologyPath, "topology", "t", "", "Path to topology.yaml")
 	cmd.Flags().StringVar(&nodeID, "node", "", "Node ID inside topology.yaml")
+	cmd.Flags().StringVar(&rangeID, "range", "", "Range ID for deterministic MAC matching (matches meteor apply)")
 	cmd.Flags().StringVar(&outPath, "out", "", "Output ISO file path")
 	cmd.Flags().StringVar(&osKind, "os", "", "Override guest OS (linux or windows)")
 	cmd.Flags().StringVar(&sshPubKey, "ssh-pubkey", "", "SSH public key for Linux cloud-init user")
@@ -258,20 +261,23 @@ func newImageBuildCmd(v *viper.Viper) *cobra.Command {
 
 			resolvedCode, resolvedVars, ovmfErr := resolveOVMFFirmware(ovmfCode, ovmfVars)
 			if ovmfErr != nil {
-				if !dryRun {
+				if !dryRun || strings.TrimSpace(ovmfCode) != "" || strings.TrimSpace(ovmfVars) != "" {
 					return ovmfErr
 				}
 				resolvedCode = "/usr/share/edk2/x64/OVMF_CODE.4m.fd"
 				resolvedVars = "/usr/share/edk2/x64/OVMF_VARS.4m.fd"
 			}
+			if strings.TrimSpace(resolvedVars) == "" {
+				return fmt.Errorf("OVMF_VARS firmware template is required for UEFI build (pass --ovmf-vars or install edk2-ovmf/ovmf)")
+			}
 			workVars := filepath.Join(workDir, "OVMF_VARS.fd")
-			if resolvedVars != "" && ovmfErr == nil {
-				if rawVars, readErr := os.ReadFile(resolvedVars); readErr == nil {
-					if writeErr := os.WriteFile(workVars, rawVars, 0o600); writeErr != nil {
-						return fmt.Errorf("copy OVMF vars to temp dir: %w", writeErr)
-					}
-				} else if !dryRun {
+			if ovmfErr == nil {
+				rawVars, readErr := os.ReadFile(resolvedVars)
+				if readErr != nil {
 					return fmt.Errorf("read OVMF vars %q: %w", resolvedVars, readErr)
+				}
+				if writeErr := os.WriteFile(workVars, rawVars, 0o600); writeErr != nil {
+					return fmt.Errorf("copy OVMF vars to temp dir: %w", writeErr)
 				}
 			}
 
@@ -407,6 +413,12 @@ func resolveOVMFFirmware(explicitCode, explicitVars string) (string, string, err
 		if vars == "" {
 			vars = guessOVMFVars(code)
 		}
+		if vars == "" {
+			return "", "", fmt.Errorf("OVMF_VARS firmware template not found for %q (pass --ovmf-vars or install edk2-ovmf/ovmf)", code)
+		}
+		if _, err := os.Stat(vars); err != nil {
+			return "", "", fmt.Errorf("OVMF_VARS firmware %q unavailable: %w", vars, err)
+		}
 		return code, vars, nil
 	}
 
@@ -417,13 +429,32 @@ func resolveOVMFFirmware(explicitCode, explicitVars string) (string, string, err
 		{"/usr/share/OVMF/OVMF_CODE.fd", "/usr/share/OVMF/OVMF_VARS.fd"},
 		{"/usr/share/edk2/ovmf/OVMF_CODE.fd", "/usr/share/edk2/ovmf/OVMF_VARS.fd"},
 	}
+
+	if vars != "" {
+		if _, err := os.Stat(vars); err != nil {
+			return "", "", fmt.Errorf("OVMF_VARS firmware %q unavailable: %w", vars, err)
+		}
+		for _, pair := range candidates {
+			if _, err := os.Stat(pair[0]); err == nil {
+				return pair[0], vars, nil
+			}
+		}
+		return "", "", fmt.Errorf("OVMF_CODE firmware not found to pair with %q (pass --ovmf-code or install edk2-ovmf/ovmf)", vars)
+	}
+
+	foundCodeWithoutVars := ""
 	for _, pair := range candidates {
 		if _, err := os.Stat(pair[0]); err == nil {
 			if _, verr := os.Stat(pair[1]); verr == nil {
 				return pair[0], pair[1], nil
 			}
-			return pair[0], "", nil
+			if foundCodeWithoutVars == "" {
+				foundCodeWithoutVars = pair[0]
+			}
 		}
+	}
+	if foundCodeWithoutVars != "" {
+		return "", "", fmt.Errorf("OVMF_VARS firmware template missing for detected %q (install edk2-ovmf/ovmf or pass --ovmf-vars)", foundCodeWithoutVars)
 	}
 	return "", "", fmt.Errorf("OVMF UEFI firmware not found (install edk2-ovmf/ovmf or pass --ovmf-code/--ovmf-vars)")
 }

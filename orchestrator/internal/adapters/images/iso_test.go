@@ -86,6 +86,12 @@ func TestBuildLinuxCloudInitISO(t *testing.T) {
 	if !strings.Contains(files["user-data"], "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest") {
 		t.Fatalf("expected ssh key in user-data: %s", files["user-data"])
 	}
+	if strings.Contains(files["user-data"], "packages:") {
+		t.Fatalf("air-gapped user-data must not declare cloud-init packages block: %s", files["user-data"])
+	}
+	if !strings.Contains(files["user-data"], "command -v qemu-ga >/dev/null 2>&1 && systemctl enable --now qemu-guest-agent || true") {
+		t.Fatalf("expected guarded qemu-guest-agent runcmd in user-data: %s", files["user-data"])
+	}
 	if !strings.Contains(files["user-data"], "install -d -o meteor -g meteor -m 0750 /etc/meteor/certs") {
 		t.Fatalf("expected /etc/meteor/certs pre-creation in user-data: %s", files["user-data"])
 	}
@@ -155,6 +161,10 @@ func TestBuildWindowsUnattendISO(t *testing.T) {
 		}
 	}
 
+	if strings.Contains(xml, "sysprep.exe") {
+		t.Fatalf("per-node autounattend.xml must not invoke sysprep when ShutdownOnComplete is false:\n%s", xml)
+	}
+
 	buildISO := filepath.Join(t.TempDir(), "win2022-build.iso")
 	if err := BuildWindowsUnattendISOWithOptions(buildISO, node, networks, WindowsUnattendOptions{
 		ShutdownOnComplete: true,
@@ -162,8 +172,12 @@ func TestBuildWindowsUnattendISO(t *testing.T) {
 		t.Fatalf("BuildWindowsUnattendISOWithOptions failed: %v", err)
 	}
 	_, buildFiles := readISOEntries(t, buildISO)
-	if !strings.Contains(buildFiles["autounattend.xml"], "shutdown /s /t 5") {
-		t.Fatalf("expected shutdown command in build autounattend.xml")
+	wantSysprep := `C:\Windows\System32\Sysprep\sysprep.exe /generalize /oobe /shutdown /quiet`
+	if !strings.Contains(buildFiles["autounattend.xml"], wantSysprep) {
+		t.Fatalf("expected sysprep command %q in build autounattend.xml:\n%s", wantSysprep, buildFiles["autounattend.xml"])
+	}
+	if strings.Contains(buildFiles["autounattend.xml"], "shutdown /s /t 5") {
+		t.Fatalf("build autounattend.xml must use sysprep instead of plain shutdown:\n%s", buildFiles["autounattend.xml"])
 	}
 
 	winMACISO := filepath.Join(t.TempDir(), "target-win01-mac.iso")

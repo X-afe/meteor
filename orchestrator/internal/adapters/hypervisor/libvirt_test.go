@@ -7,6 +7,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -18,34 +20,63 @@ import (
 )
 
 type fakeLibvirtClient struct {
-	networks      map[string]libvirt.Network
-	netActive     map[string]bool
-	netXMLs       map[string]string
-	nwfilters     map[string]libvirt.Nwfilter
-	nwfilterXMLs  map[string]string
-	domains       map[string]libvirt.Domain
-	domActive     map[string]bool
-	domXMLs       map[string]string
-	snapshots     map[string]map[string]libvirt.DomainSnapshot
-	revertedSnaps []string
-	nextDomID     int32
-	cpuTimeNS     uint64
+	networks         map[string]libvirt.Network
+	netActive        map[string]bool
+	netXMLs          map[string]string
+	nwfilters        map[string]libvirt.Nwfilter
+	nwfilterXMLs     map[string]string
+	domains          map[string]libvirt.Domain
+	domActive        map[string]bool
+	domXMLs          map[string]string
+	domStateSeq      map[string][]libvirt.DomainState
+	shutdownCalls    []string
+	undefineCalls    []libvirt.DomainUndefineFlagsValues
+	undefineErrFn    func(dom libvirt.Domain, flags libvirt.DomainUndefineFlagsValues) error
+	snapshots        map[string]map[string]libvirt.DomainSnapshot
+	snapshotXMLs     map[string]map[string]string
+	snapshotFlags    map[string]uint32
+	deletedSnaps     []string
+	deletedSnapFlags []libvirt.DomainSnapshotDeleteFlags
+	revertErr        error
+	revertedSnaps    []string
+	nextDomID        int32
+	cpuTimeNS        uint64
 }
 
 func newFakeLibvirtClient() *fakeLibvirtClient {
 	return &fakeLibvirtClient{
-		networks:     make(map[string]libvirt.Network),
-		netActive:    make(map[string]bool),
-		netXMLs:      make(map[string]string),
-		nwfilters:    make(map[string]libvirt.Nwfilter),
-		nwfilterXMLs: make(map[string]string),
-		domains:      make(map[string]libvirt.Domain),
-		domActive:    make(map[string]bool),
-		domXMLs:      make(map[string]string),
-		snapshots:    make(map[string]map[string]libvirt.DomainSnapshot),
-		nextDomID:    1,
-		cpuTimeNS:    2_000_000_000,
+		networks:      make(map[string]libvirt.Network),
+		netActive:     make(map[string]bool),
+		netXMLs:       make(map[string]string),
+		nwfilters:     make(map[string]libvirt.Nwfilter),
+		nwfilterXMLs:  make(map[string]string),
+		domains:       make(map[string]libvirt.Domain),
+		domActive:     make(map[string]bool),
+		domXMLs:       make(map[string]string),
+		domStateSeq:   make(map[string][]libvirt.DomainState),
+		snapshots:     make(map[string]map[string]libvirt.DomainSnapshot),
+		snapshotXMLs:  make(map[string]map[string]string),
+		snapshotFlags: make(map[string]uint32),
+		nextDomID:     1,
+		cpuTimeNS:     2_000_000_000,
 	}
+}
+
+type fakeLinkManager struct {
+	configured []string
+	torndown   []string
+	failConfig error
+	failTear   error
+}
+
+func (f *fakeLinkManager) ConfigureBridgeVLAN(_ context.Context, bridgeName, vethHost, vethPeer string, vlanID int) error {
+	f.configured = append(f.configured, fmt.Sprintf("%s:%s:%s:%d", bridgeName, vethHost, vethPeer, vlanID))
+	return f.failConfig
+}
+
+func (f *fakeLinkManager) TeardownBridgeVLAN(_ context.Context, bridgeName, vethHost string, vlanID int) error {
+	f.torndown = append(f.torndown, fmt.Sprintf("%s:%s:%d", bridgeName, vethHost, vlanID))
+	return f.failTear
 }
 
 func extractXMLTag(xmlDesc, tag string) string {
@@ -126,6 +157,14 @@ func (f *fakeLibvirtClient) NetworkLookupByName(name string) (libvirt.Network, e
 	return n, nil
 }
 
+func (f *fakeLibvirtClient) NetworkGetXMLDesc(net libvirt.Network, _ uint32) (string, error) {
+	xmlDesc, ok := f.netXMLs[net.Name]
+	if !ok {
+		return "", fmt.Errorf("network xml %q not found", net.Name)
+	}
+	return xmlDesc, nil
+}
+
 func (f *fakeLibvirtClient) NetworkDefineXML(xmlDesc string) (libvirt.Network, error) {
 	name := extractXMLTag(xmlDesc, "name")
 	n := libvirt.Network{Name: name}
@@ -175,6 +214,14 @@ func (f *fakeLibvirtClient) DomainLookupByUUID(uuid libvirt.UUID) (libvirt.Domai
 	return libvirt.Domain{}, errors.New("domain uuid not found")
 }
 
+func (f *fakeLibvirtClient) DomainGetXMLDesc(dom libvirt.Domain, _ libvirt.DomainXMLFlags) (string, error) {
+	xmlDesc, ok := f.domXMLs[dom.Name]
+	if !ok {
+		return "", fmt.Errorf("domain xml %q not found", dom.Name)
+	}
+	return xmlDesc, nil
+}
+
 func (f *fakeLibvirtClient) DomainDefineXML(xmlDesc string) (libvirt.Domain, error) {
 	name := extractXMLTag(xmlDesc, "name")
 	var uuid libvirt.UUID
@@ -192,7 +239,10 @@ func (f *fakeLibvirtClient) DomainCreate(dom libvirt.Domain) error {
 }
 
 func (f *fakeLibvirtClient) DomainShutdown(dom libvirt.Domain) error {
-	f.domActive[dom.Name] = false
+	f.shutdownCalls = append(f.shutdownCalls, dom.Name)
+	if len(f.domStateSeq[dom.Name]) == 0 {
+		f.domActive[dom.Name] = false
+	}
 	return nil
 }
 
@@ -201,7 +251,19 @@ func (f *fakeLibvirtClient) DomainDestroy(dom libvirt.Domain) error {
 	return nil
 }
 
-func (f *fakeLibvirtClient) DomainUndefineFlags(dom libvirt.Domain, _ libvirt.DomainUndefineFlagsValues) error {
+func (f *fakeLibvirtClient) DomainUndefineFlags(dom libvirt.Domain, flags libvirt.DomainUndefineFlagsValues) error {
+	f.undefineCalls = append(f.undefineCalls, flags)
+	if f.undefineErrFn != nil {
+		if err := f.undefineErrFn(dom, flags); err != nil {
+			return err
+		}
+	}
+	if strings.Contains(f.domXMLs[dom.Name], "firmware='efi'") && flags&libvirt.DomainUndefineNvram == 0 {
+		return libvirt.Error{
+			Code:    uint32(libvirt.ErrOperationInvalid),
+			Message: "Requested operation is not valid: cannot delete inactive domain with nvram",
+		}
+	}
 	delete(f.domains, dom.Name)
 	delete(f.domActive, dom.Name)
 	delete(f.domXMLs, dom.Name)
@@ -215,13 +277,43 @@ func (f *fakeLibvirtClient) DomainIsActive(dom libvirt.Domain) (int32, error) {
 	return 0, nil
 }
 
-func (f *fakeLibvirtClient) DomainSnapshotCreateXML(dom libvirt.Domain, xmlDesc string, _ uint32) (libvirt.DomainSnapshot, error) {
+func (f *fakeLibvirtClient) DomainGetState(dom libvirt.Domain, _ uint32) (int32, int32, error) {
+	if seq := f.domStateSeq[dom.Name]; len(seq) > 0 {
+		next := seq[0]
+		if len(seq) > 1 {
+			f.domStateSeq[dom.Name] = seq[1:]
+		}
+		if next == libvirt.DomainShutoff {
+			f.domActive[dom.Name] = false
+		}
+		return int32(next), 0, nil
+	}
+	if f.domActive[dom.Name] {
+		return int32(libvirt.DomainRunning), 0, nil
+	}
+	return int32(libvirt.DomainShutoff), 0, nil
+}
+
+func (f *fakeLibvirtClient) DomainSnapshotCreateXML(dom libvirt.Domain, xmlDesc string, flags uint32) (libvirt.DomainSnapshot, error) {
+	if strings.Contains(f.domXMLs[dom.Name], "firmware='efi'") && flags&uint32(libvirt.DomainSnapshotCreateDiskOnly) == 0 {
+		return libvirt.DomainSnapshot{}, libvirt.Error{
+			Code:    uint32(libvirt.ErrOperationUnsupported),
+			Message: "Operation not supported: internal snapshots of a VM with pflash based firmware are not supported",
+		}
+	}
 	snapName := extractXMLTag(xmlDesc, "name")
 	snap := libvirt.DomainSnapshot{Name: snapName, Dom: dom}
 	if f.snapshots[dom.Name] == nil {
 		f.snapshots[dom.Name] = make(map[string]libvirt.DomainSnapshot)
 	}
+	if f.snapshotXMLs[dom.Name] == nil {
+		f.snapshotXMLs[dom.Name] = make(map[string]string)
+	}
+	// Mirror libvirt behavior by embedding the pre-snapshot <domain> XML inside <domainsnapshot>.
+	storedXML := strings.Replace(xmlDesc, "</domainsnapshot>", f.domXMLs[dom.Name]+"\n</domainsnapshot>", 1)
 	f.snapshots[dom.Name][snapName] = snap
+	f.snapshotXMLs[dom.Name][snapName] = storedXML
+	f.snapshotFlags[dom.Name+"/"+snapName] = flags
 	return snap, nil
 }
 
@@ -233,7 +325,26 @@ func (f *fakeLibvirtClient) DomainSnapshotLookupByName(dom libvirt.Domain, name 
 	return snap, nil
 }
 
+func (f *fakeLibvirtClient) DomainSnapshotGetXMLDesc(snap libvirt.DomainSnapshot, _ uint32) (string, error) {
+	xmlDesc, ok := f.snapshotXMLs[snap.Dom.Name][snap.Name]
+	if !ok {
+		return "", fmt.Errorf("snapshot xml %q not found", snap.Name)
+	}
+	return xmlDesc, nil
+}
+
+func (f *fakeLibvirtClient) DomainSnapshotDelete(snap libvirt.DomainSnapshot, flags libvirt.DomainSnapshotDeleteFlags) error {
+	f.deletedSnaps = append(f.deletedSnaps, snap.Name)
+	f.deletedSnapFlags = append(f.deletedSnapFlags, flags)
+	delete(f.snapshots[snap.Dom.Name], snap.Name)
+	delete(f.snapshotXMLs[snap.Dom.Name], snap.Name)
+	return nil
+}
+
 func (f *fakeLibvirtClient) DomainRevertToSnapshot(snap libvirt.DomainSnapshot, _ uint32) error {
+	if f.revertErr != nil {
+		return f.revertErr
+	}
 	f.revertedSnaps = append(f.revertedSnaps, snap.Name)
 	return nil
 }
@@ -277,6 +388,27 @@ func TestBuildNetworkXML(t *testing.T) {
 	}
 	if !strings.Contains(xmlStr, "Project=Meteor range=range-01 segment=corp-vlan10 vlan=10") {
 		t.Fatalf("expected Project=Meteor description with vlan metadata in XML:\n%s", xmlStr)
+	}
+	vethHost, vethPeer := VethPairNames("range-01", "corp-vlan10")
+	for _, want := range []string{
+		"<vlan><tag id='10'/></vlan>",
+		fmt.Sprintf("<veth host='%s' peer='%s'/>", vethHost, vethPeer),
+	} {
+		if !strings.Contains(xmlStr, want) {
+			t.Fatalf("expected %q in VLAN network XML:\n%s", want, xmlStr)
+		}
+	}
+
+	noVLANXML, err := BuildNetworkXML("range-01", domain.Network{
+		Name:   "mgmt-net",
+		CIDR:   "10.250.0.0/24",
+		Egress: "deny",
+	})
+	if err != nil {
+		t.Fatalf("BuildNetworkXML(no vlan): %v", err)
+	}
+	if strings.Contains(noVLANXML, "<vlan>") {
+		t.Fatalf("network with VLANID=0 must not emit <vlan> metadata:\n%s", noVLANXML)
 	}
 
 	filterXML, err := BuildNWFilterXML("range-01", domain.Network{
@@ -549,5 +681,277 @@ func TestLibvirtAdapterLifecycle(t *testing.T) {
 	}
 	if _, exists := fake.nwfilters["meteor-fw-lab1-mgmt-net"]; exists {
 		t.Fatalf("expected nwfilter to be undefined after DestroyNetworkByName")
+	}
+	wantFlags := libvirt.DomainUndefineSnapshotsMetadata | libvirt.DomainUndefineNvram | libvirt.DomainUndefineTpm
+	if len(fake.undefineCalls) == 0 || fake.undefineCalls[0] != wantFlags {
+		t.Fatalf("expected DestroyVM undefine flags %v, got %v", wantFlags, fake.undefineCalls)
+	}
+}
+
+func TestDestroyVMUndefineFlagsAndFallback(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. UEFI domain with unsupported TPM flag falls back to SnapshotsMetadata | Nvram and succeeds.
+	fake := newFakeLibvirtClient()
+	fake.undefineErrFn = func(_ libvirt.Domain, flags libvirt.DomainUndefineFlagsValues) error {
+		if flags&libvirt.DomainUndefineTpm != 0 {
+			return libvirt.Error{
+				Code:    uint32(libvirt.ErrInvalidArg),
+				Message: "unsupported flags (0x20) in function qemuDomainUndefineFlags",
+			}
+		}
+		return nil
+	}
+	hv := NewLibvirtAdapter(fake, fake, "")
+	hv.SetNWFilterClient(fake)
+
+	handle, err := hv.CreateVM(ctx, ports.VMSpec{
+		RangeID:      "lab1",
+		OverlayQCOW2: "/tmp/win.qcow2",
+		Node:         domain.Node{ID: "win01", Image: "win2022-base", VCPU: 2, RAMMB: 4096},
+	})
+	if err != nil {
+		t.Fatalf("CreateVM(win01): %v", err)
+	}
+	if err := hv.DestroyVM(ctx, handle.ID); err != nil {
+		t.Fatalf("DestroyVM(win01) with TPM flag fallback failed: %v", err)
+	}
+	if len(fake.undefineCalls) != 2 ||
+		fake.undefineCalls[0] != (libvirt.DomainUndefineSnapshotsMetadata|libvirt.DomainUndefineNvram|libvirt.DomainUndefineTpm) ||
+		fake.undefineCalls[1] != (libvirt.DomainUndefineSnapshotsMetadata|libvirt.DomainUndefineNvram) {
+		t.Fatalf("unexpected undefine fallback sequence: %v", fake.undefineCalls)
+	}
+
+	// 2. BIOS domain where both TPM and NVRAM flags are unsupported falls back to SnapshotsMetadata.
+	fakeBIOS := newFakeLibvirtClient()
+	fakeBIOS.undefineErrFn = func(_ libvirt.Domain, flags libvirt.DomainUndefineFlagsValues) error {
+		if flags&(libvirt.DomainUndefineTpm|libvirt.DomainUndefineNvram) != 0 {
+			return errors.New("unsupported flags")
+		}
+		return nil
+	}
+	hvBIOS := NewLibvirtAdapter(fakeBIOS, fakeBIOS, "")
+	hvBIOS.SetNWFilterClient(fakeBIOS)
+	linuxHandle, err := hvBIOS.CreateVM(ctx, ports.VMSpec{
+		RangeID:      "lab1",
+		OverlayQCOW2: "/tmp/linux.qcow2",
+		Node:         domain.Node{ID: "lin01", Image: "ubuntu-24.04-base", VCPU: 1, RAMMB: 1024},
+	})
+	if err != nil {
+		t.Fatalf("CreateVM(lin01): %v", err)
+	}
+	if err := hvBIOS.DestroyVM(ctx, linuxHandle.ID); err != nil {
+		t.Fatalf("DestroyVM(lin01) fallback failed: %v", err)
+	}
+	if len(fakeBIOS.undefineCalls) != 3 || fakeBIOS.undefineCalls[2] != libvirt.DomainUndefineSnapshotsMetadata {
+		t.Fatalf("unexpected BIOS undefine fallback sequence: %v", fakeBIOS.undefineCalls)
+	}
+}
+
+func TestSnapshotCreateAndRevertBIOSAndUEFI(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+
+	// 1. BIOS Linux VM uses internal snapshot (flags == 0).
+	fake := newFakeLibvirtClient()
+	hv := NewLibvirtAdapter(fake, fake, "/opt/virtio-win.iso")
+	hv.SetNWFilterClient(fake)
+
+	linuxHandle, err := hv.CreateVM(ctx, ports.VMSpec{
+		RangeID:      "lab1",
+		OverlayQCOW2: filepath.Join(tmpDir, "linux.qcow2"),
+		SeedISOPath:  filepath.Join(tmpDir, "linux-seed.iso"),
+		Node:         domain.Node{ID: "attacker", Image: "ubuntu-24.04-base", VCPU: 1, RAMMB: 1024},
+	})
+	if err != nil {
+		t.Fatalf("CreateVM(linux): %v", err)
+	}
+	if err := hv.SnapshotCreate(ctx, linuxHandle.ID, "pre-attack"); err != nil {
+		t.Fatalf("BIOS SnapshotCreate failed: %v", err)
+	}
+	if gotFlags := fake.snapshotFlags[linuxHandle.Name+"/pre-attack"]; gotFlags != 0 {
+		t.Fatalf("expected BIOS internal snapshot flags=0, got %d", gotFlags)
+	}
+	if err := hv.SnapshotRevert(ctx, linuxHandle.ID, "pre-attack"); err != nil {
+		t.Fatalf("BIOS SnapshotRevert failed: %v", err)
+	}
+
+	// 2. UEFI Windows VM uses disk-only external snapshot + fallback revert cleanup.
+	winOverlay := filepath.Join(tmpDir, "win01.qcow2")
+	winHandle, err := hv.CreateVM(ctx, ports.VMSpec{
+		RangeID:      "lab1",
+		OverlayQCOW2: winOverlay,
+		SeedISOPath:  filepath.Join(tmpDir, "win01-seed.iso"),
+		Node:         domain.Node{ID: "target-win01", Image: "win2022-base", VCPU: 2, RAMMB: 4096},
+	})
+	if err != nil {
+		t.Fatalf("CreateVM(win): %v", err)
+	}
+	if err := hv.StartVM(ctx, winHandle.ID); err != nil {
+		t.Fatalf("StartVM(win): %v", err)
+	}
+	if err := hv.SnapshotCreate(ctx, winHandle.ID, "clean-win"); err != nil {
+		t.Fatalf("UEFI SnapshotCreate failed: %v", err)
+	}
+
+	wantFlags := uint32(libvirt.DomainSnapshotCreateDiskOnly | libvirt.DomainSnapshotCreateAtomic)
+	if gotFlags := fake.snapshotFlags[winHandle.Name+"/clean-win"]; gotFlags != wantFlags {
+		t.Fatalf("expected UEFI snapshot flags=%d, got %d", wantFlags, gotFlags)
+	}
+	snapXML := fake.snapshotXMLs[winHandle.Name]["clean-win"]
+	expectedExtPath := filepath.Join(tmpDir, "win01.snap-clean-win.qcow2")
+	for _, want := range []string{
+		"<memory snapshot='no'/>",
+		"<disk name='vda' snapshot='external'>",
+		expectedExtPath,
+		"<disk name='sda' snapshot='no'/>",
+		"<disk name='sdb' snapshot='no'/>",
+	} {
+		if !strings.Contains(snapXML, want) {
+			t.Fatalf("expected %q in UEFI external snapshot XML:\n%s", want, snapXML)
+		}
+	}
+
+	// Simulate QEMU creating the external snapshot overlay file and libvirt rejecting direct external revert.
+	if err := os.WriteFile(expectedExtPath, []byte("delta-qcow2"), 0o600); err != nil {
+		t.Fatalf("write simulated external overlay: %v", err)
+	}
+	fake.revertErr = libvirt.Error{
+		Code:    uint32(libvirt.ErrOperationUnsupported),
+		Message: "Operation not supported: revert to external snapshot is not supported",
+	}
+
+	if err := hv.SnapshotRevert(ctx, winHandle.ID, "clean-win"); err != nil {
+		t.Fatalf("UEFI external SnapshotRevert fallback failed: %v", err)
+	}
+	if len(fake.deletedSnaps) != 1 || fake.deletedSnaps[0] != "clean-win" || fake.deletedSnapFlags[0] != libvirt.DomainSnapshotDeleteMetadataOnly {
+		t.Fatalf("expected metadata-only delete of clean-win, got snaps=%v flags=%v", fake.deletedSnaps, fake.deletedSnapFlags)
+	}
+	if _, statErr := os.Stat(expectedExtPath); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected abandoned external snapshot overlay %q to be removed, statErr=%v", expectedExtPath, statErr)
+	}
+	if !fake.domActive[winHandle.Name] {
+		t.Fatalf("expected previously running UEFI domain to be restarted after external snapshot revert")
+	}
+	if !strings.Contains(fake.domXMLs[winHandle.Name], winOverlay) {
+		t.Fatalf("expected redefined domain XML to point back to pre-snapshot disk %q", winOverlay)
+	}
+}
+
+func TestStopVMPollsUntilShutoffAndTimesOut(t *testing.T) {
+	ctx := context.Background()
+	fake := newFakeLibvirtClient()
+	hv := NewLibvirtAdapter(fake, fake, "")
+	hv.SetNWFilterClient(fake)
+	hv.stopPollInterval = 5 * time.Millisecond
+
+	handle, err := hv.CreateVM(ctx, ports.VMSpec{
+		RangeID:      "lab1",
+		OverlayQCOW2: "/tmp/node.qcow2",
+		Node:         domain.Node{ID: "node1", Image: "ubuntu-24.04-base", VCPU: 1, RAMMB: 1024},
+	})
+	if err != nil {
+		t.Fatalf("CreateVM: %v", err)
+	}
+
+	// Already shutoff VM does not call DomainShutdown.
+	if err := hv.StopVM(ctx, handle.ID); err != nil {
+		t.Fatalf("StopVM(already shutoff): %v", err)
+	}
+	if len(fake.shutdownCalls) != 0 {
+		t.Fatalf("expected 0 DomainShutdown calls for already-shutoff VM, got %d", len(fake.shutdownCalls))
+	}
+
+	// Running VM transitions Running -> Shutdown -> Shutoff across polls.
+	if err := hv.StartVM(ctx, handle.ID); err != nil {
+		t.Fatalf("StartVM: %v", err)
+	}
+	fake.domStateSeq[handle.Name] = []libvirt.DomainState{
+		libvirt.DomainRunning,  // initial check before DomainShutdown
+		libvirt.DomainRunning,  // poll 1
+		libvirt.DomainShutdown, // poll 2
+		libvirt.DomainShutoff,  // poll 3
+	}
+	if err := hv.StopVM(ctx, handle.ID); err != nil {
+		t.Fatalf("StopVM(delayed shutoff): %v", err)
+	}
+	if len(fake.shutdownCalls) != 1 {
+		t.Fatalf("expected 1 DomainShutdown call, got %d", len(fake.shutdownCalls))
+	}
+	if fake.domActive[handle.Name] {
+		t.Fatalf("expected domain to be inactive after StopVM returned")
+	}
+
+	// Stuck VM times out cleanly with context deadline exceeded.
+	if err := hv.StartVM(ctx, handle.ID); err != nil {
+		t.Fatalf("StartVM(2): %v", err)
+	}
+	fake.domStateSeq[handle.Name] = []libvirt.DomainState{libvirt.DomainRunning}
+	timeoutCtx, cancel := context.WithTimeout(ctx, 25*time.Millisecond)
+	defer cancel()
+	err = hv.StopVM(timeoutCtx, handle.ID)
+	if err == nil || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded when VM never shuts off, got %v", err)
+	}
+}
+
+func TestCreateVMFailsClosedWhenEnforceNWFilterWithoutClient(t *testing.T) {
+	fake := newFakeLibvirtClient()
+	hv := NewLibvirtAdapter(fake, fake, "")
+	// Explicitly leave nwfilterClient nil.
+
+	_, err := hv.CreateVM(context.Background(), ports.VMSpec{
+		RangeID:         "lab1",
+		OverlayQCOW2:    "/tmp/node.qcow2",
+		EnforceNWFilter: true,
+		Node:            domain.Node{ID: "node1", Image: "ubuntu-24.04-base", VCPU: 1, RAMMB: 1024},
+	})
+	if err == nil || !strings.Contains(err.Error(), "nwfilter client is not configured") {
+		t.Fatalf("expected explicit nwfilter enforcement error, got %v", err)
+	}
+}
+
+func TestLibvirtAdapterVLANAndVethWiring(t *testing.T) {
+	ctx := context.Background()
+	fake := newFakeLibvirtClient()
+	lm := &fakeLinkManager{}
+	hv := NewLibvirtAdapter(fake, fake, "")
+	hv.SetNWFilterClient(fake)
+	hv.SetLinkManager(lm)
+
+	vlanNet := domain.Network{Name: "corp-vlan10", CIDR: "192.168.10.0/24", VLANID: 10, Egress: "deny"}
+	if err := hv.CreateNetwork(ctx, "lab1", vlanNet); err != nil {
+		t.Fatalf("CreateNetwork(vlan10): %v", err)
+	}
+
+	br := BridgeName("lab1", "corp-vlan10")
+	vh, vp := VethPairNames("lab1", "corp-vlan10")
+	wantCfg := fmt.Sprintf("%s:%s:%s:10", br, vh, vp)
+	if len(lm.configured) != 1 || lm.configured[0] != wantCfg {
+		t.Fatalf("expected LinkManager.ConfigureBridgeVLAN %q, got %v", wantCfg, lm.configured)
+	}
+
+	if err := hv.DestroyNetwork(ctx, "lab1", "corp-vlan10"); err != nil {
+		t.Fatalf("DestroyNetwork(vlan10): %v", err)
+	}
+	wantTear := fmt.Sprintf("%s:%s:10", br, vh)
+	if len(lm.torndown) != 1 || lm.torndown[0] != wantTear {
+		t.Fatalf("expected LinkManager.TeardownBridgeVLAN %q, got %v", wantTear, lm.torndown)
+	}
+
+	// Failing LinkManager rolls back the libvirt network (fail-closed).
+	lmFail := &fakeLinkManager{failConfig: errors.New("ip link failed")}
+	hv.SetLinkManager(lmFail)
+	if err := hv.CreateNetwork(ctx, "lab1", vlanNet); err == nil {
+		t.Fatalf("expected CreateNetwork error when LinkManager fails")
+	}
+	if _, exists := fake.networks["meteor-lab1-corp-vlan10"]; exists {
+		t.Fatalf("expected libvirt network rolled back when VLAN configuration fails")
+	}
+
+	// Nil LinkManager fails closed when VLANID > 0.
+	hv.SetLinkManager(nil)
+	if err := hv.CreateNetwork(ctx, "lab1", vlanNet); err == nil || !strings.Contains(err.Error(), "link manager is not configured") {
+		t.Fatalf("expected fail-closed error when LinkManager is nil, got %v", err)
 	}
 }

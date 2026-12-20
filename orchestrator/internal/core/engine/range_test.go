@@ -265,6 +265,9 @@ func TestRangeEngineApplyStopDestroy(t *testing.T) {
 		if !hv.started[h.ID] {
 			t.Fatalf("expected VM %q to be started", h.ID)
 		}
+		if !hv.vms[h.ID].EnforceNWFilter {
+			t.Fatalf("expected EnforceNWFilter=true for VM %q attached to egress=deny network", h.ID)
+		}
 	}
 
 	stopped, err := eng.Stop(ctx, rs.RangeID)
@@ -417,5 +420,52 @@ func TestRangeEngineProvisionerSnapshotsAndReconcile(t *testing.T) {
 	}
 	if len(hvFail.vms) != 0 || len(hvFail.networks) != 0 || len(stFail.ranges) != 0 {
 		t.Fatalf("expected full rollback on provisioner failure")
+	}
+}
+
+func TestRangeEngineApplyEnforceNWFilterByEgressPolicy(t *testing.T) {
+	hv := newFakeHypervisor()
+	st := newFakeState()
+	eng := NewRangeEngine(hv, st, &fakeAssets{})
+
+	topo := sampleTopology()
+	topo.Networks = []domain.Network{
+		{Name: "nat-net", CIDR: "10.251.0.0/24", Management: true, Egress: "nat"},
+		{Name: "deny-net", CIDR: "192.168.50.0/24", VLANID: 50, Egress: "deny"},
+	}
+	topo.Nodes = []domain.Node{
+		{
+			ID:         "nat-only",
+			Image:      "ubuntu-24.04-base",
+			VCPU:       1,
+			RAMMB:      1024,
+			Interfaces: []domain.NodeInterface{{Network: "nat-net", IP: "10.251.0.10"}},
+			Roles:      []string{"target"},
+		},
+		{
+			ID:    "dual-homed-deny",
+			Image: "ubuntu-24.04-base",
+			VCPU:  1,
+			RAMMB: 1024,
+			Interfaces: []domain.NodeInterface{
+				{Network: "nat-net", IP: "10.251.0.20"},
+				{Network: "deny-net", IP: "192.168.50.20"},
+			},
+			Roles: []string{"target"},
+		},
+	}
+
+	rs, err := eng.Apply(context.Background(), topo)
+	if err != nil {
+		t.Fatalf("Apply failed: %v", err)
+	}
+	for _, h := range rs.Handles {
+		spec := hv.vms[h.ID]
+		if h.NodeID == "nat-only" && spec.EnforceNWFilter {
+			t.Fatalf("expected EnforceNWFilter=false for nat-only node")
+		}
+		if h.NodeID == "dual-homed-deny" && !spec.EnforceNWFilter {
+			t.Fatalf("expected EnforceNWFilter=true for node attached to deny-net")
+		}
 	}
 }

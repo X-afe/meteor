@@ -77,10 +77,8 @@ func BuildLinuxCloudInitISOForRange(outPath, rangeID string, node domain.Node, n
 		userData.WriteString("    ssh_authorized_keys:\n")
 		fmt.Fprintf(&userData, "      - %s\n", key)
 	}
-	userData.WriteString("packages:\n")
-	userData.WriteString("  - qemu-guest-agent\n")
 	userData.WriteString("runcmd:\n")
-	userData.WriteString("  - systemctl enable --now qemu-guest-agent\n")
+	userData.WriteString("  - \"command -v qemu-ga >/dev/null 2>&1 && systemctl enable --now qemu-guest-agent || true\"\n")
 	userData.WriteString("  - install -d -m 0755 /etc/meteor\n")
 	userData.WriteString("  - install -d -o meteor -g meteor -m 0750 /etc/meteor/certs\n")
 
@@ -174,8 +172,8 @@ func BuildWindowsUnattendISOWithOptions(outPath string, node domain.Node, networ
 		shutdownCmdXML = `
         <SynchronousCommand wcm:action="add" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
           <Order>2</Order>
-          <Description>Shut down after unattended golden image provisioning</Description>
-          <CommandLine>shutdown /s /t 5 /c "METEOR golden image build complete"</CommandLine>
+          <Description>Generalize and shut down golden image via Sysprep for Tier-2 CoW clones</Description>
+          <CommandLine>C:\Windows\System32\Sysprep\sysprep.exe /generalize /oobe /shutdown /quiet</CommandLine>
         </SynchronousCommand>`
 	}
 

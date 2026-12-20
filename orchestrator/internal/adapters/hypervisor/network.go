@@ -33,8 +33,9 @@ func BridgeName(rangeID, netName string) string {
 }
 
 // BuildNetworkXML renders a libvirt <network> XML definition for an isolated cyber range segment.
-// Each segment gets its own dedicated Linux bridge (omitting <forward> for egress=deny) and
-// Project=Meteor metadata rather than unsupported <portgroup><vlan> tags on Linux bridges.
+// Each segment gets its own dedicated Linux bridge (omitting <forward> for egress=deny),
+// Project=Meteor metadata, and structured <metadata> VLAN/vEth tags when VLANID > 0
+// (real Linux bridge 802.1Q VLAN filtering and vEth peering are enforced by LinkManager).
 func BuildNetworkXML(rangeID string, net domain.Network) (string, error) {
 	if rangeID == "" {
 		return "", fmt.Errorf("hypervisor: rangeID must not be empty")
@@ -64,12 +65,24 @@ func BuildNetworkXML(rangeID string, net domain.Network) (string, error) {
 		forwardXML = "  <forward mode='nat'/>\n"
 	}
 
+	metadataXML := ""
+	if net.VLANID > 0 {
+		vethHost, vethPeer := VethPairNames(rangeID, net.Name)
+		metadataXML = fmt.Sprintf(
+			"  <metadata>\n    <meteor:network xmlns:meteor='https://x-afe.org/meteor/ns/network/1'>\n      <vlan><tag id='%d'/></vlan>\n      <veth host='%s' peer='%s'/>\n    </meteor:network>\n  </metadata>\n",
+			net.VLANID,
+			xmlEscape(vethHost),
+			xmlEscape(vethPeer),
+		)
+	}
+
 	desc := fmt.Sprintf("Project=Meteor range=%s segment=%s vlan=%d", rangeID, net.Name, net.VLANID)
 
 	return fmt.Sprintf(
-		"<network>\n  <name>%s</name>\n  <description>%s</description>\n  <bridge name='%s' stp='on' delay='0'/>\n%s  <ip address='%s' prefix='%d'/>\n</network>\n",
+		"<network>\n  <name>%s</name>\n  <description>%s</description>\n%s  <bridge name='%s' stp='on' delay='0'/>\n%s  <ip address='%s' prefix='%d'/>\n</network>\n",
 		xmlEscape(libvirtNetName),
 		xmlEscape(desc),
+		metadataXML,
 		xmlEscape(bridgeName),
 		forwardXML,
 		gw.String(),
