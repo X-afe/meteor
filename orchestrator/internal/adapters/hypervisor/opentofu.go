@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -262,9 +263,12 @@ func (a *OpenTofuAdapter) DestroyNetwork(ctx context.Context, rangeID string, ne
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
-	ws, wsDir, err := a.loadOrCreateWorkspace(rangeID)
+	ws, wsDir, exists, err := a.loadExistingWorkspace(rangeID)
 	if err != nil {
 		return err
+	}
+	if !exists {
+		return nil
 	}
 	delete(ws.Networks, networkName)
 
@@ -313,8 +317,6 @@ func (a *OpenTofuAdapter) CreateVM(ctx context.Context, spec ports.VMSpec) (doma
 	}
 
 	if err := a.syncAndApply(ctx, ws, wsDir); err != nil {
-		delete(ws.VMs, domName)
-		_ = a.saveWorkspaceManifest(ws, wsDir)
 		return domain.VMHandle{}, err
 	}
 
@@ -471,8 +473,9 @@ func (a *OpenTofuAdapter) GetMetrics(ctx context.Context, vmID string) (domain.V
 		return domain.VMMetrics{}, err
 	}
 	a.mu.Lock()
+	defer a.mu.Unlock()
+
 	ws, wsDir, domName, err := a.findVMWorkspace(vmID)
-	a.mu.Unlock()
 	if err != nil {
 		return domain.VMMetrics{}, err
 	}
@@ -521,6 +524,9 @@ func (a *OpenTofuAdapter) ListManagedDomains(ctx context.Context) ([]domain.VMHa
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
 	dirs, err := a.listWorkspaceDirs()
 	if err != nil {
 		return nil, err
@@ -570,6 +576,9 @@ func (a *OpenTofuAdapter) ListManagedNetworks(ctx context.Context) ([]string, er
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
 	dirs, err := a.listWorkspaceDirs()
 	if err != nil {
 		return nil, err
@@ -737,24 +746,81 @@ func (a *OpenTofuAdapter) listWorkspaceDirs() ([]string, error) {
 	return dirs, nil
 }
 
+func (a *OpenTofuAdapter) loadExistingWorkspace(rangeID string) (*tofuWorkspaceState, string, bool, error) {
+	wsDir := a.workspaceDir(rangeID)
+	manifestPath := filepath.Join(wsDir, workspaceManifestFile)
+	raw, err := os.ReadFile(manifestPath)
+	if err == nil {
+		var ws tofuWorkspaceState
+		if unmarshalErr := json.Unmarshal(raw, &ws); unmarshalErr != nil {
+			return nil, "", false, fmt.Errorf("hypervisor/opentofu: parse workspace manifest %q: %w", manifestPath, unmarshalErr)
+		}
+		if ws.Networks == nil {
+			ws.Networks = make(map[string]domain.Network)
+		}
+		if ws.VMs == nil {
+			ws.VMs = make(map[string]tofuVMRecord)
+		}
+		if ws.Snapshots == nil {
+			ws.Snapshots = make(map[string][]tofuSnapRecord)
+		}
+		return &ws, wsDir, true, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return nil, "", false, fmt.Errorf("hypervisor/opentofu: read workspace manifest %q: %w", manifestPath, err)
+	}
+	if _, statErr := os.Stat(filepath.Join(wsDir, "main.tf")); statErr == nil {
+		return &tofuWorkspaceState{
+			RangeID:       rangeID,
+			CloudProvider: a.cloudProvider,
+			Networks:      make(map[string]domain.Network),
+			VMs:           make(map[string]tofuVMRecord),
+			Snapshots:     make(map[string][]tofuSnapRecord),
+		}, wsDir, true, nil
+	}
+	return nil, wsDir, false, nil
+}
+
 func (a *OpenTofuAdapter) syncAndApply(ctx context.Context, ws *tofuWorkspaceState, wsDir string) error {
 	hcl, err := a.renderHCL(ws)
 	if err != nil {
 		return err
 	}
 	tfPath := filepath.Join(wsDir, "main.tf")
+	prevTF, prevErr := os.ReadFile(tfPath)
+	hadPrevTF := prevErr == nil
+	restoreMainTF := func() {
+		if hadPrevTF {
+			_ = os.WriteFile(tfPath, prevTF, 0o600)
+		} else {
+			_ = os.Remove(tfPath)
+		}
+	}
+
 	if err := os.WriteFile(tfPath, []byte(hcl), 0o600); err != nil {
 		return fmt.Errorf("hypervisor/opentofu: write %q: %w", tfPath, err)
 	}
 
 	if !ws.Initialized {
 		if _, stderr, err := a.runner.Run(ctx, wsDir, a.env, a.binary, "init", "-input=false", "-no-color"); err != nil {
+			restoreMainTF()
 			return fmt.Errorf("hypervisor/opentofu: init in %q failed: %w (stderr: %s)", wsDir, err, strings.TrimSpace(string(stderr)))
 		}
 		ws.Initialized = true
+		// If an existing manifest already exists on disk, persist Initialized=true without
+		// committing unapplied mutations from ws.
+		manifestPath := filepath.Join(wsDir, workspaceManifestFile)
+		if raw, readErr := os.ReadFile(manifestPath); readErr == nil {
+			var existing tofuWorkspaceState
+			if json.Unmarshal(raw, &existing) == nil && !existing.Initialized {
+				existing.Initialized = true
+				_ = a.saveWorkspaceManifest(&existing, wsDir)
+			}
+		}
 	}
 
 	if _, stderr, err := a.runner.Run(ctx, wsDir, a.env, a.binary, "apply", "-auto-approve", "-input=false", "-no-color"); err != nil {
+		restoreMainTF()
 		return fmt.Errorf("hypervisor/opentofu: apply in %q failed: %w (stderr: %s)", wsDir, err, strings.TrimSpace(string(stderr)))
 	}
 
@@ -838,7 +904,7 @@ func (a *OpenTofuAdapter) renderHCL(ws *tofuWorkspaceState) (string, error) {
 	case CloudProviderGCP:
 		return a.renderGCPHCL(ws), nil
 	case CloudProviderAzure:
-		return a.renderAzureHCL(ws), nil
+		return a.renderAzureHCL(ws)
 	default:
 		return "", fmt.Errorf("hypervisor/opentofu: unsupported cloud provider %q", a.cloudProvider)
 	}
@@ -883,20 +949,20 @@ resource "aws_vpc" "meteor_vpc" {
 		fmt.Fprintf(&b, `
 resource "aws_subnet" "net_%s" {
   vpc_id                  = aws_vpc.meteor_vpc.id
-  cidr_block              = %q
+  cidr_block              = %s
   map_public_ip_on_launch = false
 
   tags = {
-    Name        = %q
+    Name        = %s
     Project     = "Meteor"
-    MeteorRange = %q
+    MeteorRange = %s
     MeteorVLAN  = "%d"
   }
 }
 
 resource "aws_security_group" "sg_%s" {
-  name        = %q
-  description = "METEOR isolated segment %s (egress=%s)"
+  name        = %s
+  description = %s
   vpc_id      = aws_vpc.meteor_vpc.id
 
   ingress {
@@ -904,9 +970,9 @@ resource "aws_security_group" "sg_%s" {
     from_port   = 0
     to_port     = 0
     protocol    = "-1"
-    cidr_blocks = [%q]
+    cidr_blocks = [%s]
   }
-`, safeNet, net.CIDR, fullNet, ws.RangeID, net.VLANID, safeNet, fullNet+"-sg", net.Name, defaultEgressLabel(net.Egress), net.CIDR)
+`, safeNet, hclQuote(net.CIDR), hclQuote(fullNet), hclQuote(ws.RangeID), net.VLANID, safeNet, hclQuote(fullNet+"-sg"), hclQuote(fmt.Sprintf("METEOR isolated segment %s (egress=%s)", net.Name, defaultEgressLabel(net.Egress))), hclQuote(net.CIDR))
 
 		if net.Management {
 			fmt.Fprintf(&b, `
@@ -1245,7 +1311,7 @@ resource "google_compute_instance" "vm_%s" {
 	return b.String()
 }
 
-func (a *OpenTofuAdapter) renderAzureHCL(ws *tofuWorkspaceState) string {
+func (a *OpenTofuAdapter) renderAzureHCL(ws *tofuWorkspaceState) (string, error) {
 	var b strings.Builder
 	rgName := a.resourceGroup
 	if rgName == "" {
@@ -1369,6 +1435,9 @@ resource "azurerm_subnet_network_security_group_association" "assoc_%s" {
 		} else if len(netNames) > 0 {
 			subnetRef = fmt.Sprintf("azurerm_subnet.net_%s.id", sanitizeHCLIdent(netNames[0]))
 		}
+		if subnetRef == "" {
+			return "", fmt.Errorf("hypervisor/opentofu: azure VM %q requires at least one configured network/subnet", domName)
+		}
 
 		ipAlloc := `    private_ip_address_allocation = "Dynamic"`
 		if privateIP != "" {
@@ -1455,7 +1524,7 @@ resource "azurerm_snapshot" "snap_%s" {
   location            = azurerm_resource_group.meteor_rg.location
   resource_group_name = azurerm_resource_group.meteor_rg.name
   create_option       = "Copy"
-  source_uri          = %s.vm_%s.id
+  source_resource_id  = %s.vm_%s.id
 
   tags = {
     Project        = "Meteor"
@@ -1483,7 +1552,16 @@ resource "azurerm_snapshot" "snap_%s" {
 	}
 	b.WriteString("  }\n}\n")
 
-	return b.String()
+	return b.String(), nil
+}
+
+// hclQuote quotes a string literal for HCL and escapes ${ and %{ template interpolation sequences.
+func hclQuote(s string) string {
+	escaped := strings.NewReplacer(
+		"${", "$${",
+		"%{", "%%{",
+	).Replace(s)
+	return strconv.Quote(escaped)
 }
 
 func (a *OpenTofuAdapter) resolveCloudImage(image, fallback string) string {

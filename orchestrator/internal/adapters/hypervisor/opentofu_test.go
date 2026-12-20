@@ -410,3 +410,156 @@ func TestOpenTofuAdapterErrors(t *testing.T) {
 		t.Fatalf("expected apply error propagation, got %v", err)
 	}
 }
+
+func TestOpenTofuFailedApplyRestoresMainTFAndDestroyNetworkIsIdempotent(t *testing.T) {
+	workDir := t.TempDir()
+	runner := newFakeCommandRunner()
+	adapter, err := NewOpenTofuAdapter(OpenTofuConfig{
+		CloudProvider: CloudProviderAWS,
+		WorkDir:       workDir,
+		Runner:        runner,
+	})
+	if err != nil {
+		t.Fatalf("NewOpenTofuAdapter: %v", err)
+	}
+	ctx := context.Background()
+
+	// 1. DestroyNetwork on nonexistent range must not create dir or invoke tofu.
+	if err := adapter.DestroyNetwork(ctx, "nonexistent", "corp"); err != nil {
+		t.Fatalf("DestroyNetwork(nonexistent): %v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(workDir, "nonexistent")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected nonexistent workspace dir not to be created, statErr=%v", statErr)
+	}
+	if len(runner.calls) != 0 {
+		t.Fatalf("expected 0 tofu calls for nonexistent range destroy, got %d", len(runner.calls))
+	}
+
+	// 2. Failed initial CreateNetwork must not leave dangling main.tf discovered by ListManagedNetworks.
+	runner.failOnCmd = "apply"
+	if err := adapter.CreateNetwork(ctx, "brokennew", domain.Network{Name: "net1", CIDR: "10.0.5.0/24"}); err == nil {
+		t.Fatal("expected apply failure on brokennew")
+	}
+	if _, statErr := os.Stat(filepath.Join(workDir, "brokennew", "main.tf")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected main.tf to be removed after failed initial apply, statErr=%v", statErr)
+	}
+
+	// 3. Failed CreateVM on existing workspace must restore previous main.tf verbatim.
+	runner.failOnCmd = ""
+	if err := adapter.CreateNetwork(ctx, "stable", domain.Network{Name: "corp", CIDR: "10.0.6.0/24"}); err != nil {
+		t.Fatalf("CreateNetwork(stable): %v", err)
+	}
+	stableTFPath := filepath.Join(workDir, "stable", "main.tf")
+	beforeTF, err := os.ReadFile(stableTFPath)
+	if err != nil {
+		t.Fatalf("read stable main.tf: %v", err)
+	}
+
+	runner.failOnCmd = "apply"
+	if _, err := adapter.CreateVM(ctx, ports.VMSpec{
+		RangeID: "stable",
+		Node:    domain.Node{ID: "badvm", Image: "ubuntu", VCPU: 2, RAMMB: 1024},
+	}); err == nil {
+		t.Fatal("expected CreateVM apply failure")
+	}
+	afterTF, err := os.ReadFile(stableTFPath)
+	if err != nil {
+		t.Fatalf("read stable main.tf after failure: %v", err)
+	}
+	if string(beforeTF) != string(afterTF) {
+		t.Fatalf("main.tf diverged after failed apply")
+	}
+}
+
+func TestOpenTofuHCLSecurityEscapingAzureValidationAndConcurrency(t *testing.T) {
+	// 1. AWS SG description escapes quotes and HCL template interpolations.
+	awsAdapter, err := NewOpenTofuAdapter(OpenTofuConfig{
+		CloudProvider: CloudProviderAWS,
+		WorkDir:       t.TempDir(),
+		Runner:        newFakeCommandRunner(),
+	})
+	if err != nil {
+		t.Fatalf("NewOpenTofuAdapter(aws): %v", err)
+	}
+	hcl, err := awsAdapter.RenderWorkspaceHCL("esc", []domain.Network{
+		{Name: `bad"${var.x}%{if 1}`, CIDR: "10.0.9.0/24", Egress: `deny"${evil}`},
+	}, nil)
+	if err != nil {
+		t.Fatalf("RenderWorkspaceHCL: %v", err)
+	}
+	if !strings.Contains(hcl, `$${var.x}`) || !strings.Contains(hcl, `%%{if 1}`) || !strings.Contains(hcl, `\"`) {
+		t.Fatalf("expected escaped HCL quotes and interpolations:\n%s", hcl)
+	}
+
+	// 2. Azure VM without any subnet returns validation error; Azure snapshot uses source_resource_id.
+	azWork := t.TempDir()
+	azRunner := newFakeCommandRunner()
+	azAdapter, err := NewOpenTofuAdapter(OpenTofuConfig{
+		CloudProvider: CloudProviderAzure,
+		WorkDir:       azWork,
+		Runner:        azRunner,
+	})
+	if err != nil {
+		t.Fatalf("NewOpenTofuAdapter(azure): %v", err)
+	}
+	if _, err := azAdapter.RenderWorkspaceHCL("aznosub", nil, []ports.VMSpec{
+		{RangeID: "aznosub", Node: domain.Node{ID: "vm1", Image: "ubuntu", VCPU: 2, RAMMB: 2048}},
+	}); err == nil || !strings.Contains(err.Error(), "requires at least one") {
+		t.Fatalf("expected error for Azure VM without subnet, got %v", err)
+	}
+
+	ctx := context.Background()
+	if err := azAdapter.CreateNetwork(ctx, "azsnap", domain.Network{Name: "corp", CIDR: "10.0.11.0/24"}); err != nil {
+		t.Fatalf("Azure CreateNetwork: %v", err)
+	}
+	h, err := azAdapter.CreateVM(ctx, ports.VMSpec{
+		RangeID: "azsnap",
+		Node: domain.Node{
+			ID:         "lin01",
+			Image:      "ubuntu",
+			VCPU:       2,
+			RAMMB:      2048,
+			Interfaces: []domain.NodeInterface{{Network: "corp"}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Azure CreateVM: %v", err)
+	}
+	if err := azAdapter.SnapshotCreate(ctx, h.ID, "base"); err != nil {
+		t.Fatalf("Azure SnapshotCreate: %v", err)
+	}
+	azTF, err := os.ReadFile(filepath.Join(azWork, "azsnap", "main.tf"))
+	if err != nil {
+		t.Fatalf("read azure main.tf: %v", err)
+	}
+	if !strings.Contains(string(azTF), "source_resource_id  = azurerm_linux_virtual_machine.vm_lin01.id") {
+		t.Fatalf("expected source_resource_id in azurerm_snapshot:\n%s", string(azTF))
+	}
+	if strings.Contains(string(azTF), "source_uri") {
+		t.Fatalf("azurerm_snapshot Copy must not emit source_uri:\n%s", string(azTF))
+	}
+
+	// 3. Concurrent GetMetrics/ListManaged* vs StartVM/StopVM must be race-free.
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(3)
+		go func(idx int) {
+			defer wg.Done()
+			if idx%2 == 0 {
+				_ = azAdapter.StartVM(ctx, h.ID)
+			} else {
+				_ = azAdapter.StopVM(ctx, h.ID)
+			}
+		}(i)
+		go func() {
+			defer wg.Done()
+			_, _ = azAdapter.GetMetrics(ctx, h.ID)
+		}()
+		go func() {
+			defer wg.Done()
+			_, _ = azAdapter.ListManagedDomains(ctx)
+			_, _ = azAdapter.ListManagedNetworks(ctx)
+		}()
+	}
+	wg.Wait()
+}

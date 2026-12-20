@@ -281,7 +281,10 @@ func NewVMwareAdapter(cfg VMwareConfig) (*VMwareAdapter, error) {
 
 // Authenticate explicitly acquires a vSphere REST API session via POST /api/session.
 func (a *VMwareAdapter) Authenticate(ctx context.Context) error {
-	_, err := a.ensureSession(ctx, true)
+	a.mu.Lock()
+	a.sessionID = ""
+	a.mu.Unlock()
+	_, err := a.ensureSession(ctx, "")
 	return err
 }
 
@@ -323,10 +326,10 @@ func (a *VMwareAdapter) Close() error {
 	return closeErr
 }
 
-func (a *VMwareAdapter) ensureSession(ctx context.Context, forceRefresh bool) (string, error) {
+func (a *VMwareAdapter) ensureSession(ctx context.Context, failedSessionID string) (string, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if !forceRefresh && a.sessionID != "" {
+	if a.sessionID != "" && (failedSessionID == "" || a.sessionID != failedSessionID) {
 		return a.sessionID, nil
 	}
 
@@ -951,8 +954,9 @@ func (a *VMwareAdapter) doJSON(ctx context.Context, method, apiPath string, payl
 		}
 	}
 
+	failedSessionID := ""
 	for attempt := 0; attempt < 2; attempt++ {
-		sessionID, err := a.ensureSession(ctx, attempt > 0)
+		sessionID, err := a.ensureSession(ctx, failedSessionID)
 		if err != nil {
 			return nil, err
 		}
@@ -982,6 +986,7 @@ func (a *VMwareAdapter) doJSON(ctx context.Context, method, apiPath string, payl
 		}
 
 		if resp.StatusCode == http.StatusUnauthorized && attempt == 0 {
+			failedSessionID = sessionID
 			continue
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {

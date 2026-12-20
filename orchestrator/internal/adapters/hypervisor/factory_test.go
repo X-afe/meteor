@@ -102,4 +102,18 @@ func TestNewHypervisorFactory(t *testing.T) {
 	if _, err := NewHypervisor(canceledCtx, ProviderConfig{Type: ProviderOpenTofu}); err == nil {
 		t.Fatal("expected context canceled error")
 	}
+
+	// 7. Nil context guard (must not panic)
+	var nilCtx context.Context
+	nilHV, err := NewHypervisor(nilCtx, ProviderConfig{
+		Type: ProviderOpenTofu,
+		OpenTofu: OpenTofuConfig{
+			CloudProvider: CloudProviderAWS,
+			WorkDir:       t.TempDir(),
+			Runner:        newFakeCommandRunner(),
+		},
+	})
+	if err != nil || nilHV == nil {
+		t.Fatalf("expected NewHypervisor(nil, ...) to succeed without panic, got hv=%v err=%v", nilHV, err)
+	}
 }

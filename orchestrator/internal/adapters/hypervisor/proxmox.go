@@ -90,8 +90,9 @@ type ProxmoxAdapter struct {
 	taskTimeout      time.Duration
 	httpClient       *http.Client
 
-	mu   sync.RWMutex
-	nets map[string]proxmoxNetMeta
+	mu            sync.RWMutex
+	nets          map[string]proxmoxNetMeta
+	reservedVMIDs map[int]struct{}
 }
 
 type proxmoxEnvelope[T any] struct {
@@ -239,6 +240,7 @@ func NewProxmoxAdapter(cfg ProxmoxConfig) (*ProxmoxAdapter, error) {
 		taskTimeout:      taskTimeout,
 		httpClient:       client,
 		nets:             make(map[string]proxmoxNetMeta),
+		reservedVMIDs:    make(map[int]struct{}),
 	}, nil
 }
 
@@ -327,11 +329,33 @@ func (a *ProxmoxAdapter) CreateNetwork(ctx context.Context, rangeID string, net 
 			return fmt.Errorf("hypervisor/proxmox: create SDN subnet %q on vnet %q: %w", net.CIDR, vnetID, err)
 		}
 
+		rollbackSDN := func() {
+			var subnets []proxmoxSDNSubnet
+			if err := a.doRequest(ctx, http.MethodGet, subPath, nil, &subnets); err == nil {
+				for _, sub := range subnets {
+					id := strings.TrimSpace(sub.ID)
+					if id == "" {
+						id = strings.TrimSpace(sub.Subnet)
+					}
+					if id != "" {
+						_ = a.doRequest(ctx, http.MethodDelete, fmt.Sprintf("%s/%s", subPath, url.PathEscape(id)), nil, nil)
+					}
+				}
+			}
+			_ = a.doRequest(ctx, http.MethodDelete, fmt.Sprintf("/api2/json/cluster/sdn/vnets/%s", url.PathEscape(vnetID)), nil, nil)
+			var rbUPID string
+			if rbErr := a.doForm(ctx, http.MethodPut, "/api2/json/cluster/sdn", nil, &rbUPID); rbErr == nil {
+				_ = a.waitUPID(ctx, rbUPID)
+			}
+		}
+
 		var upid string
 		if err := a.doForm(ctx, http.MethodPut, "/api2/json/cluster/sdn", nil, &upid); err != nil {
+			rollbackSDN()
 			return fmt.Errorf("hypervisor/proxmox: reload cluster SDN for %q: %w", fullName, err)
 		}
 		if err := a.waitUPID(ctx, upid); err != nil {
+			rollbackSDN()
 			return fmt.Errorf("hypervisor/proxmox: wait cluster SDN reload for %q: %w", fullName, err)
 		}
 
@@ -373,6 +397,7 @@ func (a *ProxmoxAdapter) CreateNetwork(ctx context.Context, rangeID string, net 
 		return fmt.Errorf("hypervisor/proxmox: reload node network for %q: %w", fullName, err)
 	}
 	if err := a.waitUPID(ctx, upid); err != nil {
+		_ = a.doRequest(ctx, http.MethodDelete, fmt.Sprintf("%s/%s", netEndpoint, url.PathEscape(bridgeName)), nil, nil)
 		return fmt.Errorf("hypervisor/proxmox: wait node network reload for %q: %w", fullName, err)
 	}
 
@@ -511,10 +536,11 @@ func (a *ProxmoxAdapter) CreateVM(ctx context.Context, spec ports.VMSpec) (domai
 	}
 
 	domName := DomainName(spec.RangeID, spec.Node.ID)
-	vmid, err := a.allocateVMID(ctx, domName)
+	vmid, releaseVMID, err := a.allocateVMID(ctx, domName)
 	if err != nil {
 		return domain.VMHandle{}, err
 	}
+	defer releaseVMID()
 
 	configForm := a.buildVMConfigForm(spec, domName)
 	qemuBase := fmt.Sprintf("/api2/json/nodes/%s/qemu", url.PathEscape(a.node))
@@ -902,15 +928,15 @@ func (a *ProxmoxAdapter) listAllVMs(ctx context.Context) ([]proxmoxVMListItem, e
 	return vms, nil
 }
 
-func (a *ProxmoxAdapter) allocateVMID(ctx context.Context, domName string) (int, error) {
+func (a *ProxmoxAdapter) allocateVMID(ctx context.Context, domName string) (int, func(), error) {
 	vms, err := a.listAllVMs(ctx)
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	used := make(map[int]struct{}, len(vms))
 	for _, vm := range vms {
 		if vm.Name == domName {
-			return 0, fmt.Errorf("hypervisor/proxmox: VM %q already exists with vmid %d", domName, vm.VMID)
+			return 0, nil, fmt.Errorf("hypervisor/proxmox: VM %q already exists with vmid %d", domName, vm.VMID)
 		}
 		used[vm.VMID] = struct{}{}
 	}
@@ -918,13 +944,29 @@ func (a *ProxmoxAdapter) allocateVMID(ctx context.Context, domName string) (int,
 	span := a.vmidMax - a.vmidMin + 1
 	sum := sha256.Sum256([]byte(domName))
 	startOffset := int(binary.BigEndian.Uint32(sum[:4]) % uint32(span))
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.reservedVMIDs == nil {
+		a.reservedVMIDs = make(map[int]struct{})
+	}
 	for i := 0; i < span; i++ {
 		candidate := a.vmidMin + ((startOffset + i) % span)
-		if _, exists := used[candidate]; !exists {
-			return candidate, nil
+		if _, exists := used[candidate]; exists {
+			continue
 		}
+		if _, reserved := a.reservedVMIDs[candidate]; reserved {
+			continue
+		}
+		a.reservedVMIDs[candidate] = struct{}{}
+		release := func() {
+			a.mu.Lock()
+			delete(a.reservedVMIDs, candidate)
+			a.mu.Unlock()
+		}
+		return candidate, release, nil
 	}
-	return 0, fmt.Errorf("hypervisor/proxmox: no available VMID in range [%d, %d]", a.vmidMin, a.vmidMax)
+	return 0, nil, fmt.Errorf("hypervisor/proxmox: no available VMID in range [%d, %d]", a.vmidMin, a.vmidMax)
 }
 
 func (a *ProxmoxAdapter) resolveVMID(ctx context.Context, vmID string) (int, error) {
@@ -971,7 +1013,11 @@ func (a *ProxmoxAdapter) waitUPID(ctx context.Context, upid string) error {
 		defer cancel()
 	}
 
-	statusPath := fmt.Sprintf("/api2/json/nodes/%s/tasks/%s/status", url.PathEscape(a.node), url.PathEscape(trimmed))
+	taskNode := a.node
+	if parts := strings.Split(trimmed, ":"); len(parts) >= 2 && strings.TrimSpace(parts[1]) != "" {
+		taskNode = strings.TrimSpace(parts[1])
+	}
+	statusPath := fmt.Sprintf("/api2/json/nodes/%s/tasks/%s/status", url.PathEscape(taskNode), url.PathEscape(trimmed))
 	for {
 		var st proxmoxTaskStatus
 		if err := a.doRequest(waitCtx, http.MethodGet, statusPath, nil, &st); err != nil {

@@ -27,6 +27,7 @@ type fakeVMwareServer struct {
 	sessionCounter     int
 	deletedSessions    int
 	forceExpireOnce    bool
+	expireSessionID    string
 	guestShutdownFails bool
 	nets               map[string]fakeVMwareNet
 	vms                map[string]*fakeVMwareVM
@@ -110,6 +111,12 @@ func (f *fakeVMwareServer) handle(w http.ResponseWriter, r *http.Request) {
 	}
 
 	sid := r.Header.Get(vmwareSessionHeader)
+	if f.expireSessionID != "" && sid == f.expireSessionID {
+		delete(f.activeSessions, sid)
+		w.WriteHeader(http.StatusUnauthorized)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "session expired"})
+		return
+	}
 	if f.forceExpireOnce && sid != "" {
 		f.forceExpireOnce = false
 		delete(f.activeSessions, sid)
@@ -482,5 +489,55 @@ func TestVMwareAdapterErrorHandling(t *testing.T) {
 
 	if _, err := NewVMwareAdapter(VMwareConfig{Endpoint: srv.URL, Username: "", Password: "x"}); err == nil {
 		t.Fatal("expected error for missing username")
+	}
+}
+
+func TestVMwareAdapterConcurrentSessionRefreshNoLeak(t *testing.T) {
+	fake, srv, caPEM := newFakeVMwareServer("admin", "secret")
+	defer srv.Close()
+
+	adapter, err := NewVMwareAdapter(VMwareConfig{
+		Endpoint:  srv.URL,
+		Username:  "admin",
+		Password:  "secret",
+		CACertPEM: caPEM,
+	})
+	if err != nil {
+		t.Fatalf("NewVMwareAdapter: %v", err)
+	}
+	defer func() { _ = adapter.Close() }()
+
+	ctx := context.Background()
+	if err := adapter.Authenticate(ctx); err != nil {
+		t.Fatalf("Authenticate: %v", err)
+	}
+
+	// Expire initial session "vsphere-sess-1" for all concurrent callers.
+	fake.mu.Lock()
+	fake.expireSessionID = "vsphere-sess-1"
+	fake.mu.Unlock()
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 6)
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, lErr := adapter.ListNetworks(ctx); lErr != nil {
+				errCh <- lErr
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for lErr := range errCh {
+		t.Fatalf("concurrent ListNetworks after 401 failed: %v", lErr)
+	}
+
+	fake.mu.Lock()
+	totalSessions := fake.sessionCounter
+	fake.mu.Unlock()
+	if totalSessions != 2 {
+		t.Fatalf("expected exactly 2 total sessions (initial + 1 deduplicated refresh), got %d", totalSessions)
 	}
 }

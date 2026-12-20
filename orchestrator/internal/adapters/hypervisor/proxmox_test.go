@@ -34,6 +34,9 @@ type fakeProxmoxServer struct {
 	failTaskExitStatus string
 	sdnReloadCount     int
 	netReloadCount     int
+	taskNodeOverride   string
+	createVMDelay      time.Duration
+	polledTaskNodes    []string
 }
 
 type fakeProxmoxVM struct {
@@ -77,7 +80,11 @@ func newFakeProxmoxServer(node, expectedAuth string) (*fakeProxmoxServer, *httpt
 
 func (f *fakeProxmoxServer) newTaskLocked(polls int) string {
 	f.taskSeq++
-	upid := fmt.Sprintf("UPID:%s:00001000:00000001:65000000:qmop:%d:root@pam:", f.node, f.taskSeq)
+	ownerNode := f.node
+	if f.taskNodeOverride != "" {
+		ownerNode = f.taskNodeOverride
+	}
+	upid := fmt.Sprintf("UPID:%s:00001000:00000001:65000000:qmop:%d:root@pam:", ownerNode, f.taskSeq)
 	exitStatus := "OK"
 	if f.failTaskExitStatus != "" {
 		exitStatus = f.failTaskExitStatus
@@ -205,10 +212,13 @@ func (f *fakeProxmoxServer) handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Task status polling
-	taskPrefix := fmt.Sprintf("/api2/json/nodes/%s/tasks/", f.node)
-	if strings.HasPrefix(p, taskPrefix) && strings.HasSuffix(p, "/status") && r.Method == http.MethodGet {
-		upid := strings.TrimSuffix(strings.TrimPrefix(p, taskPrefix), "/status")
+	// Task status polling (any node in cluster)
+	if strings.HasPrefix(p, "/api2/json/nodes/") && strings.Contains(p, "/tasks/") && strings.HasSuffix(p, "/status") && r.Method == http.MethodGet {
+		rest := strings.TrimPrefix(p, "/api2/json/nodes/")
+		parts := strings.SplitN(rest, "/tasks/", 2)
+		taskNode := parts[0]
+		upid := strings.TrimSuffix(parts[1], "/status")
+		f.polledTaskNodes = append(f.polledTaskNodes, taskNode)
 		t, ok := f.tasks[upid]
 		if !ok {
 			w.WriteHeader(http.StatusNotFound)
@@ -240,6 +250,17 @@ func (f *fakeProxmoxServer) handle(w http.ResponseWriter, r *http.Request) {
 
 	if p == qemuPrefix && r.Method == http.MethodPost {
 		vmid, _ := strconv.Atoi(r.Form.Get("vmid"))
+		delay := f.createVMDelay
+		if delay > 0 {
+			f.mu.Unlock()
+			time.Sleep(delay)
+			f.mu.Lock()
+		}
+		if _, dup := f.vms[vmid]; dup {
+			w.WriteHeader(http.StatusConflict)
+			_ = json.NewEncoder(w).Encode(map[string]any{"message": fmt.Sprintf("VM %d already exists", vmid)})
+			return
+		}
 		cfg := make(map[string]string)
 		for k, vals := range r.Form {
 			if len(vals) > 0 {
@@ -687,5 +708,130 @@ func TestProxmoxAdapterAuthRejectionAndValidation(t *testing.T) {
 
 	if _, err := NewProxmoxAdapter(ProxmoxConfig{Endpoint: "", Node: "pve1", TokenID: "a!b", TokenSecret: "c"}); err == nil {
 		t.Fatal("expected error for empty endpoint")
+	}
+}
+
+func TestProxmoxAdapterConcurrentVMIDMultiNodeUPIDAndNetworkRollback(t *testing.T) {
+	const expectedAuth = "PVEAPIToken=root@pam!tok=sec"
+	fake, srv, caPEM := newFakeProxmoxServer("pve1", expectedAuth)
+	defer srv.Close()
+
+	// 1. Concurrent CreateVM in small VMID range must not collide.
+	fake.mu.Lock()
+	fake.createVMDelay = 25 * time.Millisecond
+	fake.mu.Unlock()
+
+	adapter, err := NewProxmoxAdapter(ProxmoxConfig{
+		Endpoint:         srv.URL,
+		Node:             "pve1",
+		TokenID:          "root@pam!tok",
+		TokenSecret:      "sec",
+		VMIDMin:          9000,
+		VMIDMax:          9004,
+		CACertPEM:        caPEM,
+		TaskPollInterval: 2 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewProxmoxAdapter: %v", err)
+	}
+	defer func() { _ = adapter.Close() }()
+
+	ctx := context.Background()
+	var wg sync.WaitGroup
+	errCh := make(chan error, 5)
+	ids := make(chan string, 5)
+	for i := 0; i < 5; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			h, cErr := adapter.CreateVM(ctx, ports.VMSpec{
+				RangeID: "conc",
+				Node: domain.Node{
+					ID:    fmt.Sprintf("node-%d", idx),
+					Image: "ubuntu-24.04",
+					VCPU:  1,
+					RAMMB: 512,
+				},
+			})
+			if cErr != nil {
+				errCh <- cErr
+				return
+			}
+			ids <- h.ID
+		}(i)
+	}
+	wg.Wait()
+	close(errCh)
+	close(ids)
+	for cErr := range errCh {
+		t.Fatalf("concurrent CreateVM failed: %v", cErr)
+	}
+	seenIDs := make(map[string]bool)
+	for id := range ids {
+		if seenIDs[id] {
+			t.Fatalf("duplicate VMID allocated concurrently: %s", id)
+		}
+		seenIDs[id] = true
+	}
+	if len(seenIDs) != 5 {
+		t.Fatalf("expected 5 distinct VMIDs, got %d", len(seenIDs))
+	}
+
+	// 2. Bridge reload UPID failure rolls back created bridge.
+	fake.mu.Lock()
+	fake.createVMDelay = 0
+	fake.failTaskExitStatus = "TASK ERROR: ifreload failed"
+	fake.mu.Unlock()
+
+	if err := adapter.CreateNetwork(ctx, "rb", domain.Network{Name: "badbr", CIDR: "10.60.0.0/24"}); err == nil {
+		t.Fatal("expected bridge reload UPID failure")
+	}
+	fake.mu.Lock()
+	brCount := len(fake.bridges)
+	fake.mu.Unlock()
+	if brCount != 0 {
+		t.Fatalf("expected bridge to be rolled back on reload UPID failure, got %d bridges", brCount)
+	}
+
+	// 3. Cluster SDN task UPID owned by another node ("pve-cluster-2") polls that node, and rolls back on failure.
+	sdnAdapter, err := NewProxmoxAdapter(ProxmoxConfig{
+		Endpoint:         srv.URL,
+		Node:             "pve1",
+		TokenID:          "root@pam!tok",
+		TokenSecret:      "sec",
+		SDNZone:          "z1",
+		CACertPEM:        caPEM,
+		TaskPollInterval: 2 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewProxmoxAdapter(sdn): %v", err)
+	}
+	defer func() { _ = sdnAdapter.Close() }()
+
+	fake.mu.Lock()
+	fake.taskNodeOverride = "pve-cluster-2"
+	fake.failTaskExitStatus = "TASK ERROR: sdn apply failed"
+	fake.polledTaskNodes = nil
+	fake.mu.Unlock()
+
+	if err := sdnAdapter.CreateNetwork(ctx, "rb", domain.Network{Name: "badsdn", CIDR: "10.61.0.0/24"}); err == nil {
+		t.Fatal("expected SDN reload UPID failure")
+	}
+	fake.mu.Lock()
+	vnetCount := len(fake.vnets)
+	polledNodes := append([]string(nil), fake.polledTaskNodes...)
+	fake.mu.Unlock()
+	if vnetCount != 0 {
+		t.Fatalf("expected SDN vnet to be rolled back on reload failure, got %d vnets", vnetCount)
+	}
+	foundOtherNode := false
+	for _, n := range polledNodes {
+		if n == "pve-cluster-2" {
+			foundOtherNode = true
+			break
+		}
+	}
+	if !foundOtherNode {
+		t.Fatalf("expected waitUPID to poll UPID owning node pve-cluster-2, polled: %v", polledNodes)
 	}
 }

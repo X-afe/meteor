@@ -43,8 +43,10 @@ type ProviderConfig struct {
 // NewHypervisor constructs a HypervisorPort implementation from ProviderConfig.
 // Supported provider types are "libvirt", "proxmox", "vmware", and "opentofu" (alias "terraform").
 func NewHypervisor(ctx context.Context, cfg ProviderConfig) (ports.HypervisorPort, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 	}
 
 	provider := strings.ToLower(strings.TrimSpace(cfg.Type))
