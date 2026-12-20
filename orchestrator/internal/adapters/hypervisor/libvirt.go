@@ -323,6 +323,15 @@ func (a *LibvirtAdapter) CreateNetwork(ctx context.Context, rangeID string, net 
 		vlanConfigured = true
 	}
 
+	egressDeny := net.Egress == "" || strings.EqualFold(strings.TrimSpace(net.Egress), "deny")
+	if egressDeny && a.nwfilterClient == nil {
+		if vlanConfigured {
+			_ = a.linkManager.TeardownBridgeVLAN(ctx, bridgeName, vethHost, net.VLANID)
+		}
+		rollbackNetwork()
+		return fmt.Errorf("hypervisor: nwfilter enforcement required for default-deny network %q but nwfilter client is not configured", net.Name)
+	}
+
 	if a.nwfilterClient != nil {
 		a.mu.Lock()
 		allowPorts := append([]int(nil), a.hostAllowPorts...)
@@ -925,13 +934,13 @@ func (a *LibvirtAdapter) SnapshotRevert(ctx context.Context, vmID string, name s
 		}
 	}
 
-	if err := a.domClient.DomainSnapshotDelete(snap, libvirt.DomainSnapshotDeleteMetadataOnly); err != nil {
-		return fmt.Errorf("hypervisor: delete external snapshot metadata %q for %q: %w", name, dom.Name, err)
-	}
-
 	redefined, err := a.domClient.DomainDefineXML(embeddedDomainXML)
 	if err != nil {
 		return fmt.Errorf("hypervisor: redefine domain %q from snapshot %q: %w", dom.Name, name, err)
+	}
+
+	if err := a.domClient.DomainSnapshotDelete(snap, libvirt.DomainSnapshotDeleteMetadataOnly); err != nil {
+		return fmt.Errorf("hypervisor: delete external snapshot metadata %q for %q: %w", name, dom.Name, err)
 	}
 
 	for _, overlayPath := range overlayPaths {

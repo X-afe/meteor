@@ -43,8 +43,8 @@ func TestLinuxLinkManagerConfigureAndTeardownBridgeVLAN(t *testing.T) {
 	}
 
 	wantConfigure := []string{
-		"ip link set dev mbr-12345678 type bridge vlan_filtering 1",
-		"bridge vlan add vid 10 dev mbr-12345678 self",
+		"ip link set dev mbr-12345678 type bridge vlan_filtering 1 vlan_default_pvid 10",
+		"bridge vlan add vid 10 dev mbr-12345678 self pvid untagged",
 		"ip link add mv-12345678a type veth peer name mv-12345678b",
 		"ip link set dev mv-12345678a master mbr-12345678",
 		"bridge vlan add vid 10 dev mv-12345678a pvid untagged",

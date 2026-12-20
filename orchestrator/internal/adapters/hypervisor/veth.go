@@ -66,10 +66,10 @@ func (m *LinuxLinkManager) ConfigureBridgeVLAN(ctx context.Context, bridgeName, 
 
 	vid := strconv.Itoa(vlanID)
 
-	if err := m.exec(ctx, "ip", "link", "set", "dev", bridgeName, "type", "bridge", "vlan_filtering", "1"); err != nil {
-		return fmt.Errorf("hypervisor: enable vlan_filtering on bridge %q: %w", bridgeName, err)
+	if err := m.exec(ctx, "ip", "link", "set", "dev", bridgeName, "type", "bridge", "vlan_filtering", "1", "vlan_default_pvid", vid); err != nil {
+		return fmt.Errorf("hypervisor: enable vlan_filtering (pvid %d) on bridge %q: %w", vlanID, bridgeName, err)
 	}
-	if err := m.exec(ctx, "bridge", "vlan", "add", "vid", vid, "dev", bridgeName, "self"); err != nil {
+	if err := m.exec(ctx, "bridge", "vlan", "add", "vid", vid, "dev", bridgeName, "self", "pvid", "untagged"); err != nil {
 		return fmt.Errorf("hypervisor: tag bridge %q with VLAN %d: %w", bridgeName, vlanID, err)
 	}
 

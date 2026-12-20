@@ -305,6 +305,7 @@ func BuildWindowsUnattendISOWithOptions(outPath string, node domain.Node, networ
 
 	return writeISOFiles(outPath, "OEMDRV", map[string]string{
 		"autounattend.xml": unattendXML,
+		"unattend.xml":     unattendXML,
 	})
 }
 

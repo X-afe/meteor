@@ -37,6 +37,8 @@ type fakeLibvirtClient struct {
 	snapshotFlags    map[string]uint32
 	deletedSnaps     []string
 	deletedSnapFlags []libvirt.DomainSnapshotDeleteFlags
+	revertOps        []string
+	defineErr        error
 	revertErr        error
 	revertedSnaps    []string
 	nextDomID        int32
@@ -223,6 +225,10 @@ func (f *fakeLibvirtClient) DomainGetXMLDesc(dom libvirt.Domain, _ libvirt.Domai
 }
 
 func (f *fakeLibvirtClient) DomainDefineXML(xmlDesc string) (libvirt.Domain, error) {
+	f.revertOps = append(f.revertOps, "define")
+	if f.defineErr != nil {
+		return libvirt.Domain{}, f.defineErr
+	}
 	name := extractXMLTag(xmlDesc, "name")
 	var uuid libvirt.UUID
 	copy(uuid[:], fmt.Sprintf("%-16s", name))
@@ -334,6 +340,7 @@ func (f *fakeLibvirtClient) DomainSnapshotGetXMLDesc(snap libvirt.DomainSnapshot
 }
 
 func (f *fakeLibvirtClient) DomainSnapshotDelete(snap libvirt.DomainSnapshot, flags libvirt.DomainSnapshotDeleteFlags) error {
+	f.revertOps = append(f.revertOps, "snapshot-delete")
 	f.deletedSnaps = append(f.deletedSnaps, snap.Name)
 	f.deletedSnapFlags = append(f.deletedSnapFlags, flags)
 	delete(f.snapshots[snap.Dom.Name], snap.Name)
@@ -821,8 +828,12 @@ func TestSnapshotCreateAndRevertBIOSAndUEFI(t *testing.T) {
 		Message: "Operation not supported: revert to external snapshot is not supported",
 	}
 
+	fake.revertOps = nil
 	if err := hv.SnapshotRevert(ctx, winHandle.ID, "clean-win"); err != nil {
 		t.Fatalf("UEFI external SnapshotRevert fallback failed: %v", err)
+	}
+	if len(fake.revertOps) != 2 || fake.revertOps[0] != "define" || fake.revertOps[1] != "snapshot-delete" {
+		t.Fatalf("expected DomainDefineXML before DomainSnapshotDelete during external revert, got order: %v", fake.revertOps)
 	}
 	if len(fake.deletedSnaps) != 1 || fake.deletedSnaps[0] != "clean-win" || fake.deletedSnapFlags[0] != libvirt.DomainSnapshotDeleteMetadataOnly {
 		t.Fatalf("expected metadata-only delete of clean-win, got snaps=%v flags=%v", fake.deletedSnaps, fake.deletedSnapFlags)
@@ -835,6 +846,29 @@ func TestSnapshotCreateAndRevertBIOSAndUEFI(t *testing.T) {
 	}
 	if !strings.Contains(fake.domXMLs[winHandle.Name], winOverlay) {
 		t.Fatalf("expected redefined domain XML to point back to pre-snapshot disk %q", winOverlay)
+	}
+
+	// Verify failure safety: if DomainDefineXML fails, snapshot metadata and overlay file are preserved.
+	if err := hv.SnapshotCreate(ctx, winHandle.ID, "safe-snap"); err != nil {
+		t.Fatalf("UEFI SnapshotCreate(safe-snap) failed: %v", err)
+	}
+	safeExtPath := filepath.Join(tmpDir, "win01.snap-safe-snap.qcow2")
+	if err := os.WriteFile(safeExtPath, []byte("delta-safe"), 0o600); err != nil {
+		t.Fatalf("write safe external overlay: %v", err)
+	}
+	fake.defineErr = errors.New("simulated DomainDefineXML failure")
+	fake.deletedSnaps = nil
+	if err := hv.SnapshotRevert(ctx, winHandle.ID, "safe-snap"); err == nil || !strings.Contains(err.Error(), "simulated DomainDefineXML failure") {
+		t.Fatalf("expected DomainDefineXML error on revert, got %v", err)
+	}
+	if len(fake.deletedSnaps) != 0 {
+		t.Fatalf("snapshot metadata must not be deleted when DomainDefineXML fails, deleted=%v", fake.deletedSnaps)
+	}
+	if _, ok := fake.snapshots[winHandle.Name]["safe-snap"]; !ok {
+		t.Fatalf("expected safe-snap metadata preserved after DomainDefineXML failure")
+	}
+	if _, statErr := os.Stat(safeExtPath); statErr != nil {
+		t.Fatalf("expected external overlay %q preserved after DomainDefineXML failure: %v", safeExtPath, statErr)
 	}
 }
 
@@ -908,6 +942,22 @@ func TestCreateVMFailsClosedWhenEnforceNWFilterWithoutClient(t *testing.T) {
 	})
 	if err == nil || !strings.Contains(err.Error(), "nwfilter client is not configured") {
 		t.Fatalf("expected explicit nwfilter enforcement error, got %v", err)
+	}
+
+	// CreateNetwork must also fail closed for egress=deny networks when nwfilterClient is nil,
+	// rolling back both the VLAN/vEth links and the libvirt network.
+	lm := &fakeLinkManager{}
+	hv.SetLinkManager(lm)
+	denyNet := domain.Network{Name: "isolated-vlan20", CIDR: "192.168.20.0/24", VLANID: 20, Egress: "deny"}
+	err = hv.CreateNetwork(context.Background(), "lab1", denyNet)
+	if err == nil || !strings.Contains(err.Error(), "nwfilter client is not configured") {
+		t.Fatalf("expected CreateNetwork fail-closed nwfilter error for egress=deny, got %v", err)
+	}
+	if _, exists := fake.networks["meteor-lab1-isolated-vlan20"]; exists {
+		t.Fatalf("expected libvirt network rolled back when nwfilter client is missing")
+	}
+	if len(lm.torndown) != 1 {
+		t.Fatalf("expected VLAN/vEth rolled back when nwfilter client is missing, got torndown=%v", lm.torndown)
 	}
 }
 

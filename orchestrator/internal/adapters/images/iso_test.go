@@ -139,6 +139,9 @@ func TestBuildWindowsUnattendISO(t *testing.T) {
 	}
 
 	xml := files["autounattend.xml"]
+	if files["unattend.xml"] != xml {
+		t.Fatalf("expected unattend.xml on OEMDRV ISO to match autounattend.xml for post-sysprep OOBE")
+	}
 	if !strings.Contains(xml, "2k22\\amd64") {
 		t.Fatalf("expected Windows Server 2022 VirtIO driver path in autounattend.xml: %s", xml)
 	}
