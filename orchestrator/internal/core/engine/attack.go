@@ -5,6 +5,9 @@ package engine
 import (
 	"context"
 	"fmt"
+	"io"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -13,6 +16,8 @@ import (
 	"github.com/X-afe/meteor/orchestrator/internal/core/domain"
 	"github.com/X-afe/meteor/orchestrator/internal/core/ports"
 )
+
+const maxARTYAMLFileBytes = 1 << 20 // 1 MiB
 
 // AttackStepOutcome captures the completion status of a scenario step.
 type AttackStepOutcome struct {
@@ -24,16 +29,33 @@ type AttackStepOutcome struct {
 	CommandHash  string
 }
 
+// QueuedTaskInfo describes a dispatched scenario task awaiting execution on an agent.
+type QueuedTaskInfo struct {
+	TaskID           string
+	StepID           string
+	AgentID          string
+	TargetHost       string
+	MitreTechniqueID string
+	Priority         int
+}
+
 // ImageOSResolver resolves a node's image identifier to its guest OS ("linux" or "windows").
 // Returning an empty string falls back to image-name heuristics.
 type ImageOSResolver func(imageName string) string
 
-// AttackEngine schedules scenario steps in dependency order over AgentC2Port and records MTTD entries.
+// AttackEngine schedules scenario steps in dependency waves over AgentC2Port and records MTTD entries.
 type AttackEngine struct {
 	c2                 ports.AgentC2Port
 	state              ports.StatePort
 	externalHeartbeats bool
 	osResolver         ImageOSResolver
+	scenarioDir        string
+
+	mu              sync.RWMutex
+	queued          []QueuedTaskInfo
+	dispatchedIDs   []string
+	dispatchedSet   map[string]bool
+	onTaskQueuedFns func(QueuedTaskInfo)
 }
 
 // NewAttackEngine constructs an AttackEngine backed by AgentC2Port and StatePort.
@@ -47,6 +69,102 @@ func NewAttackEngine(c2 ports.AgentC2Port, state ports.StatePort) *AttackEngine 
 // SetImageOSResolver attaches an optional image-to-OS resolver (for example backed by images.Store).
 func (e *AttackEngine) SetImageOSResolver(fn ImageOSResolver) {
 	e.osResolver = fn
+}
+
+// SetScenarioDir sets the base directory used to safely resolve relative external ART YAML paths.
+func (e *AttackEngine) SetScenarioDir(dir string) {
+	e.scenarioDir = strings.TrimSpace(dir)
+}
+
+// SetOnTaskQueued registers an optional callback invoked whenever a step is dispatched to an agent queue.
+func (e *AttackEngine) SetOnTaskQueued(fn func(QueuedTaskInfo)) {
+	e.mu.Lock()
+	e.onTaskQueuedFns = fn
+	e.mu.Unlock()
+}
+
+// QueuedTasks returns a snapshot of tasks currently dispatched to agent queues and not yet started.
+func (e *AttackEngine) QueuedTasks() []QueuedTaskInfo {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	out := make([]QueuedTaskInfo, len(e.queued))
+	copy(out, e.queued)
+	return out
+}
+
+// DispatchedTaskIDs returns the task IDs dispatched during the latest RunScenario invocation.
+func (e *AttackEngine) DispatchedTaskIDs() []string {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	out := make([]string, len(e.dispatchedIDs))
+	copy(out, e.dispatchedIDs)
+	return out
+}
+
+// HasDispatchedTaskID reports whether taskID was dispatched during the current RunScenario run.
+func (e *AttackEngine) HasDispatchedTaskID(taskID string) bool {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.dispatchedSet[taskID]
+}
+
+func (e *AttackEngine) resetRunTracking() {
+	e.mu.Lock()
+	e.queued = nil
+	e.dispatchedIDs = nil
+	e.dispatchedSet = make(map[string]bool)
+	e.mu.Unlock()
+}
+
+func (e *AttackEngine) registerDispatchedTask(taskID string) {
+	e.mu.Lock()
+	if e.dispatchedSet == nil {
+		e.dispatchedSet = make(map[string]bool)
+	}
+	if !e.dispatchedSet[taskID] {
+		e.dispatchedSet[taskID] = true
+		e.dispatchedIDs = append(e.dispatchedIDs, taskID)
+	}
+	e.mu.Unlock()
+}
+
+func (e *AttackEngine) unregisterDispatchedTask(taskID string) {
+	e.mu.Lock()
+	delete(e.dispatchedSet, taskID)
+	for i, id := range e.dispatchedIDs {
+		if id == taskID {
+			e.dispatchedIDs = append(e.dispatchedIDs[:i], e.dispatchedIDs[i+1:]...)
+			break
+		}
+	}
+	e.mu.Unlock()
+}
+
+func (e *AttackEngine) addQueuedTask(info QueuedTaskInfo) {
+	e.mu.Lock()
+	e.queued = append(e.queued, info)
+	cb := e.onTaskQueuedFns
+	e.mu.Unlock()
+	if cb != nil {
+		cb(info)
+	}
+}
+
+func (e *AttackEngine) removeQueuedTask(taskID string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for i, q := range e.queued {
+		if q.TaskID == taskID {
+			e.queued = append(e.queued[:i], e.queued[i+1:]...)
+			return
+		}
+	}
+}
+
+func (e *AttackEngine) clearQueuedTasks() {
+	e.mu.Lock()
+	e.queued = nil
+	e.mu.Unlock()
 }
 
 // SetExternalHeartbeatRecorder configures whether an outer session (such as `meteor load`)
@@ -100,8 +218,8 @@ func StartHeartbeatRecorder(ctx context.Context, c2 ports.AgentC2Port, state por
 	}
 }
 
-// RunScenario resolves scenario selectors against topo, executes steps respecting depends_on
-// and delay_sec, and records initial MTTD records when tasks start.
+// RunScenario resolves scenario selectors against topo, executes independent DAG waves concurrently
+// while honoring depends_on and delay_sec, and records initial MTTD records when tasks start.
 func (e *AttackEngine) RunScenario(
 	ctx context.Context,
 	rangeID string,
@@ -117,10 +235,12 @@ func (e *AttackEngine) RunScenario(
 		return nil, err
 	}
 
-	ordered, err := topoSortSteps(scenario.Steps)
-	if err != nil {
+	if _, err := topoSortSteps(scenario.Steps); err != nil {
 		return nil, err
 	}
+
+	e.resetRunTracking()
+	defer e.clearQueuedTasks()
 
 	if !e.externalHeartbeats {
 		stopHB := StartHeartbeatRecorder(ctx, e.c2, e.state, rangeID)
@@ -130,32 +250,64 @@ func (e *AttackEngine) RunScenario(
 	events, cancelSub := e.c2.SubscribeEvents(ctx)
 	defer cancelSub()
 
-	waitedAgents := make(map[string]bool)
-	outcomes := make([]AttackStepOutcome, 0, len(ordered))
-	for _, step := range ordered {
-		if step.DelaySec > 0 {
-			timer := time.NewTimer(time.Duration(step.DelaySec) * time.Second)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return outcomes, ctx.Err()
-			case <-timer.C:
-			}
+	byID := make(map[string]domain.ScenarioStep, len(scenario.Steps))
+	inDegree := make(map[string]int, len(scenario.Steps))
+	dependents := make(map[string][]string, len(scenario.Steps))
+	for _, step := range scenario.Steps {
+		byID[step.ID] = step
+		inDegree[step.ID] = len(step.DependsOn)
+		for _, dep := range step.DependsOn {
+			dependents[dep] = append(dependents[dep], step.ID)
 		}
+	}
 
+	type inFlightStep struct {
+		step       domain.ScenarioStep
+		agentID    string
+		targetHost string
+		outcome    AttackStepOutcome
+	}
+	type delayedStep struct {
+		step    domain.ScenarioStep
+		readyAt time.Time
+	}
+
+	waitedAgents := make(map[string]bool)
+	inFlight := make(map[string]*inFlightStep, len(scenario.Steps))
+	var pendingDelayed []delayedStep
+	outcomes := make([]AttackStepOutcome, 0, len(scenario.Steps))
+
+	dispatchStep := func(step domain.ScenarioStep) error {
 		execAgentID := resolveStepExecutorAgent(step, scenario.Selectors, topo, defaultExecAgentID, e.osResolver)
 		if !waitedAgents[execAgentID] {
 			if _, err := e.c2.WaitForAgent(ctx, execAgentID); err != nil {
-				return outcomes, fmt.Errorf("engine: wait for executor agent %q: %w", execAgentID, err)
+				return fmt.Errorf("engine: wait for executor agent %q: %w", execAgentID, err)
 			}
 			waitedAgents[execAgentID] = true
 		}
 
+		rawPayload, err := loadStepPayload(step.Command, e.scenarioDir)
+		if err != nil {
+			return fmt.Errorf("engine: step %q: %w", step.ID, err)
+		}
+
 		targetHost := resolveTargetHost(step.TargetRef, scenario.Selectors, topo, e.osResolver)
-		renderedCmd := renderStepCommand(step.Command, step.TargetRef, targetHost, scenario.Selectors, topo, e.osResolver)
+		renderedCmd := renderStepCommand(rawPayload, step.TargetRef, targetHost, scenario.Selectors, topo, e.osResolver)
 		taskID := fmt.Sprintf("%s-%s-%d", rangeID, step.ID, time.Now().UnixNano())
 
-		err := e.c2.DispatchTask(ctx, execAgentID, ports.TaskDispatch{
+		inFlight[taskID] = &inFlightStep{
+			step:       step,
+			agentID:    execAgentID,
+			targetHost: targetHost,
+			outcome: AttackStepOutcome{
+				StepID:  step.ID,
+				TaskID:  taskID,
+				AgentID: execAgentID,
+			},
+		}
+
+		e.registerDispatchedTask(taskID)
+		if err := e.c2.DispatchTask(ctx, execAgentID, ports.TaskDispatch{
 			TaskID:           taskID,
 			MitreTechniqueID: step.TechniqueID,
 			ArtTest:          step.ArtTest,
@@ -164,89 +316,251 @@ func (e *AttackEngine) RunScenario(
 			Payload:          renderedCmd,
 			TimeoutSec:       step.TimeoutSec,
 			Priority:         step.Priority,
+		}); err != nil {
+			delete(inFlight, taskID)
+			e.unregisterDispatchedTask(taskID)
+			return fmt.Errorf("engine: dispatch step %q: %w", step.ID, err)
+		}
+
+		e.addQueuedTask(QueuedTaskInfo{
+			TaskID:           taskID,
+			StepID:           step.ID,
+			AgentID:          execAgentID,
+			TargetHost:       targetHost,
+			MitreTechniqueID: step.TechniqueID,
+			Priority:         step.Priority,
 		})
-		if err != nil {
-			return outcomes, fmt.Errorf("engine: dispatch step %q: %w", step.ID, err)
-		}
-
-		outcome, err := e.awaitTaskCompletion(ctx, events, rangeID, step, taskID, execAgentID, targetHost)
-		if err != nil {
-			return outcomes, err
-		}
-		outcomes = append(outcomes, outcome)
-		if outcome.ExitCode != 0 {
-			return outcomes, fmt.Errorf("engine: step %q failed (exit=%d): %s", step.ID, outcome.ExitCode, outcome.ErrorMessage)
-		}
+		return nil
 	}
 
-	return outcomes, nil
-}
-
-func (e *AttackEngine) awaitTaskCompletion(
-	ctx context.Context,
-	events <-chan ports.AgentEvent,
-	rangeID string,
-	step domain.ScenarioStep,
-	taskID string,
-	agentID string,
-	targetHost string,
-) (AttackStepOutcome, error) {
-	outcome := AttackStepOutcome{
-		StepID:  step.ID,
-		TaskID:  taskID,
-		AgentID: agentID,
+	scheduleReady := func(steps []domain.ScenarioStep) error {
+		now := time.Now()
+		for _, step := range steps {
+			if step.DelaySec > 0 {
+				pendingDelayed = append(pendingDelayed, delayedStep{
+					step:    step,
+					readyAt: now.Add(time.Duration(step.DelaySec) * time.Second),
+				})
+				continue
+			}
+			if err := dispatchStep(step); err != nil {
+				return err
+			}
+		}
+		return nil
 	}
 
-	for {
+	var initialWave []domain.ScenarioStep
+	for _, step := range scenario.Steps {
+		if inDegree[step.ID] == 0 {
+			initialWave = append(initialWave, step)
+		}
+	}
+	if err := scheduleReady(initialWave); err != nil {
+		return outcomes, err
+	}
+
+	for len(inFlight) > 0 || len(pendingDelayed) > 0 {
+		var delayTimer *time.Timer
+		var delayCh <-chan time.Time
+		if len(pendingDelayed) > 0 {
+			earliest := pendingDelayed[0].readyAt
+			for _, d := range pendingDelayed[1:] {
+				if d.readyAt.Before(earliest) {
+					earliest = d.readyAt
+				}
+			}
+			waitDur := time.Until(earliest)
+			if waitDur < 0 {
+				waitDur = 0
+			}
+			delayTimer = time.NewTimer(waitDur)
+			delayCh = delayTimer.C
+		}
+
+		stopTimer := func() {
+			if delayTimer != nil {
+				delayTimer.Stop()
+			}
+		}
+
 		select {
 		case <-ctx.Done():
-			return outcome, ctx.Err()
-		case evt, ok := <-events:
-			if !ok {
-				return outcome, fmt.Errorf("engine: C2 event stream closed while running step %q", step.ID)
+			stopTimer()
+			return outcomes, ctx.Err()
+
+		case <-delayCh:
+			stopTimer()
+			now := time.Now()
+			var due []domain.ScenarioStep
+			remaining := pendingDelayed[:0]
+			for _, d := range pendingDelayed {
+				if !d.readyAt.After(now) {
+					due = append(due, d.step)
+				} else {
+					remaining = append(remaining, d)
+				}
 			}
-			if evt.TaskID != taskID {
+			pendingDelayed = remaining
+			for _, step := range due {
+				if err := dispatchStep(step); err != nil {
+					return outcomes, err
+				}
+			}
+
+		case evt, ok := <-events:
+			stopTimer()
+			if !ok {
+				return outcomes, fmt.Errorf("engine: C2 event stream closed with %d in-flight step(s)", len(inFlight))
+			}
+			entry, exists := inFlight[evt.TaskID]
+			if !exists {
 				continue
 			}
 
 			switch evt.Kind {
 			case ports.EventTaskStarted:
-				outcome.CommandHash = evt.ProcessCmdHash
+				e.removeQueuedTask(evt.TaskID)
+				entry.outcome.CommandHash = evt.ProcessCmdHash
 				started := evt.StartedAt
 				if started.IsZero() {
 					started = time.Now().UTC()
 				}
 				host := evt.TargetHost
 				if host == "" {
-					host = targetHost
+					host = entry.targetHost
 				}
 				rec := domain.MTTDRecord{
 					RangeID:          rangeID,
-					TaskID:           taskID,
+					TaskID:           evt.TaskID,
 					TargetHost:       host,
-					MitreTechniqueID: step.TechniqueID,
+					MitreTechniqueID: entry.step.TechniqueID,
 					CommandHash:      evt.ProcessCmdHash,
 					StartedAt:        started,
 				}
 				if err := e.state.RecordMTTD(ctx, rec); err != nil {
-					return outcome, fmt.Errorf("engine: record MTTD start for step %q: %w", step.ID, err)
+					return outcomes, fmt.Errorf("engine: record MTTD start for step %q: %w", entry.step.ID, err)
 				}
+
 			case ports.EventTaskLog:
 				_ = e.state.RecordExecutionLog(ctx, domain.ExecutionLog{
 					RangeID:   rangeID,
-					TaskID:    taskID,
-					AgentID:   agentID,
+					TaskID:    evt.TaskID,
+					AgentID:   entry.agentID,
 					Stream:    evt.Stream,
 					Chunk:     evt.Chunk,
 					Timestamp: time.Now().UTC(),
 				})
+
 			case ports.EventTaskCompleted:
-				outcome.ExitCode = evt.ExitCode
-				outcome.ErrorMessage = evt.ErrorMessage
-				return outcome, nil
+				e.removeQueuedTask(evt.TaskID)
+				delete(inFlight, evt.TaskID)
+				entry.outcome.ExitCode = evt.ExitCode
+				entry.outcome.ErrorMessage = evt.ErrorMessage
+				outcomes = append(outcomes, entry.outcome)
+				if entry.outcome.ExitCode != 0 {
+					return outcomes, fmt.Errorf("engine: step %q failed (exit=%d): %s", entry.step.ID, entry.outcome.ExitCode, entry.outcome.ErrorMessage)
+				}
+
+				var nextReady []domain.ScenarioStep
+				for _, depID := range dependents[entry.step.ID] {
+					inDegree[depID]--
+					if inDegree[depID] == 0 {
+						nextReady = append(nextReady, byID[depID])
+					}
+				}
+				if err := scheduleReady(nextReady); err != nil {
+					return outcomes, err
+				}
 			}
 		}
 	}
+
+	return outcomes, nil
+}
+
+func isARTYAMLFilePath(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.ContainsAny(trimmed, "\r\n \t;|&$><`") {
+		return false
+	}
+	lower := strings.ToLower(trimmed)
+	return strings.HasSuffix(lower, ".yaml") || strings.HasSuffix(lower, ".yml")
+}
+
+func loadStepPayload(command, scenarioDir string) (string, error) {
+	trimmed := strings.TrimSpace(command)
+	if !isARTYAMLFilePath(trimmed) {
+		return command, nil
+	}
+	if strings.ContainsRune(trimmed, '\x00') {
+		return "", fmt.Errorf("invalid ART YAML path containing null byte")
+	}
+
+	baseDir := strings.TrimSpace(scenarioDir)
+	if baseDir == "" {
+		cwd, err := os.Getwd()
+		if err != nil {
+			return "", fmt.Errorf("resolve working directory for ART YAML path %q: %w", trimmed, err)
+		}
+		baseDir = cwd
+	}
+	absBase, err := filepath.Abs(baseDir)
+	if err != nil {
+		return "", fmt.Errorf("resolve scenario directory %q: %w", baseDir, err)
+	}
+	absBase = filepath.Clean(absBase)
+
+	var absCand string
+	if filepath.IsAbs(trimmed) {
+		absCand = filepath.Clean(trimmed)
+	} else {
+		absCand = filepath.Clean(filepath.Join(absBase, trimmed))
+	}
+
+	rel, err := filepath.Rel(absBase, absCand)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("refusing ART YAML path %q escaping scenario directory", trimmed)
+	}
+
+	realBase, err := filepath.EvalSymlinks(absBase)
+	if err != nil {
+		return "", fmt.Errorf("resolve real scenario directory %q: %w", absBase, err)
+	}
+	realCand, err := filepath.EvalSymlinks(absCand)
+	if err != nil {
+		return "", fmt.Errorf("load ART YAML file %q: %w", trimmed, err)
+	}
+	realRel, err := filepath.Rel(realBase, realCand)
+	if err != nil || realRel == ".." || strings.HasPrefix(realRel, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("refusing ART YAML symlink %q escaping scenario directory", trimmed)
+	}
+
+	info, err := os.Stat(realCand)
+	if err != nil {
+		return "", fmt.Errorf("load ART YAML file %q: %w", trimmed, err)
+	}
+	if info.IsDir() {
+		return "", fmt.Errorf("ART YAML path %q is a directory", trimmed)
+	}
+	if info.Size() > maxARTYAMLFileBytes {
+		return "", fmt.Errorf("ART YAML file %q exceeds %d byte limit", trimmed, maxARTYAMLFileBytes)
+	}
+
+	f, err := os.Open(realCand)
+	if err != nil {
+		return "", fmt.Errorf("open ART YAML file %q: %w", trimmed, err)
+	}
+	defer func() { _ = f.Close() }()
+
+	data, err := io.ReadAll(io.LimitReader(f, maxARTYAMLFileBytes+1))
+	if err != nil {
+		return "", fmt.Errorf("read ART YAML file %q: %w", trimmed, err)
+	}
+	if len(data) > maxARTYAMLFileBytes {
+		return "", fmt.Errorf("ART YAML file %q exceeds %d byte limit", trimmed, maxARTYAMLFileBytes)
+	}
+	return string(data), nil
 }
 
 func resolveStepExecutorAgent(
@@ -459,7 +773,12 @@ func topoSortSteps(steps []domain.ScenarioStep) ([]domain.ScenarioStep, error) {
 		byID[step.ID] = step
 		inDegree[step.ID] = len(step.DependsOn)
 		orderIndex[step.ID] = i
+	}
+	for _, step := range steps {
 		for _, dep := range step.DependsOn {
+			if _, ok := byID[dep]; !ok {
+				return nil, fmt.Errorf("engine: step %q depends on unknown step %q", step.ID, dep)
+			}
 			dependents[dep] = append(dependents[dep], step.ID)
 		}
 	}

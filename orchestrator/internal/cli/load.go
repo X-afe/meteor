@@ -216,10 +216,24 @@ func newLoadCmd(v *viper.Viper) *cobra.Command {
 				boundWH = res.addr
 			}
 
+			imgStore := images.NewStore(expandHome(v.GetString("home-dir")))
+			osResolver := func(imageName string) string {
+				if golden, resErr := imgStore.Resolve(imageName); resErr == nil {
+					return golden.OS
+				}
+				return ""
+			}
+
+			atk := engine.NewAttackEngine(c2Srv, store)
+			atk.SetExternalHeartbeatRecorder(true)
+			atk.SetImageOSResolver(osResolver)
+			atk.SetScenarioDir(filepath.Dir(path))
+
 			corrAlerts, cancelCorrAlerts := whListener.SubscribeAlerts(runCtx)
 			defer cancelCorrAlerts()
 
 			correlator := engine.NewMTTDCorrelator(store, rs.Topology, sc.Expectations)
+			correlator.SetTaskFilter(atk.HasDispatchedTaskID)
 			corrErrCh := make(chan error, 1)
 			go func() {
 				corrErrCh <- correlator.Run(runCtx, rangeID, corrAlerts, func(rec domain.MTTDRecord) {
@@ -233,19 +247,8 @@ func newLoadCmd(v *viper.Viper) *cobra.Command {
 				boundC2, provider, boundWH, useWebhookTLS, rangeID,
 			)
 
-			imgStore := images.NewStore(expandHome(v.GetString("home-dir")))
-			osResolver := func(imageName string) string {
-				if golden, resErr := imgStore.Resolve(imageName); resErr == nil {
-					return golden.OS
-				}
-				return ""
-			}
-
 			atkResCh := make(chan loadAttackResult, 1)
 			go func() {
-				atk := engine.NewAttackEngine(c2Srv, store)
-				atk.SetExternalHeartbeatRecorder(true)
-				atk.SetImageOSResolver(osResolver)
 				outcomes, runErr := atk.RunScenario(runCtx, rangeID, rs.Topology, sc)
 				atkResCh <- loadAttackResult{outcomes: outcomes, err: runErr}
 			}()
@@ -269,7 +272,8 @@ func newLoadCmd(v *viper.Viper) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			scorecard := engine.ComputeScorecard(records)
+			scopedRecords := engine.FilterMTTDRecordsByTaskIDs(records, atk.DispatchedTaskIDs())
+			scorecard := engine.ComputeScorecard(scopedRecords)
 			if stepCount == 0 {
 				stepCount = scorecard.TotalSteps
 			}

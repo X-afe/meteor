@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/X-afe/meteor/orchestrator/internal/core/domain"
@@ -28,12 +29,25 @@ type MTTDScorecard struct {
 }
 
 // MTTDCorrelator correlates normalized SIEM alerts against pending attack execution records
-// across up to 4 keys: target_ip, mitre_technique_id, time_window, and command_hash.
+// across up to 4 keys: target_ip, mitre_technique_id, time_window, and command_hash,
+// plus optional ExpectedRuleIDs, ExpectedMitreIDs, and run-scoped task filtering.
 type MTTDCorrelator struct {
-	state     ports.StatePort
-	window    time.Duration
-	matchKeys map[string]bool
-	hostGroup map[string]string
+	state            ports.StatePort
+	window           time.Duration
+	matchKeys        map[string]bool
+	expectedRuleIDs  map[string]bool
+	expectedMitreIDs map[string]bool
+	hostGroup        map[string]string
+
+	mu         sync.RWMutex
+	taskFilter func(taskID string) bool
+}
+
+// SetTaskFilter scopes correlation so only pending records matching allow(rec.TaskID) can be matched.
+func (c *MTTDCorrelator) SetTaskFilter(allow func(taskID string) bool) {
+	c.mu.Lock()
+	c.taskFilter = allow
+	c.mu.Unlock()
 }
 
 // NewMTTDCorrelator builds a Multi-Key MTTD correlator scoped to topo and expectations.
@@ -57,6 +71,20 @@ func NewMTTDCorrelator(state ports.StatePort, topo domain.Topology, exp domain.E
 		}
 	}
 
+	expectedRules := make(map[string]bool, len(exp.ExpectedRuleIDs))
+	for _, r := range exp.ExpectedRuleIDs {
+		if norm := strings.ToLower(strings.TrimSpace(r)); norm != "" {
+			expectedRules[norm] = true
+		}
+	}
+
+	expectedMitre := make(map[string]bool, len(exp.ExpectedMitreIDs))
+	for _, id := range exp.ExpectedMitreIDs {
+		if norm := strings.ToUpper(strings.TrimSpace(id)); norm != "" {
+			expectedMitre[norm] = true
+		}
+	}
+
 	hostGroup := make(map[string]string)
 	for _, node := range topo.Nodes {
 		group := strings.ToLower(strings.TrimSpace(node.ID))
@@ -72,10 +100,12 @@ func NewMTTDCorrelator(state ports.StatePort, topo domain.Topology, exp domain.E
 	}
 
 	return &MTTDCorrelator{
-		state:     state,
-		window:    window,
-		matchKeys: keys,
-		hostGroup: hostGroup,
+		state:            state,
+		window:           window,
+		matchKeys:        keys,
+		expectedRuleIDs:  expectedRules,
+		expectedMitreIDs: expectedMitre,
+		hostGroup:        hostGroup,
 	}
 }
 
@@ -100,8 +130,15 @@ func (c *MTTDCorrelator) CorrelateAlert(
 		alertTS = time.Now().UTC()
 	}
 
+	c.mu.RLock()
+	taskFilter := c.taskFilter
+	c.mu.RUnlock()
+
 	for _, rec := range records {
 		if rec.AlertedAt != nil {
+			continue
+		}
+		if taskFilter != nil && !taskFilter(rec.TaskID) {
 			continue
 		}
 		if !c.matchesRecord(rec, alert, alertTS) {
@@ -150,6 +187,15 @@ func (c *MTTDCorrelator) Run(
 }
 
 func (c *MTTDCorrelator) matchesRecord(rec domain.MTTDRecord, alert domain.AlertEvent, alertTS time.Time) bool {
+	if len(c.expectedRuleIDs) > 0 {
+		gotRule := strings.ToLower(strings.TrimSpace(alert.RuleID))
+		if gotRule == "" || !c.expectedRuleIDs[gotRule] {
+			return false
+		}
+	}
+	if len(c.expectedMitreIDs) > 0 && !matchesAnyExpectedMitre(c.expectedMitreIDs, alert.MitreIDs) {
+		return false
+	}
 	if c.matchKeys["target_ip"] && !c.matchHost(rec.TargetHost, alert) {
 		return false
 	}
@@ -171,6 +217,15 @@ func (c *MTTDCorrelator) matchesRecord(rec domain.MTTDRecord, alert domain.Alert
 		}
 	}
 	return true
+}
+
+func matchesAnyExpectedMitre(expected map[string]bool, gotIDs []string) bool {
+	for _, id := range gotIDs {
+		if norm := strings.ToUpper(strings.TrimSpace(id)); norm != "" && expected[norm] {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *MTTDCorrelator) matchHost(targetHost string, alert domain.AlertEvent) bool {
@@ -239,4 +294,59 @@ func ComputeScorecard(records []domain.MTTDRecord) MTTDScorecard {
 		sc.MeanMTTD = sum / time.Duration(sc.DetectedSteps)
 	}
 	return sc
+}
+
+// FilterMTTDRecordsByTaskIDs returns only records whose TaskID appears in taskIDs.
+func FilterMTTDRecordsByTaskIDs(records []domain.MTTDRecord, taskIDs []string) []domain.MTTDRecord {
+	if len(records) == 0 || len(taskIDs) == 0 {
+		return nil
+	}
+	allowed := make(map[string]struct{}, len(taskIDs))
+	for _, id := range taskIDs {
+		if trimmed := strings.TrimSpace(id); trimmed != "" {
+			allowed[trimmed] = struct{}{}
+		}
+	}
+	if len(allowed) == 0 {
+		return nil
+	}
+	out := make([]domain.MTTDRecord, 0, len(allowed))
+	for _, rec := range records {
+		if _, ok := allowed[rec.TaskID]; ok {
+			out = append(out, rec)
+		}
+	}
+	return out
+}
+
+// ComputeRunScorecard computes an MTTDScorecard scoped strictly to the task IDs executed in one run.
+func ComputeRunScorecard(records []domain.MTTDRecord, taskIDs []string) MTTDScorecard {
+	return ComputeScorecard(FilterMTTDRecordsByTaskIDs(records, taskIDs))
+}
+
+// EvaluateExpectedMitreIDs partitions expectedMitreIDs into techniques detected vs missing across records.
+func EvaluateExpectedMitreIDs(records []domain.MTTDRecord, expectedMitreIDs []string) (matched, missing []string) {
+	detected := make(map[string]bool, len(records))
+	for _, rec := range records {
+		if _, ok := rec.TimeToAlert(); !ok {
+			continue
+		}
+		if norm := strings.ToUpper(strings.TrimSpace(rec.MitreTechniqueID)); norm != "" {
+			detected[norm] = true
+		}
+	}
+	seen := make(map[string]bool, len(expectedMitreIDs))
+	for _, raw := range expectedMitreIDs {
+		norm := strings.ToUpper(strings.TrimSpace(raw))
+		if norm == "" || seen[norm] {
+			continue
+		}
+		seen[norm] = true
+		if detected[norm] {
+			matched = append(matched, norm)
+		} else {
+			missing = append(missing, norm)
+		}
+	}
+	return matched, missing
 }

@@ -4,6 +4,7 @@ package tui
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -17,7 +18,12 @@ import (
 	"github.com/X-afe/meteor/orchestrator/internal/core/ports"
 )
 
-const maxStreamLines = 8
+const (
+	maxStreamLines = 8
+
+	eventTaskQueued        ports.AgentEventKind = "task_queued"
+	eventAgentDisconnected ports.AgentEventKind = "agent_disconnected"
+)
 
 // AgentEventMsg delivers a live C2 AgentEvent into the TUI loop.
 type AgentEventMsg struct {
@@ -76,6 +82,10 @@ type Model struct {
 	mttd              []domain.MTTDRecord
 	alerts            []domain.AlertEvent
 	logs              []string
+	queuedTasks       []string
+	runningTasks      []string
+	taskAgent         map[string]string
+	pausedTasks       map[string]bool
 	latestTaskID      string
 	paused            bool
 	activePane        int
@@ -96,7 +106,7 @@ func NewModel(rangeState ports.RangeState, c2 ports.AgentC2Port, initialMTTD []d
 	}
 	banner := "Read-only SQLite mode (launch via 'meteor load --tui' for live C2 controls) | [tab] switch pane [q]uit"
 	if c2 != nil {
-		banner = "Live C2 mode - [p]ause [r]esume [+]prioritize [i]ping [!]kill switch [tab]pane [q]uit"
+		banner = "Live C2 - [p]ause [r]esume [P/R]task pause/resume [+]prioritize [x]abort task [i]ping [!]kill [tab]pane [q]uit"
 	}
 	return Model{
 		ctx:          context.Background(),
@@ -105,6 +115,8 @@ func NewModel(rangeState ports.RangeState, c2 ports.AgentC2Port, initialMTTD []d
 		subs:         &streamSubs{},
 		agents:       agents,
 		heartbeats:   make(map[string]domain.AgentHeartbeat),
+		taskAgent:    make(map[string]string),
+		pausedTasks:  make(map[string]bool),
 		mttd:         append([]domain.MTTDRecord(nil), initialMTTD...),
 		statusBanner: banner,
 		width:        100,
@@ -213,27 +225,98 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.statusBanner = "Read-only SQLite mode (launch via 'meteor load --tui' for live C2 controls)"
 				return m, nil
 			}
-			m.paused = true
-			m.statusBanner = "Dispatching PAUSE to connected meteor-bot agents"
+			if _, err := m.connectedAgentIDs(""); err == nil {
+				m.paused = true
+				m.statusBanner = "Dispatching PAUSE to connected meteor-bot agents"
+			} else {
+				m.statusBanner = "Control pause error: " + err.Error()
+			}
 			return m, m.dispatchControlCmd(ports.ControlDirective{Action: ports.ControlActionPause})
 		case "r":
 			if m.c2 == nil {
 				m.statusBanner = "Read-only SQLite mode (launch via 'meteor load --tui' for live C2 controls)"
 				return m, nil
 			}
-			m.paused = false
-			m.statusBanner = "Dispatching RESUME to connected meteor-bot agents"
+			if _, err := m.connectedAgentIDs(""); err == nil {
+				m.paused = false
+				m.statusBanner = "Dispatching RESUME to connected meteor-bot agents"
+			} else {
+				m.statusBanner = "Control resume error: " + err.Error()
+			}
 			return m, m.dispatchControlCmd(ports.ControlDirective{Action: ports.ControlActionResume})
+		case "P":
+			if m.c2 == nil {
+				m.statusBanner = "Read-only SQLite mode (launch via 'meteor load --tui' for live C2 controls)"
+				return m, nil
+			}
+			taskID := m.selectTaskForPause()
+			if taskID == "" {
+				m.statusBanner = "No active or queued task available to pause"
+				return m, nil
+			}
+			if _, err := m.connectedAgentIDs(m.taskAgent[taskID]); err == nil {
+				if m.pausedTasks == nil {
+					m.pausedTasks = make(map[string]bool)
+				}
+				m.pausedTasks[taskID] = true
+				m.statusBanner = fmt.Sprintf("Dispatching per-task PAUSE for task %s", taskID)
+			} else {
+				m.statusBanner = "Control pause error: " + err.Error()
+			}
+			return m, m.dispatchControlToAgent(ports.ControlDirective{
+				Action: ports.ControlActionPause,
+				TaskID: taskID,
+			}, m.taskAgent[taskID])
+		case "R":
+			if m.c2 == nil {
+				m.statusBanner = "Read-only SQLite mode (launch via 'meteor load --tui' for live C2 controls)"
+				return m, nil
+			}
+			taskID := m.selectTaskForResume()
+			if taskID == "" {
+				m.statusBanner = "No paused or queued task available to resume"
+				return m, nil
+			}
+			if _, err := m.connectedAgentIDs(m.taskAgent[taskID]); err == nil {
+				delete(m.pausedTasks, taskID)
+				m.statusBanner = fmt.Sprintf("Dispatching per-task RESUME for task %s", taskID)
+			} else {
+				m.statusBanner = "Control resume error: " + err.Error()
+			}
+			return m, m.dispatchControlToAgent(ports.ControlDirective{
+				Action: ports.ControlActionResume,
+				TaskID: taskID,
+			}, m.taskAgent[taskID])
 		case "+":
 			if m.c2 == nil {
 				m.statusBanner = "Read-only SQLite mode (launch via 'meteor load --tui' for live C2 controls)"
 				return m, nil
 			}
-			m.statusBanner = "Dispatching PRIORITIZE to connected meteor-bot agents"
-			return m, m.dispatchControlCmd(ports.ControlDirective{
+			if len(m.queuedTasks) == 0 {
+				m.statusBanner = "No queued tasks available to prioritize"
+				return m, nil
+			}
+			taskID := m.queuedTasks[len(m.queuedTasks)-1]
+			m.statusBanner = fmt.Sprintf("Dispatching PRIORITIZE for queued task %s", taskID)
+			return m, m.dispatchControlToAgent(ports.ControlDirective{
 				Action: ports.ControlActionPrioritize,
-				TaskID: m.latestTaskID,
-			})
+				TaskID: taskID,
+			}, m.taskAgent[taskID])
+		case "x":
+			if m.c2 == nil {
+				m.statusBanner = "Read-only SQLite mode (launch via 'meteor load --tui' for live C2 controls)"
+				return m, nil
+			}
+			taskID := m.selectTaskForAbort()
+			if taskID == "" {
+				m.statusBanner = "No active or queued task available to abort"
+				return m, nil
+			}
+			m.statusBanner = fmt.Sprintf("Dispatching per-task ABORT for task %s", taskID)
+			return m, m.dispatchControlToAgent(ports.ControlDirective{
+				Action: ports.ControlActionAbort,
+				TaskID: taskID,
+			}, m.taskAgent[taskID])
 		case "i":
 			if m.c2 == nil {
 				m.statusBanner = "Read-only SQLite mode (launch via 'meteor load --tui' for live C2 controls)"
@@ -246,8 +329,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.statusBanner = "Read-only SQLite mode (launch via 'meteor load --tui' for live C2 controls)"
 				return m, nil
 			}
-			m.paused = true
-			m.statusBanner = "GLOBAL KILL SWITCH TRIGGERED - aborting all active tasks"
+			if _, err := m.connectedAgentIDs(""); err == nil {
+				m.paused = true
+				m.statusBanner = "GLOBAL KILL SWITCH TRIGGERED - aborting all active tasks"
+			} else {
+				m.statusBanner = "Control abort error: " + err.Error()
+			}
 			return m, m.dispatchControlCmd(ports.ControlDirective{
 				Action:           ports.ControlActionAbort,
 				GlobalKillSwitch: true,
@@ -305,7 +392,15 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
-	case c2SubClosedMsg, alertSubClosedMsg:
+	case c2SubClosedMsg:
+		for id, info := range m.agents {
+			info.Connected = false
+			m.agents[id] = info
+		}
+		m.statusBanner = "C2 event stream closed - agents disconnected"
+		return m, nil
+
+	case alertSubClosedMsg:
 		return m, nil
 
 	case MTTDUpdatedMsg:
@@ -325,10 +420,30 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func (m *Model) handleAgentEvent(evt ports.AgentEvent) {
-	info := m.agents[evt.AgentID]
-	info.AgentID = evt.AgentID
-	info.Connected = true
-	m.agents[evt.AgentID] = info
+	if m.agents == nil {
+		m.agents = make(map[string]ports.AgentInfo)
+	}
+	if m.taskAgent == nil {
+		m.taskAgent = make(map[string]string)
+	}
+
+	if evt.Kind == eventAgentDisconnected {
+		if evt.AgentID != "" {
+			info := m.agents[evt.AgentID]
+			info.AgentID = evt.AgentID
+			info.Connected = false
+			m.agents[evt.AgentID] = info
+			m.appendLog(fmt.Sprintf("[disc:%s] agent disconnected", evt.AgentID))
+		}
+		return
+	}
+
+	if evt.AgentID != "" {
+		info := m.agents[evt.AgentID]
+		info.AgentID = evt.AgentID
+		info.Connected = true
+		m.agents[evt.AgentID] = info
+	}
 
 	switch evt.Kind {
 	case ports.EventHeartbeat:
@@ -346,8 +461,26 @@ func (m *Model) handleAgentEvent(evt ports.AgentEvent) {
 		}
 		m.appendLog(fmt.Sprintf("[hb:%s] cpu=%.1f%% mem=%dMB workers=%d queue=%d",
 			evt.AgentID, evt.CPUPct, evt.MemoryMB, evt.ActiveWorkers, evt.QueueDepth))
+	case eventTaskQueued:
+		if evt.TaskID != "" {
+			if evt.AgentID != "" {
+				m.taskAgent[evt.TaskID] = evt.AgentID
+			}
+			if !containsString(m.runningTasks, evt.TaskID) && !containsString(m.queuedTasks, evt.TaskID) {
+				m.queuedTasks = append(m.queuedTasks, evt.TaskID)
+			}
+		}
+		m.appendLog(fmt.Sprintf("[queue:%s] task=%s mitre=%s target=%s",
+			evt.AgentID, evt.TaskID, evt.MitreTechniqueID, evt.TargetHost))
 	case ports.EventTaskStarted:
 		if evt.TaskID != "" {
+			if evt.AgentID != "" {
+				m.taskAgent[evt.TaskID] = evt.AgentID
+			}
+			m.queuedTasks = removeString(m.queuedTasks, evt.TaskID)
+			if !containsString(m.runningTasks, evt.TaskID) {
+				m.runningTasks = append(m.runningTasks, evt.TaskID)
+			}
 			m.latestTaskID = evt.TaskID
 		}
 		m.appendLog(fmt.Sprintf("[start:%s] task=%s mitre=%s target=%s hash=%.12s",
@@ -355,9 +488,82 @@ func (m *Model) handleAgentEvent(evt ports.AgentEvent) {
 	case ports.EventTaskLog:
 		m.appendLog(fmt.Sprintf("[%s:%s] %s", evt.TaskID, evt.Stream, evt.Chunk))
 	case ports.EventTaskCompleted:
+		if evt.TaskID != "" {
+			m.queuedTasks = removeString(m.queuedTasks, evt.TaskID)
+			m.runningTasks = removeString(m.runningTasks, evt.TaskID)
+			delete(m.pausedTasks, evt.TaskID)
+			if m.latestTaskID == evt.TaskID {
+				if len(m.runningTasks) > 0 {
+					m.latestTaskID = m.runningTasks[len(m.runningTasks)-1]
+				} else {
+					m.latestTaskID = ""
+				}
+			}
+		}
 		m.appendLog(fmt.Sprintf("[done:%s] task=%s exit=%d %s",
 			evt.AgentID, evt.TaskID, evt.ExitCode, evt.ErrorMessage))
 	}
+}
+
+func (m Model) selectTaskForAbort() string {
+	if len(m.runningTasks) > 0 {
+		return m.runningTasks[len(m.runningTasks)-1]
+	}
+	if len(m.queuedTasks) > 0 {
+		return m.queuedTasks[len(m.queuedTasks)-1]
+	}
+	return ""
+}
+
+func (m Model) selectTaskForPause() string {
+	for i := len(m.queuedTasks) - 1; i >= 0; i-- {
+		if !m.pausedTasks[m.queuedTasks[i]] {
+			return m.queuedTasks[i]
+		}
+	}
+	if len(m.queuedTasks) > 0 {
+		return m.queuedTasks[len(m.queuedTasks)-1]
+	}
+	if len(m.runningTasks) > 0 {
+		return m.runningTasks[len(m.runningTasks)-1]
+	}
+	return ""
+}
+
+func (m Model) selectTaskForResume() string {
+	for _, id := range m.queuedTasks {
+		if m.pausedTasks[id] {
+			return id
+		}
+	}
+	for id := range m.pausedTasks {
+		return id
+	}
+	if len(m.queuedTasks) > 0 {
+		return m.queuedTasks[0]
+	}
+	if len(m.runningTasks) > 0 {
+		return m.runningTasks[len(m.runningTasks)-1]
+	}
+	return ""
+}
+
+func containsString(list []string, needle string) bool {
+	for _, item := range list {
+		if item == needle {
+			return true
+		}
+	}
+	return false
+}
+
+func removeString(list []string, needle string) []string {
+	for i, item := range list {
+		if item == needle {
+			return append(list[:i], list[i+1:]...)
+		}
+	}
+	return list
 }
 
 func (m *Model) appendLog(line string) {
@@ -367,25 +573,54 @@ func (m *Model) appendLog(line string) {
 	}
 }
 
+func (m Model) connectedAgentIDs(preferredAgentID string) ([]string, error) {
+	seen := make(map[string]bool)
+	var connected []string
+	for id, info := range m.agents {
+		if info.Connected {
+			seen[id] = true
+			connected = append(connected, id)
+		}
+	}
+	if m.c2 != nil {
+		for _, a := range m.c2.ListAgents() {
+			if _, known := m.agents[a.AgentID]; known {
+				continue
+			}
+			if a.Connected && !seen[a.AgentID] {
+				seen[a.AgentID] = true
+				connected = append(connected, a.AgentID)
+			}
+		}
+	}
+	sort.Strings(connected)
+
+	if len(connected) == 0 {
+		return nil, errors.New("no connected agents")
+	}
+	if preferredAgentID != "" {
+		if seen[preferredAgentID] {
+			return []string{preferredAgentID}, nil
+		}
+		return nil, fmt.Errorf("no connected agents matching %q", preferredAgentID)
+	}
+	return connected, nil
+}
+
 func (m Model) dispatchControlCmd(directive ports.ControlDirective) tea.Cmd {
+	return m.dispatchControlToAgent(directive, "")
+}
+
+func (m Model) dispatchControlToAgent(directive ports.ControlDirective, preferredAgentID string) tea.Cmd {
 	if m.c2 == nil {
 		return nil
 	}
 	c2 := m.c2
-	agents := make([]string, 0, len(m.agents))
-	for id, info := range m.agents {
-		if info.Connected {
-			agents = append(agents, id)
-		}
-	}
-	if len(agents) == 0 {
-		for _, a := range c2.ListAgents() {
-			if a.Connected {
-				agents = append(agents, a.AgentID)
-			}
-		}
-	}
+	agents, resolveErr := m.connectedAgentIDs(preferredAgentID)
 	return func() tea.Msg {
+		if resolveErr != nil {
+			return ControlResultMsg{Action: directive.Action, Err: resolveErr}
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		for _, id := range agents {
@@ -402,20 +637,11 @@ func (m Model) dispatchPingCmd() tea.Cmd {
 		return nil
 	}
 	c2 := m.c2
-	agents := make([]string, 0, len(m.agents))
-	for id, info := range m.agents {
-		if info.Connected {
-			agents = append(agents, id)
-		}
-	}
-	if len(agents) == 0 {
-		for _, a := range c2.ListAgents() {
-			if a.Connected {
-				agents = append(agents, a.AgentID)
-			}
-		}
-	}
+	agents, resolveErr := m.connectedAgentIDs("")
 	return func() tea.Msg {
+		if resolveErr != nil {
+			return ControlResultMsg{Action: ports.ControlActionType("ping"), Err: resolveErr}
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		for _, id := range agents {
@@ -555,8 +781,12 @@ func (m Model) renderNodesContent() string {
 			ip = n.Interfaces[0].IP
 		}
 		agentTag := ""
-		if a, ok := m.agents[n.ID]; ok && a.Connected {
-			agentTag = " [C2:ONLINE]"
+		if a, ok := m.agents[n.ID]; ok {
+			if a.Connected {
+				agentTag = " [C2:ONLINE]"
+			} else {
+				agentTag = " [C2:OFFLINE]"
+			}
 		}
 		hbTag := ""
 		if hb, ok := m.heartbeats[n.ID]; ok {
@@ -591,11 +821,15 @@ func (m Model) hasNode(nodeID string) bool {
 }
 
 func (m Model) renderMTTDContent(score engine.MTTDScorecard) string {
+	var lines []string
+	if len(m.runningTasks) > 0 || len(m.queuedTasks) > 0 {
+		lines = append(lines, fmt.Sprintf("Tasks: active=%d queued=%d", len(m.runningTasks), len(m.queuedTasks)))
+	}
 	if len(m.mttd) == 0 {
-		return "No attack steps recorded yet.\nWaiting for meteor load..."
+		lines = append(lines, "No attack steps recorded yet.\nWaiting for meteor load...")
+		return strings.Join(lines, "\n")
 	}
 
-	var lines []string
 	for _, r := range m.mttd {
 		status := "PENDING"
 		if d, ok := r.TimeToAlert(); ok {
