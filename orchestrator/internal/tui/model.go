@@ -225,16 +225,24 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.statusBanner = "Read-only SQLite mode (launch via 'meteor load --tui' for live C2 controls)"
 				return m, nil
 			}
-			m.paused = true
-			m.statusBanner = "Dispatching PAUSE to connected meteor-bot agents"
+			if _, err := m.connectedAgentIDs(""); err == nil {
+				m.paused = true
+				m.statusBanner = "Dispatching PAUSE to connected meteor-bot agents"
+			} else {
+				m.statusBanner = "Control pause error: " + err.Error()
+			}
 			return m, m.dispatchControlCmd(ports.ControlDirective{Action: ports.ControlActionPause})
 		case "r":
 			if m.c2 == nil {
 				m.statusBanner = "Read-only SQLite mode (launch via 'meteor load --tui' for live C2 controls)"
 				return m, nil
 			}
-			m.paused = false
-			m.statusBanner = "Dispatching RESUME to connected meteor-bot agents"
+			if _, err := m.connectedAgentIDs(""); err == nil {
+				m.paused = false
+				m.statusBanner = "Dispatching RESUME to connected meteor-bot agents"
+			} else {
+				m.statusBanner = "Control resume error: " + err.Error()
+			}
 			return m, m.dispatchControlCmd(ports.ControlDirective{Action: ports.ControlActionResume})
 		case "P":
 			if m.c2 == nil {
@@ -246,11 +254,15 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.statusBanner = "No active or queued task available to pause"
 				return m, nil
 			}
-			if m.pausedTasks == nil {
-				m.pausedTasks = make(map[string]bool)
+			if _, err := m.connectedAgentIDs(m.taskAgent[taskID]); err == nil {
+				if m.pausedTasks == nil {
+					m.pausedTasks = make(map[string]bool)
+				}
+				m.pausedTasks[taskID] = true
+				m.statusBanner = fmt.Sprintf("Dispatching per-task PAUSE for task %s", taskID)
+			} else {
+				m.statusBanner = "Control pause error: " + err.Error()
 			}
-			m.pausedTasks[taskID] = true
-			m.statusBanner = fmt.Sprintf("Dispatching per-task PAUSE for task %s", taskID)
 			return m, m.dispatchControlToAgent(ports.ControlDirective{
 				Action: ports.ControlActionPause,
 				TaskID: taskID,
@@ -265,8 +277,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.statusBanner = "No paused or queued task available to resume"
 				return m, nil
 			}
-			delete(m.pausedTasks, taskID)
-			m.statusBanner = fmt.Sprintf("Dispatching per-task RESUME for task %s", taskID)
+			if _, err := m.connectedAgentIDs(m.taskAgent[taskID]); err == nil {
+				delete(m.pausedTasks, taskID)
+				m.statusBanner = fmt.Sprintf("Dispatching per-task RESUME for task %s", taskID)
+			} else {
+				m.statusBanner = "Control resume error: " + err.Error()
+			}
 			return m, m.dispatchControlToAgent(ports.ControlDirective{
 				Action: ports.ControlActionResume,
 				TaskID: taskID,
@@ -313,8 +329,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.statusBanner = "Read-only SQLite mode (launch via 'meteor load --tui' for live C2 controls)"
 				return m, nil
 			}
-			m.paused = true
-			m.statusBanner = "GLOBAL KILL SWITCH TRIGGERED - aborting all active tasks"
+			if _, err := m.connectedAgentIDs(""); err == nil {
+				m.paused = true
+				m.statusBanner = "GLOBAL KILL SWITCH TRIGGERED - aborting all active tasks"
+			} else {
+				m.statusBanner = "Control abort error: " + err.Error()
+			}
 			return m, m.dispatchControlCmd(ports.ControlDirective{
 				Action:           ports.ControlActionAbort,
 				GlobalKillSwitch: true,

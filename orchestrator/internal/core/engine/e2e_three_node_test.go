@@ -439,7 +439,9 @@ atomic_tests:
 	corrAlerts, cancelCorrAlerts := listener.SubscribeAlerts(ctx)
 	defer cancelCorrAlerts()
 
+	atk := engine.NewAttackEngine(c2Srv, store)
 	correlator := engine.NewMTTDCorrelator(store, topo, sc.Expectations)
+	correlator.SetTaskFilter(atk.HasDispatchedTaskID)
 	matchedCh := make(chan domain.MTTDRecord, 8)
 	corrErrCh := make(chan error, 1)
 	go func() {
@@ -449,7 +451,6 @@ atomic_tests:
 	}()
 
 	// 9. Execute Scenario via AttackEngine -> meteor-bot over TLS 1.3 mTLS (DAG wave dispatch + inline ART YAML).
-	atk := engine.NewAttackEngine(c2Srv, store)
 	outcomes, err := atk.RunScenario(ctx, rangeID, topo, sc)
 	if err != nil {
 		t.Fatalf("RunScenario: %v\n%s", err, botOut.String())

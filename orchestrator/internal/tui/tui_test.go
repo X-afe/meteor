@@ -256,14 +256,30 @@ func TestTUIZeroConnectedAgentsAndDisconnectState(t *testing.T) {
 
 	m := NewModel(rs, emptyCtrl, nil)
 
-	// Control and ping with 0 connected agents must report "no connected agents", not "acknowledged".
+	// Control and ping with 0 connected agents must report "no connected agents", not "acknowledged",
+	// and must not optimistically flip m.paused or m.pausedTasks.
 	next, cmd := m.Update(tea.KeyPressMsg{Code: 'p', Text: "p"})
 	m = next.(Model)
+	if m.paused {
+		t.Fatalf("expected paused=false when 0 agents are connected")
+	}
 	resMsg := cmd()
 	next, _ = m.Update(resMsg)
 	m = next.(Model)
-	if !strings.Contains(m.statusBanner, "no connected agents") {
-		t.Fatalf("expected 'no connected agents' banner on pause, got %q", m.statusBanner)
+	if m.paused || !strings.Contains(m.statusBanner, "no connected agents") {
+		t.Fatalf("expected paused=false and 'no connected agents' banner on pause, got paused=%v banner=%q", m.paused, m.statusBanner)
+	}
+
+	next, cmd = m.Update(tea.KeyPressMsg{Code: '!', Text: "!"})
+	m = next.(Model)
+	if m.paused {
+		t.Fatalf("expected paused=false after '!' when 0 agents are connected")
+	}
+	resMsg = cmd()
+	next, _ = m.Update(resMsg)
+	m = next.(Model)
+	if m.paused || !strings.Contains(m.statusBanner, "no connected agents") {
+		t.Fatalf("expected paused=false and 'no connected agents' banner on kill switch, got paused=%v banner=%q", m.paused, m.statusBanner)
 	}
 
 	next, cmd = m.Update(tea.KeyPressMsg{Code: 'i', Text: "i"})
@@ -291,6 +307,13 @@ func TestTUIZeroConnectedAgentsAndDisconnectState(t *testing.T) {
 
 	next, _ = m.Update(AgentEventMsg{Event: ports.AgentEvent{
 		AgentID: "attacker-bot",
+		Kind:    eventTaskQueued,
+		TaskID:  "step-offline-q",
+	}})
+	m = next.(Model)
+
+	next, _ = m.Update(AgentEventMsg{Event: ports.AgentEvent{
+		AgentID: "attacker-bot",
 		Kind:    eventAgentDisconnected,
 	}})
 	m = next.(Model)
@@ -299,6 +322,19 @@ func TestTUIZeroConnectedAgentsAndDisconnectState(t *testing.T) {
 	}
 	if !strings.Contains(m.View().Content, "[C2:OFFLINE]") {
 		t.Fatalf("expected [C2:OFFLINE] in view after disconnect:\n%s", m.View().Content)
+	}
+
+	// Per-task pause ('P') with 0 connected agents must not mark task paused.
+	next, cmd = m.Update(tea.KeyPressMsg{Code: 'P', Text: "P"})
+	m = next.(Model)
+	if m.pausedTasks["step-offline-q"] {
+		t.Fatalf("expected per-task pause not to mutate pausedTasks when owning agent is offline")
+	}
+	resMsg = cmd()
+	next, _ = m.Update(resMsg)
+	m = next.(Model)
+	if !strings.Contains(m.statusBanner, "no connected agents") {
+		t.Fatalf("expected 'no connected agents' banner on per-task pause, got %q", m.statusBanner)
 	}
 
 	// Reconnect then simulate C2 stream closure -> marks all agents disconnected.

@@ -269,3 +269,86 @@ func TestMTTDCorrelatorExpectedRuleIDsExpectedMitreIDsAndRunScoping(t *testing.T
 		t.Fatalf("unexpected EvaluateExpectedMitreIDs: matched=%v missing=%v", matched, missing)
 	}
 }
+
+func TestMTTDCorrelatorRunScopedTaskFilterPreventsStaleRecordStealing(t *testing.T) {
+	store, err := state.OpenSQLite(":memory:")
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	ctx := context.Background()
+	topo := domain.Topology{
+		Metadata: domain.Metadata{Name: "mttd-rerun-lab", License: "MIT"},
+		Networks: []domain.Network{{Name: "mgmt-net", CIDR: "10.250.0.0/24", Management: true, Egress: "deny"}},
+		Nodes: []domain.Node{
+			{
+				ID:         "target-win01",
+				Image:      "win2022-base",
+				Roles:      []string{"target"},
+				Interfaces: []domain.NodeInterface{{Network: "mgmt-net", IP: "10.250.0.10"}},
+			},
+		},
+	}
+	if err := store.SaveRange(ctx, ports.RangeState{
+		RangeID: "mttd-rerun-lab", Name: "mttd-rerun-lab", Status: "running", Topology: topo,
+	}); err != nil {
+		t.Fatalf("SaveRange: %v", err)
+	}
+
+	// Run 1 left an UNALERTED record still inside the 120s MTTD window with identical host/MITRE/hash.
+	tRun1 := time.Date(2026, 12, 3, 2, 0, 0, 0, time.UTC)
+	tRun2 := tRun1.Add(20 * time.Second)
+	for _, rec := range []domain.MTTDRecord{
+		{
+			RangeID:          "mttd-rerun-lab",
+			TaskID:           "run1-stale-task",
+			TargetHost:       "10.250.0.10",
+			MitreTechniqueID: "T1033",
+			CommandHash:      "samehash",
+			StartedAt:        tRun1,
+		},
+		{
+			RangeID:          "mttd-rerun-lab",
+			TaskID:           "run2-active-task",
+			TargetHost:       "10.250.0.10",
+			MitreTechniqueID: "T1033",
+			CommandHash:      "samehash",
+			StartedAt:        tRun2,
+		},
+	} {
+		if err := store.RecordMTTD(ctx, rec); err != nil {
+			t.Fatalf("RecordMTTD(%s): %v", rec.TaskID, err)
+		}
+	}
+
+	correlator := NewMTTDCorrelator(store, topo, domain.Expectations{
+		MTTDWindowSec: 120,
+		MatchKeys:     []string{"target_ip", "mitre_technique_id", "time_window", "command_hash"},
+	})
+	correlator.SetTaskFilter(func(taskID string) bool {
+		return taskID == "run2-active-task"
+	})
+
+	matchedRec, ok, err := correlator.CorrelateAlert(ctx, "mttd-rerun-lab", domain.AlertEvent{
+		Timestamp:   tRun2.Add(3 * time.Second),
+		SourceIP:    "10.250.0.10",
+		MitreIDs:    []string{"T1033"},
+		CommandHash: "samehash",
+	})
+	if err != nil || !ok {
+		t.Fatalf("expected correlation match for run2-active-task, got ok=%v err=%v", ok, err)
+	}
+	if matchedRec.TaskID != "run2-active-task" {
+		t.Fatalf("stale Run 1 record stole Run 2 alert: matched %q instead of run2-active-task", matchedRec.TaskID)
+	}
+
+	allRecords, err := store.ListMTTD(ctx, "mttd-rerun-lab")
+	if err != nil {
+		t.Fatalf("ListMTTD: %v", err)
+	}
+	run2Score := ComputeRunScorecard(allRecords, []string{"run2-active-task"})
+	if run2Score.TotalSteps != 1 || run2Score.DetectedSteps != 1 || run2Score.DetectionRatePct != 100.0 || run2Score.MeanMTTD != 3*time.Second {
+		t.Fatalf("expected 100%% Run 2 scorecard with MeanMTTD=3s, got %+v", run2Score)
+	}
+}

@@ -54,6 +54,7 @@ type AttackEngine struct {
 	mu              sync.RWMutex
 	queued          []QueuedTaskInfo
 	dispatchedIDs   []string
+	dispatchedSet   map[string]bool
 	onTaskQueuedFns func(QueuedTaskInfo)
 }
 
@@ -100,17 +101,48 @@ func (e *AttackEngine) DispatchedTaskIDs() []string {
 	return out
 }
 
+// HasDispatchedTaskID reports whether taskID was dispatched during the current RunScenario run.
+func (e *AttackEngine) HasDispatchedTaskID(taskID string) bool {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.dispatchedSet[taskID]
+}
+
 func (e *AttackEngine) resetRunTracking() {
 	e.mu.Lock()
 	e.queued = nil
 	e.dispatchedIDs = nil
+	e.dispatchedSet = make(map[string]bool)
+	e.mu.Unlock()
+}
+
+func (e *AttackEngine) registerDispatchedTask(taskID string) {
+	e.mu.Lock()
+	if e.dispatchedSet == nil {
+		e.dispatchedSet = make(map[string]bool)
+	}
+	if !e.dispatchedSet[taskID] {
+		e.dispatchedSet[taskID] = true
+		e.dispatchedIDs = append(e.dispatchedIDs, taskID)
+	}
+	e.mu.Unlock()
+}
+
+func (e *AttackEngine) unregisterDispatchedTask(taskID string) {
+	e.mu.Lock()
+	delete(e.dispatchedSet, taskID)
+	for i, id := range e.dispatchedIDs {
+		if id == taskID {
+			e.dispatchedIDs = append(e.dispatchedIDs[:i], e.dispatchedIDs[i+1:]...)
+			break
+		}
+	}
 	e.mu.Unlock()
 }
 
 func (e *AttackEngine) addQueuedTask(info QueuedTaskInfo) {
 	e.mu.Lock()
 	e.queued = append(e.queued, info)
-	e.dispatchedIDs = append(e.dispatchedIDs, info.TaskID)
 	cb := e.onTaskQueuedFns
 	e.mu.Unlock()
 	if cb != nil {
@@ -274,6 +306,7 @@ func (e *AttackEngine) RunScenario(
 			},
 		}
 
+		e.registerDispatchedTask(taskID)
 		if err := e.c2.DispatchTask(ctx, execAgentID, ports.TaskDispatch{
 			TaskID:           taskID,
 			MitreTechniqueID: step.TechniqueID,
@@ -285,6 +318,7 @@ func (e *AttackEngine) RunScenario(
 			Priority:         step.Priority,
 		}); err != nil {
 			delete(inFlight, taskID)
+			e.unregisterDispatchedTask(taskID)
 			return fmt.Errorf("engine: dispatch step %q: %w", step.ID, err)
 		}
 
@@ -463,40 +497,46 @@ func loadStepPayload(command, scenarioDir string) (string, error) {
 		return "", fmt.Errorf("invalid ART YAML path containing null byte")
 	}
 
-	var targetPath string
-	if filepath.IsAbs(trimmed) {
-		targetPath = filepath.Clean(trimmed)
-	} else {
-		if scenarioDir == "" {
-			for _, part := range strings.Split(filepath.ToSlash(trimmed), "/") {
-				if part == ".." {
-					return "", fmt.Errorf("refusing ART YAML path traversal %q", trimmed)
-				}
-			}
-			targetPath = filepath.Clean(trimmed)
-		} else {
-			absBase, err := filepath.Abs(scenarioDir)
-			if err != nil {
-				return "", fmt.Errorf("resolve scenario directory %q: %w", scenarioDir, err)
-			}
-			absCand := filepath.Clean(filepath.Join(absBase, trimmed))
-			rel, err := filepath.Rel(absBase, absCand)
-			if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-				return "", fmt.Errorf("refusing ART YAML path %q escaping scenario directory", trimmed)
-			}
-			if realBase, baseErr := filepath.EvalSymlinks(absBase); baseErr == nil {
-				if realCand, candErr := filepath.EvalSymlinks(absCand); candErr == nil {
-					realRel, relErr := filepath.Rel(realBase, realCand)
-					if relErr != nil || realRel == ".." || strings.HasPrefix(realRel, ".."+string(filepath.Separator)) {
-						return "", fmt.Errorf("refusing ART YAML symlink %q escaping scenario directory", trimmed)
-					}
-				}
-			}
-			targetPath = absCand
+	baseDir := strings.TrimSpace(scenarioDir)
+	if baseDir == "" {
+		cwd, err := os.Getwd()
+		if err != nil {
+			return "", fmt.Errorf("resolve working directory for ART YAML path %q: %w", trimmed, err)
 		}
+		baseDir = cwd
+	}
+	absBase, err := filepath.Abs(baseDir)
+	if err != nil {
+		return "", fmt.Errorf("resolve scenario directory %q: %w", baseDir, err)
+	}
+	absBase = filepath.Clean(absBase)
+
+	var absCand string
+	if filepath.IsAbs(trimmed) {
+		absCand = filepath.Clean(trimmed)
+	} else {
+		absCand = filepath.Clean(filepath.Join(absBase, trimmed))
 	}
 
-	info, err := os.Stat(targetPath)
+	rel, err := filepath.Rel(absBase, absCand)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("refusing ART YAML path %q escaping scenario directory", trimmed)
+	}
+
+	realBase, err := filepath.EvalSymlinks(absBase)
+	if err != nil {
+		return "", fmt.Errorf("resolve real scenario directory %q: %w", absBase, err)
+	}
+	realCand, err := filepath.EvalSymlinks(absCand)
+	if err != nil {
+		return "", fmt.Errorf("load ART YAML file %q: %w", trimmed, err)
+	}
+	realRel, err := filepath.Rel(realBase, realCand)
+	if err != nil || realRel == ".." || strings.HasPrefix(realRel, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("refusing ART YAML symlink %q escaping scenario directory", trimmed)
+	}
+
+	info, err := os.Stat(realCand)
 	if err != nil {
 		return "", fmt.Errorf("load ART YAML file %q: %w", trimmed, err)
 	}
@@ -507,7 +547,7 @@ func loadStepPayload(command, scenarioDir string) (string, error) {
 		return "", fmt.Errorf("ART YAML file %q exceeds %d byte limit", trimmed, maxARTYAMLFileBytes)
 	}
 
-	f, err := os.Open(targetPath)
+	f, err := os.Open(realCand)
 	if err != nil {
 		return "", fmt.Errorf("open ART YAML file %q: %w", trimmed, err)
 	}

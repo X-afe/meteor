@@ -708,6 +708,28 @@ func TestAttackEngineLoadsExternalARTYAMLWithPathSafety(t *testing.T) {
 		{ID: "escape-step", TechniqueID: "T1033", TargetRef: "executor_node", Executor: "bash", Command: "../outside.yaml"},
 	}
 	if _, err := eng.RunScenario(ctx, "art-file-lab", topo, badSc); err == nil || !strings.Contains(err.Error(), "escaping scenario directory") {
-		t.Fatalf("expected path traversal rejection, got: %v", err)
+		t.Fatalf("expected relative path traversal rejection, got: %v", err)
+	}
+
+	// Absolute path outside scenarioDir must be rejected.
+	badAbsSc := sc
+	badAbsSc.Steps = []domain.ScenarioStep{
+		{ID: "escape-abs-step", TechniqueID: "T1033", TargetRef: "executor_node", Executor: "bash", Command: outsideFile},
+	}
+	if _, err := eng.RunScenario(ctx, "art-file-lab", topo, badAbsSc); err == nil || !strings.Contains(err.Error(), "escaping scenario directory") {
+		t.Fatalf("expected absolute path escape rejection, got: %v", err)
+	}
+
+	// Symlink inside scenarioDir pointing outside scenarioDir must be rejected.
+	symlinkFile := filepath.Join(artDir, "link-outside.yaml")
+	if err := os.Symlink(outsideFile, symlinkFile); err != nil {
+		t.Fatalf("create symlink: %v", err)
+	}
+	badLinkSc := sc
+	badLinkSc.Steps = []domain.ScenarioStep{
+		{ID: "escape-link-step", TechniqueID: "T1033", TargetRef: "executor_node", Executor: "bash", Command: "art/link-outside.yaml"},
+	}
+	if _, err := eng.RunScenario(ctx, "art-file-lab", topo, badLinkSc); err == nil || !strings.Contains(err.Error(), "escaping scenario directory") {
+		t.Fatalf("expected symlink escape rejection, got: %v", err)
 	}
 }

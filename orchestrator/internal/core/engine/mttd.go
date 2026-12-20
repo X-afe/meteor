@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/X-afe/meteor/orchestrator/internal/core/domain"
@@ -29,7 +30,7 @@ type MTTDScorecard struct {
 
 // MTTDCorrelator correlates normalized SIEM alerts against pending attack execution records
 // across up to 4 keys: target_ip, mitre_technique_id, time_window, and command_hash,
-// plus optional ExpectedRuleIDs and ExpectedMitreIDs constraints.
+// plus optional ExpectedRuleIDs, ExpectedMitreIDs, and run-scoped task filtering.
 type MTTDCorrelator struct {
 	state            ports.StatePort
 	window           time.Duration
@@ -37,6 +38,16 @@ type MTTDCorrelator struct {
 	expectedRuleIDs  map[string]bool
 	expectedMitreIDs map[string]bool
 	hostGroup        map[string]string
+
+	mu         sync.RWMutex
+	taskFilter func(taskID string) bool
+}
+
+// SetTaskFilter scopes correlation so only pending records matching allow(rec.TaskID) can be matched.
+func (c *MTTDCorrelator) SetTaskFilter(allow func(taskID string) bool) {
+	c.mu.Lock()
+	c.taskFilter = allow
+	c.mu.Unlock()
 }
 
 // NewMTTDCorrelator builds a Multi-Key MTTD correlator scoped to topo and expectations.
@@ -119,8 +130,15 @@ func (c *MTTDCorrelator) CorrelateAlert(
 		alertTS = time.Now().UTC()
 	}
 
+	c.mu.RLock()
+	taskFilter := c.taskFilter
+	c.mu.RUnlock()
+
 	for _, rec := range records {
 		if rec.AlertedAt != nil {
+			continue
+		}
+		if taskFilter != nil && !taskFilter(rec.TaskID) {
 			continue
 		}
 		if !c.matchesRecord(rec, alert, alertTS) {

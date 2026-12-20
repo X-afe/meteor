@@ -216,23 +216,6 @@ func newLoadCmd(v *viper.Viper) *cobra.Command {
 				boundWH = res.addr
 			}
 
-			corrAlerts, cancelCorrAlerts := whListener.SubscribeAlerts(runCtx)
-			defer cancelCorrAlerts()
-
-			correlator := engine.NewMTTDCorrelator(store, rs.Topology, sc.Expectations)
-			corrErrCh := make(chan error, 1)
-			go func() {
-				corrErrCh <- correlator.Run(runCtx, rangeID, corrAlerts, func(rec domain.MTTDRecord) {
-					logVerbose(cmd, v, "correlated MTTD match: task=%s mitre=%s", rec.TaskID, rec.MitreTechniqueID)
-				})
-			}()
-
-			_, _ = fmt.Fprintf(
-				cmd.OutOrStdout(),
-				"C2 mTLS active on %s | Telemetry %s active on %s (tls=%v) for range %q\n",
-				boundC2, provider, boundWH, useWebhookTLS, rangeID,
-			)
-
 			imgStore := images.NewStore(expandHome(v.GetString("home-dir")))
 			osResolver := func(imageName string) string {
 				if golden, resErr := imgStore.Resolve(imageName); resErr == nil {
@@ -245,6 +228,24 @@ func newLoadCmd(v *viper.Viper) *cobra.Command {
 			atk.SetExternalHeartbeatRecorder(true)
 			atk.SetImageOSResolver(osResolver)
 			atk.SetScenarioDir(filepath.Dir(path))
+
+			corrAlerts, cancelCorrAlerts := whListener.SubscribeAlerts(runCtx)
+			defer cancelCorrAlerts()
+
+			correlator := engine.NewMTTDCorrelator(store, rs.Topology, sc.Expectations)
+			correlator.SetTaskFilter(atk.HasDispatchedTaskID)
+			corrErrCh := make(chan error, 1)
+			go func() {
+				corrErrCh <- correlator.Run(runCtx, rangeID, corrAlerts, func(rec domain.MTTDRecord) {
+					logVerbose(cmd, v, "correlated MTTD match: task=%s mitre=%s", rec.TaskID, rec.MitreTechniqueID)
+				})
+			}()
+
+			_, _ = fmt.Fprintf(
+				cmd.OutOrStdout(),
+				"C2 mTLS active on %s | Telemetry %s active on %s (tls=%v) for range %q\n",
+				boundC2, provider, boundWH, useWebhookTLS, rangeID,
+			)
 
 			atkResCh := make(chan loadAttackResult, 1)
 			go func() {
