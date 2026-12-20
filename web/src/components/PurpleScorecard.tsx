@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import { useMemo, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -27,6 +27,7 @@ import {
 } from '../utils/format';
 
 export interface PurpleScorecardProps {
+  rangeId?: string | null;
   scorecard: PurpleScorecardSummary;
   records: MTTDRecord[];
   alerts: AlertEventItem[];
@@ -43,6 +44,7 @@ type ActiveFormState =
   | null;
 
 export function PurpleScorecard({
+  rangeId,
   scorecard,
   records,
   alerts,
@@ -58,6 +60,13 @@ export function PurpleScorecard({
   const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [providerFilter, setProviderFilter] = useState<'ALL' | 'Wazuh' | 'ELK' | 'Custom'>('ALL');
+
+  // Prevent stale inline response forms from leaking across range switches.
+  useEffect(() => {
+    setActiveForm(null);
+    setNotesOrAction('');
+    setFormError(null);
+  }, [rangeId]);
 
   const filteredAlerts = useMemo(() => {
     if (providerFilter === 'ALL') return alerts;

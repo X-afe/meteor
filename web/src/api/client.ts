@@ -145,9 +145,9 @@ export class MeteorApiClient {
     return list.map(normalizeRangeSummary);
   }
 
-  async getRangeDetail(rangeId: string): Promise<RangeDetailResponse> {
+  async getRangeDetail(rangeId: string, signal?: AbortSignal): Promise<RangeDetailResponse> {
     const encoded = encodeURIComponent(rangeId);
-    const raw = await this.request<unknown>(`/ranges/${encoded}`, { method: 'GET' });
+    const raw = await this.request<unknown>(`/ranges/${encoded}`, { method: 'GET', signal });
     return normalizeRangeDetail(raw);
   }
 
@@ -189,9 +189,14 @@ export class MeteorApiClient {
       }
     );
     const record = normalizeMTTDRecord(raw?.record);
+    const hasScorecard =
+      Boolean(raw?.scorecard) &&
+      typeof raw?.scorecard === 'object' &&
+      !Array.isArray(raw?.scorecard) &&
+      Object.keys(raw.scorecard as Record<string, unknown>).length > 0;
     return {
       record,
-      scorecard: normalizeScorecard(raw?.scorecard),
+      scorecard: hasScorecard ? normalizeScorecard(raw?.scorecard) : undefined,
     };
   }
 
@@ -205,9 +210,14 @@ export class MeteorApiClient {
       }
     );
     const record = normalizeMTTDRecord(raw?.record);
+    const hasScorecard =
+      Boolean(raw?.scorecard) &&
+      typeof raw?.scorecard === 'object' &&
+      !Array.isArray(raw?.scorecard) &&
+      Object.keys(raw.scorecard as Record<string, unknown>).length > 0;
     return {
       record,
-      scorecard: normalizeScorecard(raw?.scorecard),
+      scorecard: hasScorecard ? normalizeScorecard(raw?.scorecard) : undefined,
     };
   }
 

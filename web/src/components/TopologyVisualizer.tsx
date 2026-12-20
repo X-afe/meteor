@@ -30,6 +30,7 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import type {
+  ActiveTask,
   AgentTelemetry,
   C2ControlAction,
   ExecutionLogEntry,
@@ -45,10 +46,12 @@ import {
 } from '../utils/topologyLayout';
 
 export interface TopologyVisualizerProps {
+  rangeId?: string | null;
   topology: Topology | null;
   agents: Record<string, AgentTelemetry>;
   records: MTTDRecord[];
   logs: ExecutionLogEntry[];
+  tasks?: Record<string, ActiveTask>;
   canControlC2: boolean;
   onAgentControl: (agentId: string, action: C2ControlAction, taskId?: string) => Promise<void>;
   expanded?: boolean;
@@ -79,10 +82,12 @@ function roleColorClass(role: string): string {
 }
 
 export function TopologyVisualizer({
+  rangeId,
   topology,
   agents,
   records,
   logs,
+  tasks = {},
   canControlC2,
   onAgentControl,
   expanded = false,
@@ -101,6 +106,18 @@ export function TopologyVisualizer({
     () => computeTopologyLayout(topology, records, agents),
     [topology, records, agents]
   );
+
+  // Clear stale node selection and feedback across range switches.
+  useEffect(() => {
+    setSelectedNodeId(null);
+    setActionMsg(null);
+    setBusyAction(null);
+  }, [rangeId]);
+
+  // Clear previous node's action feedback when selecting another node.
+  useEffect(() => {
+    setActionMsg(null);
+  }, [selectedNodeId]);
 
   // Auto-fit whenever topology changes cleanly.
   useEffect(() => {
@@ -184,13 +201,14 @@ export function TopologyVisualizer({
   }
 
   function handlePointerMove(ev: PointerEvent<SVGSVGElement>) {
-    if (!isPanning || !panOriginRef.current) return;
-    const dx = ev.clientX - panOriginRef.current.startX;
-    const dy = ev.clientY - panOriginRef.current.startY;
+    const origin = panOriginRef.current;
+    if (!isPanning || !origin) return;
+    const nextX = origin.origX + (ev.clientX - origin.startX);
+    const nextY = origin.origY + (ev.clientY - origin.startY);
     setViewport((prev) => ({
       ...prev,
-      x: panOriginRef.current!.origX + dx,
-      y: panOriginRef.current!.origY + dy,
+      x: nextX,
+      y: nextY,
     }));
   }
 
@@ -213,13 +231,21 @@ export function TopologyVisualizer({
     setBusyAction(action);
     setActionMsg(null);
     try {
-      const latestTask = selectedNodeRecords[selectedNodeRecords.length - 1]?.task_id;
-      await onAgentControl(
-        selectedPositioned.node.id,
-        action,
-        action === 'prioritize' ? latestTask : undefined
-      );
-      setActionMsg(`Dispatched ${action.toUpperCase()} to ${selectedPositioned.node.id}`);
+      const nodeId = selectedPositioned.node.id;
+      let targetTaskId: string | undefined;
+      if (action === 'prioritize') {
+        const agentTasks = Object.values(tasks).filter((t) => t.agent_id === nodeId);
+        const queuedTask = agentTasks.find((t) => t.status === 'queued');
+        const activeTask = agentTasks.find(
+          (t) => t.status === 'running' || t.status === 'paused'
+        );
+        targetTaskId =
+          queuedTask?.task_id ??
+          activeTask?.task_id ??
+          selectedNodeRecords[selectedNodeRecords.length - 1]?.task_id;
+      }
+      await onAgentControl(nodeId, action, targetTaskId);
+      setActionMsg(`Dispatched ${action.toUpperCase()} to ${nodeId}`);
     } catch (err) {
       setActionMsg(err instanceof Error ? err.message : `Failed to dispatch ${action}`);
     } finally {

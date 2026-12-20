@@ -16,8 +16,10 @@ import type {
   PurpleScorecardSummary,
   RangeDetailResponse,
   RangeLiveState,
+  RangeSummary,
   WSEventFrame,
 } from '../types/meteor';
+import { diffSeconds } from '../utils/format';
 
 const MAX_LOG_ENTRIES = 1000;
 const MAX_ALERT_ENTRIES = 250;
@@ -51,17 +53,39 @@ function upsertRecord(records: MTTDRecord[], incoming: MTTDRecord): MTTDRecord[]
     return [...records, incoming];
   }
   const prev = records[idx];
+  const startedAt = incoming.started_at || prev.started_at;
+  const alertedAt = incoming.alerted_at ?? prev.alerted_at;
+  const triagedAt = incoming.triaged_at ?? prev.triaged_at;
+  const containedAt = incoming.contained_at ?? prev.contained_at;
+
+  const mttdSec =
+    incoming.mttd_sec !== null && incoming.mttd_sec !== undefined
+      ? incoming.mttd_sec
+      : diffSeconds(startedAt, alertedAt) ?? prev.mttd_sec ?? null;
+  const mtttSec =
+    incoming.mttt_sec !== null && incoming.mttt_sec !== undefined
+      ? incoming.mttt_sec
+      : diffSeconds(alertedAt, triagedAt) ?? prev.mttt_sec ?? null;
+  const mttcSec =
+    incoming.mttc_sec !== null && incoming.mttc_sec !== undefined
+      ? incoming.mttc_sec
+      : diffSeconds(alertedAt, containedAt) ?? prev.mttc_sec ?? null;
+
   const merged: MTTDRecord = {
     ...prev,
     ...incoming,
     // Keep non-empty existing metadata when partial updates arrive.
+    range_id: incoming.range_id || prev.range_id,
     target_host: incoming.target_host || prev.target_host,
     mitre_technique_id: incoming.mitre_technique_id || prev.mitre_technique_id,
     command_hash: incoming.command_hash || prev.command_hash,
-    started_at: incoming.started_at || prev.started_at,
-    alerted_at: incoming.alerted_at ?? prev.alerted_at,
-    triaged_at: incoming.triaged_at ?? prev.triaged_at,
-    contained_at: incoming.contained_at ?? prev.contained_at,
+    started_at: startedAt,
+    alerted_at: alertedAt,
+    triaged_at: triagedAt,
+    contained_at: containedAt,
+    mttd_sec: mttdSec,
+    mttt_sec: mtttSec,
+    mttc_sec: mttcSec,
     triage_analyst: incoming.triage_analyst ?? prev.triage_analyst,
     triage_notes: incoming.triage_notes ?? prev.triage_notes,
     containment_analyst: incoming.containment_analyst ?? prev.containment_analyst,
@@ -72,6 +96,35 @@ function upsertRecord(records: MTTDRecord[], incoming: MTTDRecord): MTTDRecord[]
   const next = records.slice();
   next[idx] = merged;
   return next;
+}
+
+function mergeRangeSummary(
+  prev: RangeSummary | null,
+  incoming: RangeSummary,
+  rawPayload: Record<string, unknown>,
+  fallbackRangeId: string
+): RangeSummary {
+  if (!prev) {
+    return {
+      ...incoming,
+      range_id: incoming.range_id || fallbackRangeId,
+      name: incoming.name || incoming.range_id || fallbackRangeId,
+    };
+  }
+  const hasExplicitStatus =
+    typeof rawPayload.status === 'string' && rawPayload.status.trim().length > 0 ||
+    typeof rawPayload.Status === 'string' && rawPayload.Status.trim().length > 0;
+  return {
+    range_id: incoming.range_id || prev.range_id || fallbackRangeId,
+    name: incoming.name || prev.name,
+    status: hasExplicitStatus ? incoming.status : prev.status,
+    owner_id: incoming.owner_id ?? prev.owner_id,
+    node_count: incoming.node_count ?? prev.node_count,
+    network_count: incoming.network_count ?? prev.network_count,
+    telemetry_provider: incoming.telemetry_provider ?? prev.telemetry_provider,
+    created_at: incoming.created_at ?? prev.created_at,
+    updated_at: incoming.updated_at ?? prev.updated_at,
+  };
 }
 
 function asStr(v: unknown): string {
@@ -116,13 +169,15 @@ export function rangeStateReducer(state: RangeLiveState, action: RangeAction): R
 
     case 'HYDRATE_DETAIL': {
       const { detail } = action;
+      const isSameRange =
+        state.range !== null && state.range.range_id === detail.range.range_id;
       const agentsMap: Record<string, AgentTelemetry> = {};
       for (const a of detail.agents) {
         if (a.agent_id) {
           agentsMap[a.agent_id] = a;
         }
       }
-      const nextTasks: Record<string, ActiveTask> = { ...state.tasks };
+      const nextTasks: Record<string, ActiveTask> = isSameRange ? { ...state.tasks } : {};
       for (const r of detail.records) {
         if (!nextTasks[r.task_id]) {
           nextTasks[r.task_id] = {
@@ -144,7 +199,10 @@ export function rangeStateReducer(state: RangeLiveState, action: RangeAction): R
         records: detail.records,
         scorecard: detail.scorecard,
         logs: detail.logs.slice(-MAX_LOG_ENTRIES),
+        alerts: isSameRange ? state.alerts : [],
         tasks: nextTasks,
+        c2Paused: isSameRange ? state.c2Paused : false,
+        lastEventAt: isSameRange ? state.lastEventAt : null,
       };
     }
 
@@ -390,14 +448,17 @@ export function rangeStateReducer(state: RangeLiveState, action: RangeAction): R
         }
 
         case 'range_updated': {
-          const rawRange = payload.range ?? payload;
+          const rawRange =
+            payload.range && typeof payload.range === 'object' && !Array.isArray(payload.range)
+              ? (payload.range as Record<string, unknown>)
+              : payload;
           const summary = normalizeRangeSummary(rawRange);
           const nextTopology = payload.topology
             ? normalizeTopology(payload.topology)
             : state.topology;
           return {
             ...baseNext,
-            range: state.range ? { ...state.range, ...summary } : summary,
+            range: mergeRangeSummary(state.range, summary, rawRange, frame.range_id),
             topology: nextTopology,
           };
         }

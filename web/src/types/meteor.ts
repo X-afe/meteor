@@ -201,7 +201,7 @@ export interface ContainRequest {
 
 export interface TriageOrContainResponse {
   record: MTTDRecord;
-  scorecard: PurpleScorecardSummary;
+  scorecard?: PurpleScorecardSummary;
 }
 
 export interface C2ControlRequest {

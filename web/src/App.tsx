@@ -82,6 +82,8 @@ export function App() {
 
   const [wsStatus, setWsStatus] = useState<ConnectionStatus>('OFFLINE');
   const wsRef = useRef<MeteorWebSocketClient | null>(null);
+  const detailReqSeqRef = useRef(0);
+  const detailAbortRef = useRef<AbortController | null>(null);
 
   const [activeTab, setActiveTab] = useState<ViewTab>('overview');
   const [rangeState, dispatch] = useReducer(rangeStateReducer, undefined, createInitialRangeState);
@@ -126,6 +128,8 @@ export function App() {
           }
         }
       } else {
+        client.setToken(null);
+        setAuthToken(null);
         setAuthUser(null);
         setAuthError(null);
       }
@@ -213,17 +217,30 @@ export function App() {
 
   const fetchRangeDetail = useCallback(
     async (rangeId: string) => {
+      detailAbortRef.current?.abort();
+      const controller = new AbortController();
+      detailAbortRef.current = controller;
+      const reqSeq = ++detailReqSeqRef.current;
+
       setDetailLoading(true);
       setApiBannerError(null);
       try {
-        const detail = await client.getRangeDetail(rangeId);
+        const detail = await client.getRangeDetail(rangeId, controller.signal);
+        if (controller.signal.aborted || reqSeq !== detailReqSeqRef.current) {
+          return;
+        }
         dispatch({ type: 'HYDRATE_DETAIL', detail });
       } catch (err) {
+        if (controller.signal.aborted || reqSeq !== detailReqSeqRef.current) {
+          return;
+        }
         if (!handleSessionExpiry(err)) {
           setApiBannerError(err instanceof Error ? err.message : 'Failed to load range details.');
         }
       } finally {
-        setDetailLoading(false);
+        if (reqSeq === detailReqSeqRef.current) {
+          setDetailLoading(false);
+        }
       }
     },
     [client, handleSessionExpiry]
@@ -231,8 +248,9 @@ export function App() {
 
   useEffect(() => {
     if (!health || !isAuthenticated) return;
+    dispatch({ type: 'RESET' });
     if (!selectedRangeId) {
-      dispatch({ type: 'RESET' });
+      detailAbortRef.current?.abort();
       wsRef.current?.disconnect();
       setWsStatus('OFFLINE');
       return;
@@ -242,7 +260,7 @@ export function App() {
 
     const wsClient = new MeteorWebSocketClient({
       rangeId: selectedRangeId,
-      token: authToken,
+      token: authRequired ? authToken : null,
       apiBase,
       onFrame: (frame) => {
         dispatch({ type: 'WS_FRAME', frame });
@@ -255,12 +273,13 @@ export function App() {
     wsClient.connect();
 
     return () => {
+      detailAbortRef.current?.abort();
       wsClient.disconnect();
       if (wsRef.current === wsClient) {
         wsRef.current = null;
       }
     };
-  }, [apiBase, authToken, fetchRangeDetail, health, isAuthenticated, selectedRangeId]);
+  }, [apiBase, authRequired, authToken, fetchRangeDetail, health, isAuthenticated, selectedRangeId]);
 
   const handleSubmitTriage = useCallback(
     async (req: TriageRequest) => {
@@ -495,14 +514,17 @@ export function App() {
           {activeTab === 'overview' && (
             <div className="overview-stack">
               <TopologyVisualizer
+                rangeId={selectedRangeId}
                 topology={rangeState.topology}
                 agents={rangeState.agents}
                 records={rangeState.records}
                 logs={rangeState.logs}
+                tasks={rangeState.tasks}
                 canControlC2={operatorAllowed}
                 onAgentControl={handleAgentOrTaskC2}
               />
               <PurpleScorecard
+                rangeId={selectedRangeId}
                 scorecard={rangeState.scorecard}
                 records={rangeState.records}
                 alerts={rangeState.alerts}
@@ -526,10 +548,12 @@ export function App() {
 
           {activeTab === 'topology' && (
             <TopologyVisualizer
+              rangeId={selectedRangeId}
               topology={rangeState.topology}
               agents={rangeState.agents}
               records={rangeState.records}
               logs={rangeState.logs}
+              tasks={rangeState.tasks}
               canControlC2={operatorAllowed}
               onAgentControl={handleAgentOrTaskC2}
               expanded
@@ -538,6 +562,7 @@ export function App() {
 
           {activeTab === 'scorecard' && (
             <PurpleScorecard
+              rangeId={selectedRangeId}
               scorecard={rangeState.scorecard}
               records={rangeState.records}
               alerts={rangeState.alerts}

@@ -109,18 +109,19 @@ describe('rangeStateReducer WebSocket event merging', () => {
     expect(state.alerts).toHaveLength(1);
     expect(state.alerts[0].rule_id).toBe('60103');
 
-    // 5. MTTD + Triage + Containment updates recompute scorecard cleanly
+    // 5. MTTD + Triage + Containment partial updates preserve range_id and compute record durations
     state = rangeStateReducer(state, {
       type: 'WS_FRAME',
       frame: makeFrame('mttd_updated', {
         record: {
-          range_id: 'range-alpha',
           task_id: 'task-1',
           alerted_at: '2026-12-20T12:00:15Z',
           siem_provider: 'wazuh',
         },
       }),
     });
+    expect(state.records[0].range_id).toBe('range-alpha');
+    expect(state.records[0].mttd_sec).toBe(5);
     expect(state.scorecard.detected_steps).toBe(1);
     expect(state.scorecard.detection_rate_pct).toBe(100);
     expect(state.scorecard.mean_mttd_sec).toBe(5);
@@ -129,7 +130,6 @@ describe('rangeStateReducer WebSocket event merging', () => {
       type: 'WS_FRAME',
       frame: makeFrame('triage_updated', {
         record: {
-          range_id: 'range-alpha',
           task_id: 'task-1',
           triaged_at: '2026-12-20T12:00:35Z',
           triage_analyst: 'soc-lead',
@@ -137,6 +137,8 @@ describe('rangeStateReducer WebSocket event merging', () => {
         },
       }),
     });
+    expect(state.records[0].mttd_sec).toBe(5);
+    expect(state.records[0].mttt_sec).toBe(20);
     expect(state.scorecard.triaged_steps).toBe(1);
     expect(state.scorecard.mean_mttt_sec).toBe(20);
 
@@ -144,13 +146,16 @@ describe('rangeStateReducer WebSocket event merging', () => {
       type: 'WS_FRAME',
       frame: makeFrame('containment_updated', {
         record: {
-          range_id: 'range-alpha',
           task_id: 'task-1',
           contained_at: '2026-12-20T12:01:05Z',
           containment_action: 'host-isolated',
         },
       }),
     });
+    expect(state.records[0].range_id).toBe('range-alpha');
+    expect(state.records[0].mttd_sec).toBe(5);
+    expect(state.records[0].mttt_sec).toBe(20);
+    expect(state.records[0].mttc_sec).toBe(50);
     expect(state.scorecard.contained_steps).toBe(1);
     expect(state.scorecard.containment_rate_pct).toBe(100);
     expect(state.scorecard.mean_mttc_sec).toBe(50);
@@ -174,6 +179,76 @@ describe('rangeStateReducer WebSocket event merging', () => {
     });
     expect(state.agents['target-win01'].connected).toBe(false);
     expect(state.agents['target-win01'].active_workers).toBe(0);
+  });
+
+  it('preserves range metadata on partial range_updated and resets cross-range state on HYDRATE_DETAIL', () => {
+    let state = rangeStateReducer(createInitialRangeState(), {
+      type: 'HYDRATE_DETAIL',
+      detail: {
+        range: {
+          range_id: 'range-alpha',
+          name: 'Alpha Lab',
+          status: 'running',
+          owner_id: 'u-1',
+          node_count: 3,
+        },
+        topology: { networks: [], nodes: [] },
+        agents: [],
+        scorecard: createInitialRangeState().scorecard,
+        records: [],
+        logs: [],
+      },
+    });
+
+    // Partial range_updated must keep existing range_id, name, owner_id, and node_count
+    state = rangeStateReducer(state, {
+      type: 'WS_FRAME',
+      frame: makeFrame('range_updated', { status: 'paused' }),
+    });
+    expect(state.range).toMatchObject({
+      range_id: 'range-alpha',
+      name: 'Alpha Lab',
+      status: 'paused',
+      owner_id: 'u-1',
+      node_count: 3,
+    });
+
+    // Add alert, task, and paused state to range-alpha
+    state = rangeStateReducer(state, { type: 'SET_C2_PAUSED', paused: true });
+    state = rangeStateReducer(state, {
+      type: 'WS_FRAME',
+      frame: makeFrame('alert', {
+        alert_id: 'al-alpha',
+        provider: 'wazuh',
+        source_ip: '10.0.0.10',
+        rule_id: '100',
+        description: 'Alpha alert',
+        mitre_ids: ['T1082'],
+      }),
+    });
+    state = rangeStateReducer(state, {
+      type: 'WS_FRAME',
+      frame: makeFrame('task_queued', { task_id: 't-alpha', agent_id: 'bot-a' }),
+    });
+    expect(state.alerts).toHaveLength(1);
+    expect(state.tasks['t-alpha']).toBeDefined();
+
+    // Hydrating a different range must not leak range-alpha's alerts, tasks, or c2Paused
+    state = rangeStateReducer(state, {
+      type: 'HYDRATE_DETAIL',
+      detail: {
+        range: { range_id: 'range-beta', name: 'Beta Lab', status: 'running' },
+        topology: { networks: [], nodes: [] },
+        agents: [],
+        scorecard: createInitialRangeState().scorecard,
+        records: [],
+        logs: [],
+      },
+    });
+    expect(state.range?.range_id).toBe('range-beta');
+    expect(state.alerts).toHaveLength(0);
+    expect(Object.keys(state.tasks)).toHaveLength(0);
+    expect(state.c2Paused).toBe(false);
   });
 });
 

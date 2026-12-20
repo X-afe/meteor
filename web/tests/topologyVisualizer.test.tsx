@@ -202,4 +202,45 @@ describe('TopologyVisualizer component', () => {
     expect(screen.getByRole('button', { name: /Abort/i })).toBeDisabled();
     expect(screen.getByText(/Operator or Admin role required/i)).toBeInTheDocument();
   });
+
+  it('dispatches queued task_id on Prioritize, clears feedback on node switch, and pans safely', async () => {
+    const onAgentControl = vi.fn(async () => {});
+    render(
+      <TopologyVisualizer
+        rangeId="rng-1"
+        topology={SAMPLE_TOPOLOGY}
+        agents={SAMPLE_AGENTS}
+        records={SAMPLE_RECORDS}
+        logs={SAMPLE_LOGS}
+        tasks={{
+          'queued-task-77': {
+            task_id: 'queued-task-77',
+            agent_id: 'attacker-bot',
+            mitre_technique_id: 'T1082',
+            status: 'queued',
+          },
+        }}
+        canControlC2={true}
+        onAgentControl={onAgentControl}
+      />
+    );
+
+    // Fast pointer drag + release on SVG canvas must not crash
+    const svg = screen.getByRole('img', { name: /Network topology/i });
+    fireEvent.pointerDown(svg, { button: 0, clientX: 100, clientY: 100, pointerId: 1 });
+    fireEvent.pointerMove(svg, { clientX: 160, clientY: 140, pointerId: 1 });
+    fireEvent.pointerUp(svg, { clientX: 160, clientY: 140, pointerId: 1 });
+
+    // Select attacker-bot and click Prioritize -> must send queued-task-77
+    fireEvent.click(screen.getByTestId('topo-node-attacker-bot'));
+    fireEvent.click(screen.getByRole('button', { name: /Prioritize/i }));
+    await waitFor(() => {
+      expect(onAgentControl).toHaveBeenCalledWith('attacker-bot', 'prioritize', 'queued-task-77');
+      expect(screen.getByRole('status')).toHaveTextContent(/Dispatched PRIORITIZE/i);
+    });
+
+    // Switching to another node clears previous action feedback
+    fireEvent.click(screen.getByTestId('topo-node-target-win01'));
+    expect(screen.queryByRole('status')).not.toBeInTheDocument();
+  });
 });

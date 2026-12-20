@@ -130,7 +130,7 @@ describe('MeteorApiClient', () => {
       notes: 'Confirmed net user discovery',
     });
     expect(triaged.record.mttt_sec).toBe(20);
-    expect(triaged.scorecard.triage_rate_pct).toBe(100);
+    expect(triaged.scorecard?.triage_rate_pct).toBe(100);
 
     const contained = await client.submitContain('rng-1', {
       task_id: 'step-1',
@@ -189,5 +189,27 @@ describe('MeteorApiClient', () => {
       status: 0,
       code: 'NETWORK_ERROR',
     });
+  });
+
+  it('returns undefined scorecard when /triage or /contain omits scorecard in response', async () => {
+    const fetchImpl: typeof fetch = vi.fn(async () =>
+      jsonResponse({
+        record: {
+          range_id: 'rng-1',
+          task_id: 'step-9',
+          started_at: '2026-12-20T10:00:00Z',
+          alerted_at: '2026-12-20T10:00:03Z',
+          triaged_at: '2026-12-20T10:00:13Z',
+        },
+      })
+    );
+    const client = new MeteorApiClient({ baseUrl: '/api/v1', token: 'tok', fetchImpl });
+    const res = await client.submitTriage('rng-1', {
+      task_id: 'step-9',
+      analyst: 'alice',
+      notes: 'ok',
+    });
+    expect(res.scorecard).toBeUndefined();
+    expect(res.record.mttt_sec).toBe(10);
   });
 });

@@ -131,6 +131,16 @@ export function C2Console({
 
   const logScrollRef = useRef<HTMLDivElement | null>(null);
 
+  // Reset range-scoped filters, feedback, and kill-switch confirmation on range switch.
+  useEffect(() => {
+    setAgentFilter('all');
+    setSearchQuery('');
+    setStreamFilter('all');
+    setControlFeedback(null);
+    setConfirmKillOpen(false);
+    setBusyCmd(null);
+  }, [rangeId]);
+
   const taskList = useMemo(() => {
     const order: Record<ActiveTask['status'], number> = {
       running: 0,
