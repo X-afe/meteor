@@ -590,3 +590,53 @@ func TestC2PopulatesEmptySubsequentAgentIDFromAuthenticatedStream(t *testing.T) 
 		t.Fatalf("expected PermissionDenied for mismatched AgentId, got %v", err)
 	}
 }
+
+func TestC2EmitsTaskQueuedAndAgentDisconnectedEvents(t *testing.T) {
+	srv := NewServer()
+	if resp, err := srv.Register(ctxWithPeerCN("bot-events"), &c2v1.RegisterRequest{
+		AgentId:      "bot-events",
+		ProtoVersion: "v1",
+	}); err != nil || !resp.GetAccepted() {
+		t.Fatalf("Register: resp=%+v err=%v", resp, err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	events, unsub := srv.SubscribeEvents(ctx)
+	defer unsub()
+
+	sender, _, err := srv.attachStream("bot-events")
+	if err != nil {
+		t.Fatalf("attachStream: %v", err)
+	}
+
+	if err := srv.DispatchTask(ctx, "bot-events", ports.TaskDispatch{
+		TaskID:           "queued-task-1",
+		MitreTechniqueID: "T1033",
+		TargetHost:       "10.250.0.10",
+		Executor:         "bash",
+		Payload:          "id",
+	}); err != nil {
+		t.Fatalf("DispatchTask: %v", err)
+	}
+
+	select {
+	case evt := <-events:
+		if evt.Kind != EventTaskQueued || evt.TaskID != "queued-task-1" || evt.AgentID != "bot-events" {
+			t.Fatalf("expected EventTaskQueued for queued-task-1, got %+v", evt)
+		}
+	case <-ctx.Done():
+		t.Fatalf("timed out waiting for EventTaskQueued")
+	}
+
+	srv.detachStream("bot-events", sender)
+
+	select {
+	case evt := <-events:
+		if evt.Kind != EventAgentDisconnected || evt.AgentID != "bot-events" {
+			t.Fatalf("expected EventAgentDisconnected for bot-events, got %+v", evt)
+		}
+	case <-ctx.Done():
+		t.Fatalf("timed out waiting for EventAgentDisconnected")
+	}
+}

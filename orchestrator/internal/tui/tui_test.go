@@ -18,8 +18,10 @@ import (
 )
 
 type stubTUIController struct {
-	sent  []ports.ControlDirective
-	pings []string
+	agents []ports.AgentInfo
+	sent   []ports.ControlDirective
+	target []string
+	pings  []string
 }
 
 func (s *stubTUIController) WaitForAgent(_ context.Context, agentID string) (ports.AgentInfo, error) {
@@ -27,6 +29,9 @@ func (s *stubTUIController) WaitForAgent(_ context.Context, agentID string) (por
 }
 
 func (s *stubTUIController) ListAgents() []ports.AgentInfo {
+	if s.agents != nil {
+		return s.agents
+	}
 	return []ports.AgentInfo{{AgentID: "attacker-bot", Connected: true}}
 }
 
@@ -34,7 +39,8 @@ func (s *stubTUIController) DispatchTask(_ context.Context, _ string, _ ports.Ta
 	return nil
 }
 
-func (s *stubTUIController) SendControl(_ context.Context, _ string, d ports.ControlDirective) error {
+func (s *stubTUIController) SendControl(_ context.Context, agentID string, d ports.ControlDirective) error {
+	s.target = append(s.target, agentID)
 	s.sent = append(s.sent, d)
 	return nil
 }
@@ -153,7 +159,7 @@ func TestTUIModelRenderAndControls(t *testing.T) {
 		}
 	}
 
-	// Trigger ping 'i' and prioritize '+'.
+	// Trigger ping 'i'.
 	next, cmd = m.Update(tea.KeyPressMsg{Code: 'i', Text: "i"})
 	m = next.(Model)
 	if cmd == nil {
@@ -164,14 +170,63 @@ func TestTUIModelRenderAndControls(t *testing.T) {
 		t.Fatalf("expected Ping sent to attacker-bot, got %+v", ctrl.pings)
 	}
 
+	// Pressing '+' when no task is queued (only step-1 is running) must not send Prioritize.
+	next, cmd = m.Update(tea.KeyPressMsg{Code: '+', Text: "+"})
+	m = next.(Model)
+	if cmd != nil || !strings.Contains(m.statusBanner, "No queued tasks") {
+		t.Fatalf("expected no-op prioritize when no task is queued, got cmd=%v banner=%q", cmd != nil, m.statusBanner)
+	}
+
+	// Enqueue step-2 and verify '+' targets queued task step-2.
+	next, _ = m.Update(AgentEventMsg{Event: ports.AgentEvent{
+		AgentID:          "attacker-bot",
+		Kind:             eventTaskQueued,
+		TaskID:           "step-2",
+		MitreTechniqueID: "T1087.002",
+		TargetHost:       "10.250.0.10",
+	}})
+	m = next.(Model)
+
 	next, cmd = m.Update(tea.KeyPressMsg{Code: '+', Text: "+"})
 	m = next.(Model)
 	if cmd == nil {
-		t.Fatalf("expected prioritize cmd")
+		t.Fatalf("expected prioritize cmd for queued task step-2")
 	}
 	_ = cmd()
-	if len(ctrl.sent) != 3 || ctrl.sent[2].Action != ports.ControlActionPrioritize || ctrl.sent[2].TaskID != "step-1" {
-		t.Fatalf("expected Prioritize directive for step-1, got %+v", ctrl.sent)
+	if len(ctrl.sent) != 3 || ctrl.sent[2].Action != ports.ControlActionPrioritize || ctrl.sent[2].TaskID != "step-2" {
+		t.Fatalf("expected Prioritize directive for queued step-2, got %+v", ctrl.sent)
+	}
+
+	// Per-task pause ('P') and resume ('R') target queued task step-2.
+	next, cmd = m.Update(tea.KeyPressMsg{Code: 'P', Text: "P"})
+	m = next.(Model)
+	if cmd == nil {
+		t.Fatalf("expected per-task pause cmd")
+	}
+	_ = cmd()
+	if len(ctrl.sent) != 4 || ctrl.sent[3].Action != ports.ControlActionPause || ctrl.sent[3].TaskID != "step-2" {
+		t.Fatalf("expected per-task Pause for step-2, got %+v", ctrl.sent)
+	}
+
+	next, cmd = m.Update(tea.KeyPressMsg{Code: 'R', Text: "R"})
+	m = next.(Model)
+	if cmd == nil {
+		t.Fatalf("expected per-task resume cmd")
+	}
+	_ = cmd()
+	if len(ctrl.sent) != 5 || ctrl.sent[4].Action != ports.ControlActionResume || ctrl.sent[4].TaskID != "step-2" {
+		t.Fatalf("expected per-task Resume for step-2, got %+v", ctrl.sent)
+	}
+
+	// Per-task abort ('x') targets running task step-1 without setting GlobalKillSwitch.
+	next, cmd = m.Update(tea.KeyPressMsg{Code: 'x', Text: "x"})
+	m = next.(Model)
+	if cmd == nil {
+		t.Fatalf("expected per-task abort cmd")
+	}
+	_ = cmd()
+	if len(ctrl.sent) != 6 || ctrl.sent[5].Action != ports.ControlActionAbort || ctrl.sent[5].TaskID != "step-1" || ctrl.sent[5].GlobalKillSwitch {
+		t.Fatalf("expected per-task Abort for step-1, got %+v", ctrl.sent)
 	}
 
 	// Verify quit keybinding.
@@ -179,6 +234,83 @@ func TestTUIModelRenderAndControls(t *testing.T) {
 	m = next.(Model)
 	if !m.quitting || quitCmd == nil {
 		t.Fatalf("expected quitting=true and tea.Quit cmd")
+	}
+}
+
+func TestTUIZeroConnectedAgentsAndDisconnectState(t *testing.T) {
+	emptyCtrl := &stubTUIController{agents: []ports.AgentInfo{}}
+	rs := ports.RangeState{
+		RangeID: "disc-lab",
+		Name:    "disc-lab",
+		Status:  "running",
+		Topology: domain.Topology{
+			Nodes: []domain.Node{
+				{
+					ID:         "attacker-bot",
+					Roles:      []string{"meteor-bot"},
+					Interfaces: []domain.NodeInterface{{Network: "mgmt-net", IP: "10.250.0.30"}},
+				},
+			},
+		},
+	}
+
+	m := NewModel(rs, emptyCtrl, nil)
+
+	// Control and ping with 0 connected agents must report "no connected agents", not "acknowledged".
+	next, cmd := m.Update(tea.KeyPressMsg{Code: 'p', Text: "p"})
+	m = next.(Model)
+	resMsg := cmd()
+	next, _ = m.Update(resMsg)
+	m = next.(Model)
+	if !strings.Contains(m.statusBanner, "no connected agents") {
+		t.Fatalf("expected 'no connected agents' banner on pause, got %q", m.statusBanner)
+	}
+
+	next, cmd = m.Update(tea.KeyPressMsg{Code: 'i', Text: "i"})
+	m = next.(Model)
+	resMsg = cmd()
+	next, _ = m.Update(resMsg)
+	m = next.(Model)
+	if !strings.Contains(m.statusBanner, "no connected agents") {
+		t.Fatalf("expected 'no connected agents' banner on ping, got %q", m.statusBanner)
+	}
+
+	// Connect attacker-bot via heartbeat, then disconnect via agent_disconnected event.
+	next, _ = m.Update(AgentEventMsg{Event: ports.AgentEvent{
+		AgentID: "attacker-bot",
+		Kind:    ports.EventHeartbeat,
+		CPUPct:  10.0,
+	}})
+	m = next.(Model)
+	if !m.agents["attacker-bot"].Connected {
+		t.Fatalf("expected attacker-bot Connected=true after heartbeat")
+	}
+	if !strings.Contains(m.View().Content, "[C2:ONLINE]") {
+		t.Fatalf("expected [C2:ONLINE] in view:\n%s", m.View().Content)
+	}
+
+	next, _ = m.Update(AgentEventMsg{Event: ports.AgentEvent{
+		AgentID: "attacker-bot",
+		Kind:    eventAgentDisconnected,
+	}})
+	m = next.(Model)
+	if m.agents["attacker-bot"].Connected {
+		t.Fatalf("expected attacker-bot Connected=false after agent_disconnected event")
+	}
+	if !strings.Contains(m.View().Content, "[C2:OFFLINE]") {
+		t.Fatalf("expected [C2:OFFLINE] in view after disconnect:\n%s", m.View().Content)
+	}
+
+	// Reconnect then simulate C2 stream closure -> marks all agents disconnected.
+	next, _ = m.Update(AgentEventMsg{Event: ports.AgentEvent{
+		AgentID: "attacker-bot",
+		Kind:    ports.EventHeartbeat,
+	}})
+	m = next.(Model)
+	next, _ = m.Update(c2SubClosedMsg{})
+	m = next.(Model)
+	if m.agents["attacker-bot"].Connected {
+		t.Fatalf("expected attacker-bot Connected=false after c2SubClosedMsg")
 	}
 }
 

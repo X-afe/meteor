@@ -26,6 +26,16 @@ impl From<ExecutorType> for RunExecutor {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ArtDependency {
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub prereq_command: Option<String>,
+    #[serde(default)]
+    pub get_prereq_command: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedPayload {
     pub command: String,
@@ -33,6 +43,9 @@ pub struct ResolvedPayload {
     pub executor: RunExecutor,
     pub test_name: Option<String>,
     pub process_cmd_hash: String,
+    pub elevation_required: bool,
+    pub dependencies: Vec<ArtDependency>,
+    pub dependency_executor: Option<RunExecutor>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -53,6 +66,12 @@ struct ArtAtomicTest {
     #[serde(default)]
     input_arguments: HashMap<String, ArtInputArg>,
     #[serde(default)]
+    elevation_required: bool,
+    #[serde(default)]
+    dependency_executor_name: Option<String>,
+    #[serde(default)]
+    dependencies: Vec<ArtDependency>,
+    #[serde(default)]
     executor: Option<ArtExecutor>,
 }
 
@@ -65,6 +84,8 @@ struct ArtInputArg {
 #[derive(Debug, Deserialize)]
 struct ArtExecutor {
     name: String,
+    #[serde(default)]
+    elevation_required: bool,
     #[serde(default)]
     command: Option<String>,
     #[serde(default)]
@@ -110,6 +131,9 @@ pub fn resolve_payload(
         cleanup_command: None,
         executor,
         test_name: None,
+        elevation_required: false,
+        dependencies: Vec::new(),
+        dependency_executor: None,
     })
 }
 
@@ -175,12 +199,40 @@ fn resolve_art_document(
         }
     });
 
+    let dependencies = test
+        .dependencies
+        .iter()
+        .map(|dep| ArtDependency {
+            description: dep.description.trim().to_string(),
+            prereq_command: dep
+                .prereq_command
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| interpolate_variables(s, &vars)),
+            get_prereq_command: dep
+                .get_prereq_command
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| interpolate_variables(s, &vars)),
+        })
+        .collect();
+
+    let dependency_executor = test
+        .dependency_executor_name
+        .as_deref()
+        .and_then(map_art_executor);
+
     Ok(ResolvedPayload {
         process_cmd_hash: compute_cmd_hash(&rendered),
         command: rendered,
         cleanup_command: cleanup,
         executor,
         test_name: Some(test.name.clone()),
+        elevation_required: test.elevation_required || art_exec.elevation_required,
+        dependencies,
+        dependency_executor,
     })
 }
 
@@ -398,5 +450,98 @@ atomic_tests:
         let bad_yaml = "attack_technique: T1087.001\natomic_tests:\n  - name: [unclosed\n";
         let err = resolve_payload(bad_yaml, ExecutorType::Bash, "linux", None).unwrap_err();
         assert!(err.contains("invalid ART YAML payload"), "got: {err}");
+    }
+
+    #[test]
+    fn parses_elevation_required_dependencies_input_args_and_art_test_selector() {
+        let art_yaml = r##"
+attack_technique: T1003.008
+display_name: OS Credential Dumping
+atomic_tests:
+  - name: Unprivileged Check
+    supported_platforms:
+      - linux
+    executor:
+      name: bash
+      command: "id"
+  - name: Shadow Read With Dependencies
+    supported_platforms:
+      - linux
+    input_arguments:
+      target_file:
+        default: /etc/shadow
+      tool_name:
+        default: cat
+    dependency_executor_name: bash
+    dependencies:
+      - description: "Ensure reader tool exists"
+        prereq_command: "command -v #{tool_name}"
+        get_prereq_command: "echo install #{tool_name}"
+    executor:
+      name: bash
+      elevation_required: true
+      command: "#{tool_name} #{target_file}"
+      cleanup_command: "echo done #{target_file}"
+  - name: Top Level Elevation Flag
+    supported_platforms:
+      - linux
+    elevation_required: true
+    executor:
+      name: bash
+      command: "whoami"
+"##;
+
+        let first =
+            resolve_payload(art_yaml, ExecutorType::Unspecified, "linux", Some("1")).unwrap();
+        assert_eq!(first.test_name.as_deref(), Some("Unprivileged Check"));
+        assert!(!first.elevation_required);
+        assert!(first.dependencies.is_empty());
+        assert!(first.dependency_executor.is_none());
+
+        let second = resolve_payload(
+            art_yaml,
+            ExecutorType::Unspecified,
+            "linux",
+            Some("shadow read with dependencies"),
+        )
+        .unwrap();
+        assert_eq!(
+            second.test_name.as_deref(),
+            Some("Shadow Read With Dependencies")
+        );
+        assert!(second.elevation_required);
+        assert_eq!(second.command, "cat /etc/shadow");
+        assert_eq!(
+            second.cleanup_command.as_deref(),
+            Some("echo done /etc/shadow")
+        );
+        assert_eq!(second.dependency_executor, Some(RunExecutor::Bash));
+        assert_eq!(second.dependencies.len(), 1);
+        assert_eq!(
+            second.dependencies[0].description,
+            "Ensure reader tool exists"
+        );
+        assert_eq!(
+            second.dependencies[0].prereq_command.as_deref(),
+            Some("command -v cat")
+        );
+        assert_eq!(
+            second.dependencies[0].get_prereq_command.as_deref(),
+            Some("echo install cat")
+        );
+
+        let third =
+            resolve_payload(art_yaml, ExecutorType::Unspecified, "linux", Some("3")).unwrap();
+        assert_eq!(third.test_name.as_deref(), Some("Top Level Elevation Flag"));
+        assert!(third.elevation_required);
+
+        let missing = resolve_payload(
+            art_yaml,
+            ExecutorType::Unspecified,
+            "linux",
+            Some("Does Not Exist"),
+        )
+        .unwrap_err();
+        assert!(missing.contains("art_test='Does Not Exist'"));
     }
 }

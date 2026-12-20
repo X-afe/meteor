@@ -33,9 +33,20 @@ func NewDashboard(
 	return &Dashboard{model: m}
 }
 
+// Model returns the underlying Bubble Tea v2 command center model.
+func (d *Dashboard) Model() coretui.Model {
+	return d.model
+}
+
 // Run launches the Bubble Tea v2 terminal UI loop until quit or context cancellation.
 func (d *Dashboard) Run(ctx context.Context) error {
-	prog := tea.NewProgram(d.model, tea.WithContext(ctx))
+	return d.RunWithOptions(ctx)
+}
+
+// RunWithOptions launches the Bubble Tea v2 terminal UI loop with additional program options.
+func (d *Dashboard) RunWithOptions(ctx context.Context, opts ...tea.ProgramOption) error {
+	progOpts := append([]tea.ProgramOption{tea.WithContext(ctx)}, opts...)
+	prog := tea.NewProgram(d.model, progOpts...)
 	_, err := prog.Run()
 	return err
 }

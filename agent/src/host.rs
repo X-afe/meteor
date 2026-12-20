@@ -21,6 +21,11 @@ pub fn collect_register_request(agent_id: &str) -> RegisterRequest {
     }
 }
 
+/// Returns true when the current agent process holds elevated privileges (root or admin).
+pub fn is_elevated() -> bool {
+    matches!(detect_privilege_level().as_str(), "root" | "admin")
+}
+
 /// Samples current host CPU and memory metrics for periodic heartbeat telemetry.
 pub fn collect_heartbeat(active_workers: u32, queue_depth: u32) -> Heartbeat {
     Heartbeat {

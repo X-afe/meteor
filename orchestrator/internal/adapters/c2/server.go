@@ -28,6 +28,13 @@ var _ ports.AgentC2Port = (*Server)(nil)
 
 const outboundQueueCap = 64
 
+const (
+	// EventTaskQueued is published when DispatchTask enqueues an ExecuteTask command for an agent.
+	EventTaskQueued ports.AgentEventKind = "task_queued"
+	// EventAgentDisconnected is published when an agent's ControlStream detaches or stops.
+	EventAgentDisconnected ports.AgentEventKind = "agent_disconnected"
+)
+
 type streamSender struct {
 	ch     chan *c2v1.CoreCommand
 	closed chan struct{}
@@ -131,14 +138,25 @@ func (s *Server) Stop() {
 	s.mu.Lock()
 	srv := s.grpcServer
 	s.grpcServer = nil
-	for _, sess := range s.agents {
+	var disconnected []string
+	for id, sess := range s.agents {
 		if sess.sender != nil {
 			sess.sender.close()
 			sess.sender = nil
 		}
-		sess.info.Connected = false
+		if sess.info.Connected {
+			sess.info.Connected = false
+			disconnected = append(disconnected, id)
+		}
 	}
 	s.mu.Unlock()
+
+	for _, id := range disconnected {
+		s.publishEvent(ports.AgentEvent{
+			AgentID: id,
+			Kind:    EventAgentDisconnected,
+		})
+	}
 
 	if srv != nil {
 		done := make(chan struct{})
@@ -303,13 +321,23 @@ func (s *Server) attachStream(agentID string) (*streamSender, ports.AgentInfo, e
 
 func (s *Server) detachStream(agentID string, sender *streamSender) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
+	detached := false
 	sess, ok := s.agents[agentID]
 	if ok && sess.sender == sender {
 		sess.sender.close()
 		sess.sender = nil
-		sess.info.Connected = false
+		if sess.info.Connected {
+			sess.info.Connected = false
+			detached = true
+		}
+	}
+	s.mu.Unlock()
+
+	if detached {
+		s.publishEvent(ports.AgentEvent{
+			AgentID: agentID,
+			Kind:    EventAgentDisconnected,
+		})
 	}
 }
 
@@ -397,7 +425,17 @@ func (s *Server) DispatchTask(ctx context.Context, agentID string, task ports.Ta
 			},
 		},
 	}
-	return s.sendCommand(ctx, agentID, cmd)
+	if err := s.sendCommand(ctx, agentID, cmd); err != nil {
+		return err
+	}
+	s.publishEvent(ports.AgentEvent{
+		AgentID:          agentID,
+		Kind:             EventTaskQueued,
+		TaskID:           task.TaskID,
+		TargetHost:       task.TargetHost,
+		MitreTechniqueID: task.MitreTechniqueID,
+	})
+	return nil
 }
 
 // SendControl queues a Pause, Resume, Prioritize, or Abort CoreCommand for agentID.

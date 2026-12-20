@@ -241,11 +241,13 @@ func newLoadCmd(v *viper.Viper) *cobra.Command {
 				return ""
 			}
 
+			atk := engine.NewAttackEngine(c2Srv, store)
+			atk.SetExternalHeartbeatRecorder(true)
+			atk.SetImageOSResolver(osResolver)
+			atk.SetScenarioDir(filepath.Dir(path))
+
 			atkResCh := make(chan loadAttackResult, 1)
 			go func() {
-				atk := engine.NewAttackEngine(c2Srv, store)
-				atk.SetExternalHeartbeatRecorder(true)
-				atk.SetImageOSResolver(osResolver)
 				outcomes, runErr := atk.RunScenario(runCtx, rangeID, rs.Topology, sc)
 				atkResCh <- loadAttackResult{outcomes: outcomes, err: runErr}
 			}()
@@ -269,7 +271,8 @@ func newLoadCmd(v *viper.Viper) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			scorecard := engine.ComputeScorecard(records)
+			scopedRecords := engine.FilterMTTDRecordsByTaskIDs(records, atk.DispatchedTaskIDs())
+			scorecard := engine.ComputeScorecard(scopedRecords)
 			if stepCount == 0 {
 				stepCount = scorecard.TotalSteps
 			}

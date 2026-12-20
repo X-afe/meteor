@@ -9,7 +9,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::art::resolve_payload;
 use crate::executor::{LogChunk, run_command};
-use crate::host::collect_heartbeat;
+use crate::host::{collect_heartbeat, is_elevated};
 use crate::proto::c2v1::{
     AgentEvent, ControlAction, ControlActionType, CoreCommand, ExecuteTask, ExecutorType,
     TaskCompleted, TaskLog, TaskStarted, agent_event, core_command,
@@ -210,14 +210,32 @@ impl Scheduler {
                 }
             }
             ControlActionType::Abort => {
-                if !action.task_id.is_empty() {
-                    if let Some(task) = self.running.get(&action.task_id) {
+                let task_id = action.task_id.trim();
+                if !task_id.is_empty() {
+                    if let Some(task) = self.running.get(task_id) {
                         let _ = task.abort_tx.send(true);
-                    } else if self.remove_queued(&action.task_id) {
-                        self.paused_tasks.remove(&action.task_id);
-                        self.emit_aborted(&action.task_id, "aborted while queued")
-                            .await;
+                    } else if self.remove_queued(task_id) {
+                        self.paused_tasks.remove(task_id);
+                        self.emit_aborted(task_id, "aborted while queued").await;
+                    } else {
+                        self.emit_task_log(
+                            task_id,
+                            "stderr",
+                            &format!(
+                                "abort ignored: task '{task_id}' is neither running nor queued"
+                            ),
+                        )
+                        .await;
                     }
+                } else if !self.running.is_empty() {
+                    self.abort_all_running().await;
+                } else {
+                    self.emit_task_log(
+                        "",
+                        "stderr",
+                        "abort ignored: no running task matched empty task_id",
+                    )
+                    .await;
                 }
             }
             ControlActionType::Unspecified => {}
@@ -300,6 +318,41 @@ impl Scheduler {
             process_cmd_hash: resolved.process_cmd_hash.clone(),
         }))
         .await;
+
+        if resolved.elevation_required && !is_elevated() {
+            let label = resolved.test_name.as_deref().unwrap_or(&task.task_id);
+            self.emit_task_log(
+                &task.task_id,
+                "stderr",
+                &format!(
+                    "warning: atomic test '{label}' requires elevated privileges but agent is running unprivileged"
+                ),
+            )
+            .await;
+        }
+        if !resolved.dependencies.is_empty() {
+            let summary: Vec<&str> = resolved
+                .dependencies
+                .iter()
+                .map(|d| {
+                    if d.description.is_empty() {
+                        "unnamed dependency"
+                    } else {
+                        d.description.as_str()
+                    }
+                })
+                .collect();
+            self.emit_task_log(
+                &task.task_id,
+                "stdout",
+                &format!(
+                    "[art] {} dependency requirement(s): {}",
+                    resolved.dependencies.len(),
+                    summary.join("; ")
+                ),
+            )
+            .await;
+        }
 
         let (abort_tx, mut abort_rx) = tokio::sync::watch::channel(false);
 
@@ -426,6 +479,15 @@ impl Scheduler {
             exit_code: -1,
             finished_at_rfc3339: Utc::now().to_rfc3339(),
             error_message: reason.to_string(),
+        }))
+        .await;
+    }
+
+    async fn emit_task_log(&self, task_id: &str, stream: &str, chunk: &str) {
+        self.send_event(agent_event::Kind::TaskLog(TaskLog {
+            task_id: task_id.to_string(),
+            stream: stream.to_string(),
+            chunk: chunk.to_string(),
         }))
         .await;
     }
@@ -822,5 +884,300 @@ atomic_tests:
             saw_completed,
             "expected TaskCompleted emitted before Scheduler::run exited"
         );
+    }
+
+    #[tokio::test]
+    async fn per_task_pause_and_resume_holds_only_targeted_task() {
+        let (event_tx, mut event_rx) = mpsc::channel(64);
+        let mut sched = Scheduler::new("bot-1".to_string(), 1, event_tx);
+
+        // Pause only t-held before enqueuing t-held (high priority) and t-free (low priority).
+        sched
+            .handle_command(mk_control(ControlActionType::Pause, "t-held", false))
+            .await;
+        assert!(!sched.is_paused_global());
+
+        sched
+            .handle_command(CoreCommand {
+                kind: Some(core_command::Kind::ExecuteTask(mk_task(
+                    "t-held",
+                    "echo held",
+                    10,
+                ))),
+            })
+            .await;
+        assert_eq!(sched.active_workers(), 0);
+        assert_eq!(sched.queue_depth(), 1);
+
+        sched
+            .handle_command(CoreCommand {
+                kind: Some(core_command::Kind::ExecuteTask(mk_task(
+                    "t-free",
+                    "echo free",
+                    1,
+                ))),
+            })
+            .await;
+
+        let mut started = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            tokio::select! {
+                Some(done_id) = sched.done_rx.recv() => {
+                    sched.running.remove(&done_id);
+                    sched.dispatch_ready().await;
+                    if done_id == "t-free" {
+                        break;
+                    }
+                }
+                Some(evt) = event_rx.recv() => {
+                    if let Some(agent_event::Kind::TaskStarted(s)) = evt.kind {
+                        started.push(s.task_id);
+                    }
+                }
+            }
+        }
+        assert_eq!(started, vec!["t-free"]);
+        assert_eq!(sched.queue_depth(), 1);
+
+        // Resume t-held and verify it runs.
+        sched
+            .handle_command(mk_control(ControlActionType::Resume, "t-held", false))
+            .await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let mut held_completed = false;
+        while tokio::time::Instant::now() < deadline && !held_completed {
+            tokio::select! {
+                Some(done_id) = sched.done_rx.recv() => {
+                    sched.running.remove(&done_id);
+                    if done_id == "t-held" {
+                        held_completed = true;
+                    }
+                }
+                Some(evt) = event_rx.recv() => {
+                    if let Some(agent_event::Kind::TaskStarted(s)) = evt.kind {
+                        started.push(s.task_id);
+                    }
+                }
+            }
+        }
+        assert!(held_completed);
+        assert_eq!(started, vec!["t-free", "t-held"]);
+    }
+
+    #[tokio::test]
+    async fn per_task_abort_handles_queued_running_and_unknown_tasks() {
+        let (event_tx, mut event_rx) = mpsc::channel(64);
+        let mut sched = Scheduler::new("bot-1".to_string(), 1, event_tx);
+
+        sched
+            .handle_command(CoreCommand {
+                kind: Some(core_command::Kind::ExecuteTask(mk_task(
+                    "t-run", "sleep 15", 5,
+                ))),
+            })
+            .await;
+        sched
+            .handle_command(CoreCommand {
+                kind: Some(core_command::Kind::ExecuteTask(mk_task(
+                    "t-q",
+                    "echo queued",
+                    1,
+                ))),
+            })
+            .await;
+        assert_eq!(sched.active_workers(), 1);
+        assert_eq!(sched.queue_depth(), 1);
+
+        // Abort queued task first.
+        sched
+            .handle_command(mk_control(ControlActionType::Abort, "t-q", false))
+            .await;
+        assert_eq!(sched.queue_depth(), 0);
+        assert_eq!(sched.active_workers(), 1);
+
+        // Abort unknown task ID emits stderr log instead of silent drop.
+        sched
+            .handle_command(mk_control(ControlActionType::Abort, "t-missing", false))
+            .await;
+
+        // Abort running task.
+        sched
+            .handle_command(mk_control(ControlActionType::Abort, "t-run", false))
+            .await;
+
+        let mut aborted_ids = Vec::new();
+        let mut saw_unknown_log = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while (aborted_ids.len() < 2 || !saw_unknown_log) && tokio::time::Instant::now() < deadline
+        {
+            if let Ok(Some(evt)) =
+                tokio::time::timeout(Duration::from_millis(500), event_rx.recv()).await
+            {
+                match evt.kind {
+                    Some(agent_event::Kind::TaskCompleted(done)) => {
+                        assert_ne!(done.exit_code, 0);
+                        aborted_ids.push(done.task_id);
+                    }
+                    Some(agent_event::Kind::TaskLog(log))
+                        if log.task_id == "t-missing" && log.stream == "stderr" =>
+                    {
+                        saw_unknown_log = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(aborted_ids.contains(&"t-q".to_string()));
+        assert!(aborted_ids.contains(&"t-run".to_string()));
+        assert!(saw_unknown_log);
+        assert!(!sched.is_paused_global());
+    }
+
+    #[tokio::test]
+    async fn empty_id_abort_aborts_running_task_without_global_pause_or_draining_queue() {
+        let (event_tx, mut event_rx) = mpsc::channel(64);
+        let mut sched = Scheduler::new("bot-1".to_string(), 1, event_tx);
+
+        sched
+            .handle_command(CoreCommand {
+                kind: Some(core_command::Kind::ExecuteTask(mk_task(
+                    "t-running",
+                    "sleep 15",
+                    5,
+                ))),
+            })
+            .await;
+        sched
+            .handle_command(CoreCommand {
+                kind: Some(core_command::Kind::ExecuteTask(mk_task(
+                    "t-next",
+                    "echo after-abort",
+                    1,
+                ))),
+            })
+            .await;
+        assert_eq!(sched.active_workers(), 1);
+        assert_eq!(sched.queue_depth(), 1);
+
+        // Empty-ID Abort with global_kill_switch=false must abort currently running task(s)
+        // while keeping queued tasks intact and not pausing the scheduler.
+        sched
+            .handle_command(mk_control(ControlActionType::Abort, "", false))
+            .await;
+        assert!(!sched.is_paused_global());
+        assert_eq!(sched.queue_depth(), 1);
+
+        let mut running_aborted = false;
+        let mut next_succeeded = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        while (!running_aborted || !next_succeeded) && tokio::time::Instant::now() < deadline {
+            tokio::select! {
+                Some(done_id) = sched.done_rx.recv() => {
+                    sched.running.remove(&done_id);
+                    sched.dispatch_ready().await;
+                }
+                Some(evt) = event_rx.recv() => {
+                    if let Some(agent_event::Kind::TaskCompleted(done)) = evt.kind {
+                        if done.task_id == "t-running" {
+                            assert_ne!(done.exit_code, 0);
+                            running_aborted = true;
+                        } else if done.task_id == "t-next" {
+                            assert_eq!(done.exit_code, 0);
+                            next_succeeded = true;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(running_aborted, "expected t-running to be aborted");
+        assert!(
+            next_succeeded,
+            "expected queued t-next to run after empty-ID abort"
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_id_abort_with_no_running_task_emits_error_log() {
+        let (event_tx, mut event_rx) = mpsc::channel(16);
+        let mut sched = Scheduler::new("bot-1".to_string(), 1, event_tx);
+
+        sched
+            .handle_command(mk_control(ControlActionType::Abort, "", false))
+            .await;
+
+        let evt = tokio::time::timeout(Duration::from_secs(1), event_rx.recv())
+            .await
+            .expect("expected TaskLog event")
+            .expect("event channel open");
+        match evt.kind {
+            Some(agent_event::Kind::TaskLog(log)) => {
+                assert_eq!(log.stream, "stderr");
+                assert!(log.chunk.contains("no running task"));
+            }
+            other => panic!("expected stderr TaskLog for idle empty-ID abort, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn art_elevation_and_dependencies_emit_metadata_logs() {
+        let (event_tx, mut event_rx) = mpsc::channel(64);
+        let mut sched = Scheduler::new("bot-1".to_string(), 1, event_tx);
+
+        let art_yaml = r#"
+attack_technique: T1087.001
+atomic_tests:
+  - name: Elevated Discovery
+    supported_platforms:
+      - linux
+      - windows
+    dependencies:
+      - description: "Check echo binary"
+        prereq_command: "command -v echo"
+    executor:
+      name: bash
+      elevation_required: true
+      command: "echo meta-ok"
+"#;
+        sched
+            .handle_command(CoreCommand {
+                kind: Some(core_command::Kind::ExecuteTask(ExecuteTask {
+                    task_id: "t-art-meta".to_string(),
+                    mitre_technique_id: "T1087.001".to_string(),
+                    target_host: "target-01".to_string(),
+                    executor: ExecutorType::Unspecified as i32,
+                    payload: art_yaml.to_string(),
+                    timeout_sec: 5,
+                    priority: 1,
+                    art_test: String::new(),
+                })),
+            })
+            .await;
+
+        let mut logs = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Some(evt)) =
+                tokio::time::timeout(Duration::from_millis(500), event_rx.recv()).await
+            {
+                match evt.kind {
+                    Some(agent_event::Kind::TaskLog(l)) => logs.push((l.stream, l.chunk)),
+                    Some(agent_event::Kind::TaskCompleted(_)) => break,
+                    _ => {}
+                }
+            }
+        }
+        assert!(
+            logs.iter()
+                .any(|(s, c)| s == "stdout" && c.contains("Check echo binary")),
+            "expected dependency metadata log, got {logs:?}"
+        );
+        if !is_elevated() {
+            assert!(
+                logs.iter()
+                    .any(|(s, c)| s == "stderr" && c.contains("requires elevated privileges")),
+                "expected elevation warning when unprivileged, got {logs:?}"
+            );
+        }
     }
 }
