@@ -1,7 +1,7 @@
 # METEOR Audit & E2E Drift Report
 
-- **Audit Date:** 2026-12-03
-- **Repository:** `/home/danny/allprojects/meteor` (`HEAD b65d0a9` + working tree fixes)
+- **Audit Date:** 2026-12-20 (updated from initial 2026-12-03 baseline)
+- **Repository:** `/home/danny/allprojects/meteor` (`main`)
 - **Audited Against:** `AGENTS.md`, `docs/ROADMAP.md`, `docs/adr/0001-initial-architecture.md`, `README.md`, `.no-mistakes.yaml`, `Makefile`, `.golangci.yml`, `.github/workflows/ci.yml`, `schemas/topology.schema.json`, `schemas/scenario.schema.json`, and original METEOR SRS / Architecture / Security / Risk specifications.
 
 ---
@@ -77,3 +77,29 @@ Running real KVM/QEMU guests against host `virtqemud` / `virtnetworkd` / `virtnw
   - `meteor snapshot create`, `meteor snapshot revert`, `meteor stop`, `meteor destroy`, and `meteor cleanup` completed with zero orphaned domains, networks, or nwfilters.
 - **Automated Checks (Post-Final-Edit):**
   - `make check`, `make build-agents`, Windows `cargo clippy --target x86_64-pc-windows-gnu --all-targets -- -D warnings`, `CGO_ENABLED=0 go test -count=1 ./...`, `go test -race -count=1 ./...`, and `cargo test` (`19/19`) all passed.
+
+---
+
+## 5. Full Codebase Re-Audit & Hardening Wave (2026-12-20)
+
+A full Phase 1-5 re-audit against `ROADMAP.md` and `docs/adr/0001-initial-architecture.md` identified remaining infrastructure, provisioning, C2/TUI, template, and toolchain gaps. All findings were resolved across three verified branches merged cleanly into `main`:
+
+1. **Hypervisor, SDN & Image Pipeline (`swarm-fixer-infra-2ed91d77`):**
+   - Added pure-Go `LinuxLinkManager` (`orchestrator/internal/adapters/hypervisor/veth.go`) configuring bridge `vlan_filtering 1`, `vlan_default_pvid`, self PVID entries, and deterministic `mv-<hash>a`/`mv-<hash>b` `vEth` pairs with rollback and idempotent teardown.
+   - Enforced fail-closed `nwfilter` rules in `RangeEngine.Apply`, `LibvirtAdapter.CreateNetwork`, and `LibvirtAdapter.CreateVM`.
+   - Fixed UEFI `DestroyVM` (`DomainUndefineSnapshotsMetadata | DomainUndefineNvram | DomainUndefineTpm` with downgrade ladder), UEFI `pflash` external disk-only `SnapshotCreate`/`SnapshotRevert`, and synchronous `StopVM` shutoff polling.
+   - Updated Windows Server 2022 golden builds (`images/iso.go`, `cli/image.go`) to emit `OEMDRV` (`autounattend.xml` + `unattend.xml`), generalize via `sysprep.exe /generalize /oobe /shutdown /quiet`, fail clearly when `OVMF_VARS` is missing, drop `qemu-guest-agent` apt installs from air-gapped Linux `CIDATA`, and add `meteor image seed-iso --range`.
+2. **Provisioning, Ephemeral Staging, Telemetry & Templates (`swarm-fixer-provision-0cafc255`):**
+   - Fixed `WinRMAdapter` Kerberos (`formatKerberosPrincipal`, AD FQDN `resolveKerberosSPN`, auto-generated `0600` `krb5.conf` with `Close()` cleanup) and wired `--ad-auth ntlm|kerberos` and `--krb5-conf` into `meteor apply`.
+   - Locked `SSHAdapter.Upload` SFTP files to `0600` prior to streaming bytes.
+   - Added `manifest.json` SHA-256 tracking and fail-closed verification in `staging.ArtifactCache` and `EphemeralServer`, added `meteor artifact put|list|sync` (`cli/artifact.go`), enforced fail-closed `.meteor.yaml` and `cache.List()` error propagation, and added guest-side SHA-256 verification before executing any staged binary/installer.
+   - Released `WebhookListener.mu.RLock()` prior to blocking on legacy alert delivery (`telemetry/webhook.go`).
+   - Added `templates/three-node-wazuh-lab/scenario.yaml` (Workgroup-safe Windows + Linux ART YAML paired with `attacker-bot` `[attacker, meteor-bot]`) and upgraded `templates/basic-ad-discovery/scenario.yaml` and `templates/ad-domain-recon/scenario.yaml` to valid inline ART YAML.
+3. **Rust `meteor-bot`, C2 AttackEngine, Run-Scoped MTTD, TUI & E2E (`swarm-fixer-c2-865b31d0`):**
+   - Added ART YAML `elevation_required` and `dependencies` parsing/logging plus empty-ID active-task `Abort` in `agent/src/art.rs`, `agent/src/host.rs`, and `agent/src/scheduler.rs`.
+   - Upgraded `AttackEngine` to DAG-level parallel wave dispatch, fail-closed external ART YAML path containment (`EvalSymlinks` + 1 MiB cap), and per-run dispatched task ID tracking.
+   - Enforced `ExpectedRuleIDs`, `ExpectedMitreIDs`, and run-scoped MTTD filtering (`SetTaskFilter` / `FilterMTTDRecordsByTaskIDs`) in `engine/mttd.go` and `cli/load.go`.
+   - Upgraded Bubble Tea v2 TUI (`internal/tui/model.go`) with queued-vs-running task tracking, per-task `P`/`R`/`x` controls, accurate `+` prioritize targeting, `[C2:OFFLINE]` disconnect handling, and direct headless adapter tests (`internal/adapters/tui/tui_test.go`).
+   - Hardened `TestThreeNodeWazuhLabEndToEnd` to validate unmodified `templates/three-node-wazuh-lab/topology.yaml` and `scenario.yaml` (executing `linux-system-info-discovery` on real `meteor-bot`), exercise real staging + PKI + TLS 1.3 mTLS + TLS 1.3 Bearer webhook + live `ControlStream` `Pause -> Prioritize -> Resume` + run-scoped 4-key MTTD + Bubble Tea v2 TUI rendering.
+4. **Toolchain, Makefile & Gate Alignment:**
+   - Aligned local `mise` `go@1.27.5` binaries (`golangci-lint`, `protoc-gen-go`, `protoc-gen-go-grpc`), added `make stage-artifacts`, aligned `.no-mistakes.yaml` on `agy -p`, and verified full `make check`, `make build-agents`, `make proto` zero-diff, `go test -race -count=1 ./...`, Hexagonal boundary, and `CGO_ENABLED=0` checks.

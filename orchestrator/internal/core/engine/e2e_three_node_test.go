@@ -69,10 +69,21 @@ func TestThreeNodeWazuhLabEndToEnd(t *testing.T) {
 		t.Fatalf("LoadScenario(basic-ad-discovery): %v", err)
 	}
 	labScenarioPath := filepath.Join(repoRoot, "templates", "three-node-wazuh-lab", "scenario.yaml")
-	if _, statErr := os.Stat(labScenarioPath); statErr == nil {
-		if _, err := config.LoadScenario(labScenarioPath); err != nil {
-			t.Fatalf("LoadScenario(three-node-wazuh-lab): %v", err)
+	labScenario, err := config.LoadScenario(labScenarioPath)
+	if err != nil {
+		t.Fatalf("LoadScenario(three-node-wazuh-lab): %v", err)
+	}
+	var labLinuxStep domain.ScenarioStep
+	foundLabLinuxStep := false
+	for _, st := range labScenario.Steps {
+		if st.ID == "linux-system-info-discovery" {
+			labLinuxStep = st
+			foundLabLinuxStep = true
+			break
 		}
+	}
+	if !foundLabLinuxStep {
+		t.Fatalf("expected step %q in %s", "linux-system-info-discovery", labScenarioPath)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
@@ -292,6 +303,32 @@ func TestThreeNodeWazuhLabEndToEnd(t *testing.T) {
 		t.Fatalf("expected live Prioritize to run ctrl-promoted before ctrl-first, got %v", ctrlStartOrder)
 	}
 	cancelCtrlEvents()
+
+	// 6b. Execute the unmodified Linux ART step ("linux-system-info-discovery") from
+	// templates/three-node-wazuh-lab/scenario.yaml against real meteor-bot using the
+	// unmodified topology and scenario selectors (proving attacker-bot selector routing).
+	labLinuxExecStep := labLinuxStep
+	labLinuxExecStep.DependsOn = nil
+	labLinuxExecStep.DelaySec = 0
+	labLinuxScenario := labScenario
+	labLinuxScenario.Steps = []domain.ScenarioStep{labLinuxExecStep}
+
+	labAtk := engine.NewAttackEngine(c2Srv, store)
+	labOutcomes, err := labAtk.RunScenario(ctx, rangeID, topo, labLinuxScenario)
+	if err != nil {
+		t.Fatalf("RunScenario(three-node-wazuh-lab linux-system-info-discovery): %v\n%s", err, botOut.String())
+	}
+	if len(labOutcomes) != 1 {
+		t.Fatalf("expected 1 outcome for linux-system-info-discovery, got %d", len(labOutcomes))
+	}
+	if labOutcomes[0].AgentID != "attacker-bot" || labOutcomes[0].ExitCode != 0 {
+		t.Fatalf("unexpected linux-system-info-discovery outcome: %+v", labOutcomes[0])
+	}
+	wantLabCmdSum := sha256.Sum256([]byte("uname -a && id"))
+	wantLabCmdHash := hex.EncodeToString(wantLabCmdSum[:])
+	if !strings.EqualFold(labOutcomes[0].CommandHash, wantLabCmdHash) {
+		t.Fatalf("linux-system-info-discovery command hash = %q, want %q", labOutcomes[0].CommandHash, wantLabCmdHash)
+	}
 
 	// 7. Start Wazuh Webhook Listener with TLS 1.3 + mandatory Bearer token authentication.
 	webhookToken := "meteor-e2e-webhook-secret-token"

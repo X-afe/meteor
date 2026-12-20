@@ -1,4 +1,4 @@
-.PHONY: help lint test build build-agent-linux-musl build-agent-windows build-agents proto check
+.PHONY: help lint test build build-agent-linux-musl build-agent-windows build-agents stage-artifacts proto check
 
 help: ## Show available targets
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  %-14s %s\n", $$1, $$2}'
@@ -31,6 +31,9 @@ build-agent-windows: ## Cross-compile meteor-bot PE executable for x86_64-pc-win
 	cp agent/target/x86_64-pc-windows-gnu/release/meteor-bot.exe bin/meteor-bot-windows-amd64.exe
 
 build-agents: build-agent-linux-musl build-agent-windows ## Cross-compile Linux musl and Windows PE meteor-bot binaries
+
+stage-artifacts: build build-agents ## Sync cross-compiled meteor-bot binaries into ~/.meteor/cache/artifacts/
+	./bin/meteor artifact sync --from-dir ./bin
 
 proto: ## Generate Go protobuf stubs from proto/
 	@command -v protoc >/dev/null || (echo "protoc not found"; exit 1)

@@ -14,20 +14,21 @@ Enterprise cyber ranges (Cyberbit, SimSpace, DETER) are heavy and expensive, whi
    - `/agent` (`meteor-bot`) is written in **Rust** (`tokio` + `tonic` v0.14.9 + `rustls` + `windows-rs`) for minimal memory footprint across dense VM labs and native Win32 telemetry triggers.
    - Both communicate strictly over bidirectional **gRPC + mTLS (TLS 1.3)** defined in `/proto` (zero FFI, zero `cgo` bridges).
 
-2. **Hexagonal Architecture (4 Ports):**
-   - Core domain logic communicates exclusively through `HypervisorPort`, `ProvisionerPort`, `TelemetryPort`, and `StatePort`.
+2. **Hexagonal Architecture (5 Ports):**
+   - Core domain logic communicates exclusively through `HypervisorPort`, `ProvisionerPort`, `TelemetryPort`, `StatePort`, and `AgentC2Port` (plus core-local orchestration interfaces `AssetPreparer`, `RangeProvisioner`, and `HypervisorInspector`), with zero production imports from `internal/adapters/*`.
 
 3. **Zero-Dependency Local Infrastructure & Image Pipeline (v0.1):**
-   - `HypervisorPort` uses `digitalocean/go-libvirt` (pure-Go RPC) with thin QCOW2 CoW overlays, isolated Linux bridge/`vEth`/VLAN SDN, and default-deny egress.
-   - Two-Tier Image Pipeline (`meteor image` -> `~/.meteor/images/`) uses `kdomanski/iso9660` for pure-Go ISO generation (`CIDATA` NoCloud for Linux; `autounattend.xml` + `virtio-win.iso` for **Windows Server 2022**, pinned as the v0.1 baseline to avoid Win2025 QEMU/UEFI boot loops).
+   - `HypervisorPort` uses `digitalocean/go-libvirt` (pure-Go RPC) with thin QCOW2 CoW overlays, UEFI `pflash` external disk-only snapshots, `DomainUndefineNvram`/`DomainUndefineTpm` cleanup, synchronous `StopVM` shutoff polling, `LinuxLinkManager` 802.1Q VLAN filtering/PVID + deterministic `vEth` pairs (`mv-<hash>a`/`mv-<hash>b`), and fail-closed libvirt `nwfilter` default-deny egress.
+   - Two-Tier Image Pipeline (`meteor image` -> `~/.meteor/images/`, including `meteor image seed-iso --range`) uses `kdomanski/iso9660` for pure-Go ISO generation (air-gapped `CIDATA` NoCloud for Linux; `OEMDRV` emitting `autounattend.xml` + `unattend.xml` with `sysprep /generalize /oobe /shutdown /quiet` and `virtio-win.iso` for **Windows Server 2022**, pinned as the v0.1 baseline to avoid Win2025 QEMU/UEFI boot loops).
 
 4. **Provisioning & Ephemeral HTTP Staging Security Split:**
-   - `ProvisionerPort` uses native Go `crypto/ssh` + `sftp` and `masterzen/winrm` (NTLM/Kerberos) with `RebootAndWait` and `SwitchAuthContext` (Workgroup -> AD Domain), eliminating host Ansible/Python dependencies.
-   - Heavy non-secret installers travel over a short-lived HTTP staging server (bound strictly to the management bridge IP, random high port, per-deploy bearer token, SHA-256 verified, cached in `~/.meteor/cache/artifacts/`). mTLS certs/keys and credentials travel strictly over encrypted SSH/WinRM.
+   - `ProvisionerPort` uses native Go `crypto/ssh` + `sftp` (locking uploaded files to `0600` before writing bytes) and `masterzen/winrm` (NTLM and Kerberos via `--ad-auth ntlm|kerberos` and `--krb5-conf` with auto-generated `0600` `krb5.conf` and AD FQDN SPN derivation), supporting `RebootAndWait` and `SwitchAuthContext` (Workgroup -> AD Domain) with zero host Ansible/Python dependencies.
+   - Heavy non-secret installers travel over a short-lived HTTP staging server (bound strictly to the management bridge IP, random high port, per-deploy bearer token, `manifest.json` integrity tracking, host + guest SHA-256 verification, managed via `meteor artifact put|list|sync` in `~/.meteor/cache/artifacts/`). mTLS certs/keys and credentials travel strictly over encrypted SSH/WinRM.
 
-5. **Ephemeral Per-Range PKI & Multi-Key MTTD:**
+5. **Ephemeral Per-Range PKI, Multi-Key MTTD & Command Center TUI:**
    - Go `crypto/x509` generates a disposable Root CA and node mTLS certs per deployment.
-   - `TelemetryPort` ingests Wazuh webhooks in v0.1 and correlates alerts against `meteor-bot` execution reports using `(Target Host/IP + MITRE Technique ID + Time Window + Process/Command Hash)`.
+   - `TelemetryPort` ingests TLS 1.3 + Bearer-authenticated Wazuh webhooks in v0.1 and performs run-scoped correlation against `meteor-bot` execution reports using `(Target Host/IP + MITRE Technique ID + Time Window + Process/Command Hash)` alongside `ExpectedRuleIDs` and `ExpectedMitreIDs` enforcement.
+   - Bubble Tea v2 + Lip Gloss v2 TUI exposes live C2 controls (`p`/`r` global pause/resume, `P`/`R` per-task pause/resume, `+` prioritize queued task, `x` abort task, `i` ping, `!` global kill switch) over direct C2 or `0600` Unix socket IPC.
 
 6. **Persistence & Dual Licensing:**
    - GORM with Pure-Go SQLite (`.meteor.db`, `CGO_ENABLED=0`) in v0.1; PostgreSQL deferred to v0.2+.

@@ -18,11 +18,11 @@ pipeline:
     evidence_dir: ".no-mistakes/evidence"
   docs:
     enabled: true
-    agent_override: "omp -p --approval-mode yolo"
+    agent_override: "agy -p --dangerously-skip-permissions"
   lint:
     enabled: true
     command: "make lint"
-    agent_override: "omp -p --smol --approval-mode yolo"
+    agent_override: "agy -p --dangerously-skip-permissions"
   pr:
     auto_open: true
     include_risk_assessment: true
