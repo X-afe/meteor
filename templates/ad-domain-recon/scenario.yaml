@@ -1,0 +1,43 @@
+apiVersion: meteor.x-afe.org/v1alpha1
+kind: Scenario
+metadata:
+  name: ad-domain-recon
+  description: Kali Linux meteor-bot Active Directory service and host discovery chain against AD domain lab
+  author: X-afe Community
+  license: MIT
+  mitre_tactics:
+    - Discovery
+selectors:
+  executor_node:
+    role: meteor-bot
+    os: linux
+  domain_controller:
+    role: ad-dc
+    os: windows
+  primary_target:
+    role: ad-member
+    os: windows
+steps:
+  - id: step-dc-service-discovery
+    technique_id: T1046
+    art_test: "Network Service Discovery"
+    target_ref: domain_controller
+    executor: bash
+    command: "found=0; for p in 53 88 389 445; do if timeout 2 bash -c \"</dev/tcp/{{target_ip}}/$p\" 2>/dev/null; then echo \"open:$p\"; found=$((found+1)); fi; done; test \"$found\" -gt 0"
+    delay_sec: 5
+  - id: step-member-host-discovery
+    technique_id: T1018
+    art_test: "Remote System Discovery"
+    target_ref: primary_target
+    executor: bash
+    command: "getent hosts {{target_ip}} || timeout 2 bash -c '</dev/tcp/{{target_ip}}/445' 2>/dev/null"
+    depends_on:
+      - step-dc-service-discovery
+    delay_sec: 5
+expectations:
+  mttd_window_sec: 120
+  match_keys:
+    - target_ip
+    - mitre_technique_id
+    - time_window
+    - command_hash

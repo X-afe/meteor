@@ -3,12 +3,14 @@ kind: Scenario
 metadata:
   name: basic-ad-discovery
   description: Minimal Atomic Red Team discovery chain with multi-key MTTD expectations
+  author: X-afe Community
   license: MIT
   mitre_tactics:
     - Discovery
 selectors:
   executor_node:
     role: meteor-bot
+    os: windows
   primary_target:
     role: target
     os: windows

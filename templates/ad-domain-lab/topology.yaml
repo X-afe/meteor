@@ -1,0 +1,69 @@
+apiVersion: meteor.x-afe.org/v1alpha1
+kind: Topology
+metadata:
+  name: ad-domain-lab
+  description: Active Directory lab with Windows Server 2022 DC, AD domain member, Wazuh SIEM, and attacker-bot
+  author: X-afe Community
+  license: MIT
+networks:
+  - name: mgmt-net
+    cidr: 10.250.0.0/24
+    management: true
+    egress: deny
+  - name: corp-vlan20
+    cidr: 192.168.20.0/24
+    vlan_id: 20
+    egress: deny
+nodes:
+  - id: ad-dc01
+    image: win2022-base
+    vcpu: 2
+    ram_mb: 4096
+    ad_domain: meteor.local
+    interfaces:
+      - network: mgmt-net
+        ip: 10.250.0.10
+      - network: corp-vlan20
+        ip: 192.168.20.10
+    roles:
+      - ad-dc
+      - sysmon
+      - wazuh-agent
+  - id: ad-ws01
+    image: win2022-base
+    vcpu: 2
+    ram_mb: 4096
+    interfaces:
+      - network: mgmt-net
+        ip: 10.250.0.11
+      - network: corp-vlan20
+        ip: 192.168.20.11
+    roles:
+      - ad-member
+      - target
+      - sysmon
+      - wazuh-agent
+  - id: siem-wazuh
+    image: ubuntu-24.04-base
+    vcpu: 2
+    ram_mb: 4096
+    interfaces:
+      - network: mgmt-net
+        ip: 10.250.0.20
+    roles:
+      - siem-wazuh
+  - id: attacker-bot
+    image: kali-2025.1-base
+    vcpu: 2
+    ram_mb: 2048
+    interfaces:
+      - network: mgmt-net
+        ip: 10.250.0.30
+      - network: corp-vlan20
+        ip: 192.168.20.30
+    roles:
+      - meteor-bot
+telemetry:
+  provider: wazuh
+  webhook_port: 8443
+  webhook_tls: true

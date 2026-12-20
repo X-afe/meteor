@@ -3,6 +3,7 @@ kind: Topology
 metadata:
   name: three-node-wazuh-lab
   description: v0.1 3-node reference lab (Target VM + Wazuh SIEM + meteor-bot)
+  author: X-afe Community
   license: MIT
 networks:
   - name: mgmt-net
@@ -27,6 +28,7 @@ nodes:
       - target
       - sysmon
       - wazuh-agent
+      - meteor-bot
   - id: siem-wazuh
     image: ubuntu-24.04-base
     vcpu: 4
