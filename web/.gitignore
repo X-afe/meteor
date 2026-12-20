@@ -1,0 +1,14 @@
+# Dependencies and build output
+node_modules/
+dist/
+
+# Vite and TypeScript caches
+.vite/
+*.tsbuildinfo
+
+# Local env overrides
+.env.local
+.env.*.local
+
+# Coverage and test artifacts
+coverage/
