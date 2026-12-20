@@ -40,20 +40,50 @@ type ControlResultMsg struct {
 	Err    error
 }
 
+type stateSnapshotMsg struct {
+	RangeState ports.RangeState
+	Records    []domain.MTTDRecord
+	Logs       []domain.ExecutionLog
+	Heartbeats []domain.AgentHeartbeat
+	Err        error
+}
+
+type refreshTickMsg time.Time
+
+type c2SubClosedMsg struct{}
+
+type alertSubClosedMsg struct{}
+
+type streamSubs struct {
+	c2Events    <-chan ports.AgentEvent
+	c2Cancel    func()
+	c2Once      bool
+	alertEvents <-chan domain.AlertEvent
+	alertCancel func()
+	alertOnce   bool
+}
+
 // Model is the Bubble Tea v2 command center TUI model.
 type Model struct {
-	rangeState   ports.RangeState
-	c2           ports.AgentC2Port
-	agents       map[string]ports.AgentInfo
-	mttd         []domain.MTTDRecord
-	alerts       []domain.AlertEvent
-	logs         []string
-	paused       bool
-	activePane   int
-	statusBanner string
-	width        int
-	height       int
-	quitting     bool
+	ctx               context.Context
+	rangeState        ports.RangeState
+	c2                ports.AgentC2Port
+	state             ports.StatePort
+	telemetry         ports.TelemetryPort
+	subs              *streamSubs
+	agents            map[string]ports.AgentInfo
+	heartbeats        map[string]domain.AgentHeartbeat
+	mttd              []domain.MTTDRecord
+	alerts            []domain.AlertEvent
+	logs              []string
+	latestTaskID      string
+	paused            bool
+	activePane        int
+	statusBanner      string
+	initialLogsLoaded bool
+	width             int
+	height            int
+	quitting          bool
 }
 
 // NewModel constructs a Bubble Tea v2 command center model for a range.
@@ -64,20 +94,101 @@ func NewModel(rangeState ports.RangeState, c2 ports.AgentC2Port, initialMTTD []d
 			agents[a.AgentID] = a
 		}
 	}
+	banner := "Read-only SQLite mode (launch via 'meteor load --tui' for live C2 controls) | [tab] switch pane [q]uit"
+	if c2 != nil {
+		banner = "Live C2 mode - [p]ause [r]esume [+]prioritize [i]ping [!]kill switch [tab]pane [q]uit"
+	}
 	return Model{
+		ctx:          context.Background(),
 		rangeState:   rangeState,
 		c2:           c2,
+		subs:         &streamSubs{},
 		agents:       agents,
+		heartbeats:   make(map[string]domain.AgentHeartbeat),
 		mttd:         append([]domain.MTTDRecord(nil), initialMTTD...),
-		statusBanner: "Ready - press [p]ause, [r]esume, [!] kill switch, [tab] switch pane, [q]uit",
+		statusBanner: banner,
 		width:        100,
 		height:       30,
 	}
 }
 
-// Init implements tea.Model.
+// WithState attaches a StatePort for periodic SQLite refresh (range state, MTTD, and execution logs).
+func (m Model) WithState(store ports.StatePort) Model {
+	m.state = store
+	return m
+}
+
+// WithTelemetry attaches a TelemetryPort for live normalized SIEM alert streaming.
+func (m Model) WithTelemetry(tel ports.TelemetryPort) Model {
+	m.telemetry = tel
+	return m
+}
+
+// WithContext attaches a lifecycle context for C2/telemetry subscriptions.
+func (m Model) WithContext(ctx context.Context) Model {
+	if ctx != nil {
+		m.ctx = ctx
+	}
+	return m
+}
+
+// Init implements tea.Model, starting live C2, SIEM telemetry, and SQLite polling commands.
 func (m Model) Init() tea.Cmd {
-	return nil
+	var cmds []tea.Cmd
+	if m.c2 != nil {
+		if !m.subs.c2Once {
+			ctx := m.ctx
+			if ctx == nil {
+				ctx = context.Background()
+			}
+			ch, cancel := m.c2.SubscribeEvents(ctx)
+			m.subs.c2Events = ch
+			m.subs.c2Cancel = cancel
+			m.subs.c2Once = true
+		}
+		if m.subs.c2Events != nil {
+			cmds = append(cmds, waitC2EventCmd(m.subs.c2Events))
+		}
+	}
+	if m.telemetry != nil {
+		if !m.subs.alertOnce {
+			ctx := m.ctx
+			if ctx == nil {
+				ctx = context.Background()
+			}
+			ch, cancel := m.telemetry.SubscribeAlerts(ctx)
+			m.subs.alertEvents = ch
+			m.subs.alertCancel = cancel
+			m.subs.alertOnce = true
+		}
+		if m.subs.alertEvents != nil {
+			cmds = append(cmds, waitAlertEventCmd(m.subs.alertEvents))
+		}
+	}
+	if m.state != nil {
+		cmds = append(cmds, fetchStateSnapshotCmd(m.state, m.rangeState.RangeID), scheduleRefreshTickCmd())
+	}
+	if len(cmds) == 0 {
+		return nil
+	}
+	return tea.Batch(cmds...)
+}
+
+// Close releases any active C2 and telemetry event subscriptions idempotently.
+func (m Model) Close() {
+	if m.subs == nil {
+		return
+	}
+	if m.subs.c2Cancel != nil {
+		cancel := m.subs.c2Cancel
+		m.subs.c2Cancel = nil
+		cancel()
+	}
+	if m.subs.alertCancel != nil {
+		cancel := m.subs.alertCancel
+		m.subs.alertCancel = nil
+		cancel()
+	}
 }
 
 // Update implements tea.Model.
@@ -92,19 +203,49 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		switch msg.String() {
 		case "q", "ctrl+c":
 			m.quitting = true
+			m.Close()
 			return m, tea.Quit
 		case "tab":
 			m.activePane = (m.activePane + 1) % 3
 			return m, nil
 		case "p":
+			if m.c2 == nil {
+				m.statusBanner = "Read-only SQLite mode (launch via 'meteor load --tui' for live C2 controls)"
+				return m, nil
+			}
 			m.paused = true
 			m.statusBanner = "Dispatching PAUSE to connected meteor-bot agents"
 			return m, m.dispatchControlCmd(ports.ControlDirective{Action: ports.ControlActionPause})
 		case "r":
+			if m.c2 == nil {
+				m.statusBanner = "Read-only SQLite mode (launch via 'meteor load --tui' for live C2 controls)"
+				return m, nil
+			}
 			m.paused = false
 			m.statusBanner = "Dispatching RESUME to connected meteor-bot agents"
 			return m, m.dispatchControlCmd(ports.ControlDirective{Action: ports.ControlActionResume})
+		case "+":
+			if m.c2 == nil {
+				m.statusBanner = "Read-only SQLite mode (launch via 'meteor load --tui' for live C2 controls)"
+				return m, nil
+			}
+			m.statusBanner = "Dispatching PRIORITIZE to connected meteor-bot agents"
+			return m, m.dispatchControlCmd(ports.ControlDirective{
+				Action: ports.ControlActionPrioritize,
+				TaskID: m.latestTaskID,
+			})
+		case "i":
+			if m.c2 == nil {
+				m.statusBanner = "Read-only SQLite mode (launch via 'meteor load --tui' for live C2 controls)"
+				return m, nil
+			}
+			m.statusBanner = "Pinging connected meteor-bot agents"
+			return m, m.dispatchPingCmd()
 		case "!":
+			if m.c2 == nil {
+				m.statusBanner = "Read-only SQLite mode (launch via 'meteor load --tui' for live C2 controls)"
+				return m, nil
+			}
 			m.paused = true
 			m.statusBanner = "GLOBAL KILL SWITCH TRIGGERED - aborting all active tasks"
 			return m, m.dispatchControlCmd(ports.ControlDirective{
@@ -113,8 +254,45 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			})
 		}
 
+	case refreshTickMsg:
+		if m.state == nil {
+			return m, nil
+		}
+		return m, tea.Batch(
+			fetchStateSnapshotCmd(m.state, m.rangeState.RangeID),
+			scheduleRefreshTickCmd(),
+		)
+
+	case stateSnapshotMsg:
+		if msg.Err == nil {
+			m.rangeState = msg.RangeState
+			m.mttd = append([]domain.MTTDRecord(nil), msg.Records...)
+			if m.heartbeats == nil {
+				m.heartbeats = make(map[string]domain.AgentHeartbeat)
+			}
+			for _, hb := range msg.Heartbeats {
+				if strings.TrimSpace(hb.AgentID) == "" {
+					continue
+				}
+				if prev, ok := m.heartbeats[hb.AgentID]; !ok || !hb.Timestamp.Before(prev.Timestamp) {
+					m.heartbeats[hb.AgentID] = hb
+				}
+			}
+			if len(msg.Logs) > 0 && (m.c2 == nil || (!m.initialLogsLoaded && len(m.logs) == 0)) {
+				m.logs = m.logs[:0]
+				for _, l := range msg.Logs {
+					m.appendLog(fmt.Sprintf("[%s:%s] %s", l.TaskID, l.Stream, l.Chunk))
+				}
+				m.initialLogsLoaded = true
+			}
+		}
+		return m, nil
+
 	case AgentEventMsg:
 		m.handleAgentEvent(msg.Event)
+		if m.subs != nil && m.subs.c2Events != nil {
+			return m, waitC2EventCmd(m.subs.c2Events)
+		}
 		return m, nil
 
 	case AlertEventMsg:
@@ -122,6 +300,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if len(m.alerts) > maxStreamLines {
 			m.alerts = m.alerts[len(m.alerts)-maxStreamLines:]
 		}
+		if m.subs != nil && m.subs.alertEvents != nil {
+			return m, waitAlertEventCmd(m.subs.alertEvents)
+		}
+		return m, nil
+
+	case c2SubClosedMsg, alertSubClosedMsg:
 		return m, nil
 
 	case MTTDUpdatedMsg:
@@ -148,9 +332,24 @@ func (m *Model) handleAgentEvent(evt ports.AgentEvent) {
 
 	switch evt.Kind {
 	case ports.EventHeartbeat:
+		if m.heartbeats == nil {
+			m.heartbeats = make(map[string]domain.AgentHeartbeat)
+		}
+		m.heartbeats[evt.AgentID] = domain.AgentHeartbeat{
+			RangeID:       m.rangeState.RangeID,
+			AgentID:       evt.AgentID,
+			CPUPct:        evt.CPUPct,
+			MemoryMB:      evt.MemoryMB,
+			ActiveWorkers: evt.ActiveWorkers,
+			QueueDepth:    evt.QueueDepth,
+			Timestamp:     time.Now().UTC(),
+		}
 		m.appendLog(fmt.Sprintf("[hb:%s] cpu=%.1f%% mem=%dMB workers=%d queue=%d",
 			evt.AgentID, evt.CPUPct, evt.MemoryMB, evt.ActiveWorkers, evt.QueueDepth))
 	case ports.EventTaskStarted:
+		if evt.TaskID != "" {
+			m.latestTaskID = evt.TaskID
+		}
 		m.appendLog(fmt.Sprintf("[start:%s] task=%s mitre=%s target=%s hash=%.12s",
 			evt.AgentID, evt.TaskID, evt.MitreTechniqueID, evt.TargetHost, evt.ProcessCmdHash))
 	case ports.EventTaskLog:
@@ -195,6 +394,91 @@ func (m Model) dispatchControlCmd(directive ports.ControlDirective) tea.Cmd {
 			}
 		}
 		return ControlResultMsg{Action: directive.Action}
+	}
+}
+
+func (m Model) dispatchPingCmd() tea.Cmd {
+	if m.c2 == nil {
+		return nil
+	}
+	c2 := m.c2
+	agents := make([]string, 0, len(m.agents))
+	for id, info := range m.agents {
+		if info.Connected {
+			agents = append(agents, id)
+		}
+	}
+	if len(agents) == 0 {
+		for _, a := range c2.ListAgents() {
+			if a.Connected {
+				agents = append(agents, a.AgentID)
+			}
+		}
+	}
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		for _, id := range agents {
+			if err := c2.Ping(ctx, id); err != nil {
+				return ControlResultMsg{Action: ports.ControlActionType("ping"), Err: err}
+			}
+		}
+		return ControlResultMsg{Action: ports.ControlActionType("ping")}
+	}
+}
+
+func waitC2EventCmd(ch <-chan ports.AgentEvent) tea.Cmd {
+	return func() tea.Msg {
+		evt, ok := <-ch
+		if !ok {
+			return c2SubClosedMsg{}
+		}
+		return AgentEventMsg{Event: evt}
+	}
+}
+
+func waitAlertEventCmd(ch <-chan domain.AlertEvent) tea.Cmd {
+	return func() tea.Msg {
+		alert, ok := <-ch
+		if !ok {
+			return alertSubClosedMsg{}
+		}
+		return AlertEventMsg{Alert: alert}
+	}
+}
+
+func scheduleRefreshTickCmd() tea.Cmd {
+	return tea.Tick(time.Second, func(t time.Time) tea.Msg {
+		return refreshTickMsg(t)
+	})
+}
+
+func fetchStateSnapshotCmd(store ports.StatePort, rangeID string) tea.Cmd {
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		rs, err := store.GetRange(ctx, rangeID)
+		if err != nil {
+			return stateSnapshotMsg{Err: err}
+		}
+		records, err := store.ListMTTD(ctx, rangeID)
+		if err != nil {
+			return stateSnapshotMsg{Err: err}
+		}
+		logs, err := store.ListExecutionLogs(ctx, rangeID, maxStreamLines)
+		if err != nil {
+			return stateSnapshotMsg{Err: err}
+		}
+		heartbeats, err := store.ListAgentHeartbeats(ctx, rangeID, 32)
+		if err != nil {
+			return stateSnapshotMsg{Err: err}
+		}
+		return stateSnapshotMsg{
+			RangeState: rs,
+			Records:    records,
+			Logs:       logs,
+			Heartbeats: heartbeats,
+		}
 	}
 }
 
@@ -274,7 +558,11 @@ func (m Model) renderNodesContent() string {
 		if a, ok := m.agents[n.ID]; ok && a.Connected {
 			agentTag = " [C2:ONLINE]"
 		}
-		lines = append(lines, fmt.Sprintf("- %s (%s) roles=%s%s", n.ID, ip, strings.Join(n.Roles, ","), agentTag))
+		hbTag := ""
+		if hb, ok := m.heartbeats[n.ID]; ok {
+			hbTag = fmt.Sprintf(" cpu=%.1f%% mem=%dMB", hb.CPUPct, hb.MemoryMB)
+		}
+		lines = append(lines, fmt.Sprintf("- %s (%s) roles=%s%s%s", n.ID, ip, strings.Join(n.Roles, ","), agentTag, hbTag))
 	}
 
 	// Include any connected C2 agent not present in topology nodes.

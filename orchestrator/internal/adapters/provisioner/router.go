@@ -65,3 +65,8 @@ func (r *Router) SwitchAuthContext(targetID string, auth ports.AuthConfig) error
 	}
 	return r.winrm.SwitchAuthContext(targetID, auth)
 }
+
+// SetPostRebootAuth stages Windows credentials to promote after the next reboot drop.
+func (r *Router) SetPostRebootAuth(targetID string, auth ports.AuthConfig) error {
+	return r.winrm.SetPostRebootAuth(targetID, auth)
+}

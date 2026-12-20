@@ -5,10 +5,12 @@ package staging
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/netip"
@@ -78,6 +80,7 @@ func StartEphemeralServer(bindIP string, artifacts []Artifact) (*EphemeralServer
 		Handler:           mux,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
+	srv.httpServer.SetKeepAlivesEnabled(false)
 
 	go func() {
 		if err := srv.httpServer.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -111,12 +114,17 @@ func (s *EphemeralServer) ArtifactURL(name string) (string, error) {
 	return s.BaseURL() + "/artifacts/" + name, nil
 }
 
-// Close tears down the ephemeral staging server immediately.
+// Close tears down the ephemeral staging server immediately, forcing socket closure if Shutdown times out.
 func (s *EphemeralServer) Close(ctx context.Context) error {
 	if s == nil || s.httpServer == nil {
 		return nil
 	}
-	return s.httpServer.Shutdown(ctx)
+	s.httpServer.SetKeepAlivesEnabled(false)
+	if err := s.httpServer.Shutdown(ctx); err != nil {
+		_ = s.httpServer.Close()
+		return err
+	}
+	return nil
 }
 
 func (s *EphemeralServer) handleArtifact(w http.ResponseWriter, r *http.Request) {
@@ -149,6 +157,21 @@ func (s *EphemeralServer) handleArtifact(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	defer func() { _ = f.Close() }()
+
+	// Re-verify SHA-256 on serve to prevent serving tampered artifacts.
+	hasher := sha256.New()
+	if _, err := io.Copy(hasher, f); err != nil {
+		http.Error(w, "artifact verification failed", http.StatusInternalServerError)
+		return
+	}
+	if !strings.EqualFold(hex.EncodeToString(hasher.Sum(nil)), art.SHA256) {
+		http.Error(w, "artifact integrity mismatch", http.StatusInternalServerError)
+		return
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		http.Error(w, "artifact unavailable", http.StatusInternalServerError)
+		return
+	}
 
 	info, err := f.Stat()
 	if err != nil {

@@ -200,3 +200,65 @@ func TestDeployNodeCerts(t *testing.T) {
 		}
 	}
 }
+
+func TestRangePKIExportAndLoadRoundtrip(t *testing.T) {
+	orig, err := NewRangePKI("persist-lab", time.Hour)
+	if err != nil {
+		t.Fatalf("NewRangePKI: %v", err)
+	}
+	caCert, caKey, err := orig.ExportCA()
+	if err != nil {
+		t.Fatalf("ExportCA: %v", err)
+	}
+
+	reloaded, err := LoadRangePKI("persist-lab", time.Hour, caCert, caKey)
+	if err != nil {
+		t.Fatalf("LoadRangePKI: %v", err)
+	}
+
+	nodeCert, err := orig.IssueNodeCert("attacker-bot", []net.IP{net.ParseIP("127.0.0.1")})
+	if err != nil {
+		t.Fatalf("IssueNodeCert: %v", err)
+	}
+	srvCert, err := reloaded.IssueServerCert("meteor-core", []string{"localhost"}, []net.IP{net.ParseIP("127.0.0.1")})
+	if err != nil {
+		t.Fatalf("IssueServerCert(reloaded): %v", err)
+	}
+
+	srvTLS, err := reloaded.ServerTLSConfig(srvCert)
+	if err != nil {
+		t.Fatalf("ServerTLSConfig: %v", err)
+	}
+	cliTLS, err := orig.ClientTLSConfig(nodeCert, "localhost")
+	if err != nil {
+		t.Fatalf("ClientTLSConfig: %v", err)
+	}
+
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", srvTLS)
+	if err != nil {
+		t.Fatalf("tls.Listen: %v", err)
+	}
+	defer func() { _ = ln.Close() }()
+
+	go func() {
+		c, err := ln.Accept()
+		if err == nil {
+			_ = c.(*tls.Conn).Handshake()
+			_ = c.Close()
+		}
+	}()
+
+	conn, err := tls.Dial("tcp", ln.Addr().String(), cliTLS)
+	if err != nil {
+		t.Fatalf("mTLS Dial across exported/reloaded CA failed: %v", err)
+	}
+	_ = conn.Close()
+
+	whTLS, err := reloaded.WebhookTLSConfig(srvCert)
+	if err != nil {
+		t.Fatalf("WebhookTLSConfig: %v", err)
+	}
+	if whTLS.MinVersion != tls.VersionTLS13 || whTLS.ClientAuth != tls.NoClientCert {
+		t.Fatalf("unexpected WebhookTLSConfig: min=%x clientAuth=%v", whTLS.MinVersion, whTLS.ClientAuth)
+	}
+}

@@ -2,7 +2,12 @@
 
 package domain
 
-import "time"
+import (
+	"crypto/sha256"
+	"fmt"
+	"strings"
+	"time"
+)
 
 // Topology defines the infrastructure, network isolation, and telemetry targets for a range.
 type Topology struct {
@@ -14,8 +19,16 @@ type Topology struct {
 	Telemetry  TelemetrySpec `yaml:"telemetry" json:"telemetry"`
 }
 
-// Metadata holds descriptive information for a topology or scenario template.
+// Metadata holds descriptive information for a topology template.
 type Metadata struct {
+	Name        string `yaml:"name" json:"name"`
+	Description string `yaml:"description,omitempty" json:"description,omitempty"`
+	Author      string `yaml:"author,omitempty" json:"author,omitempty"`
+	License     string `yaml:"license" json:"license"`
+}
+
+// ScenarioMetadata holds descriptive information for a scenario template, including MITRE tactics.
+type ScenarioMetadata struct {
 	Name        string   `yaml:"name" json:"name"`
 	Description string   `yaml:"description,omitempty" json:"description,omitempty"`
 	Author      string   `yaml:"author,omitempty" json:"author,omitempty"`
@@ -38,6 +51,8 @@ type Node struct {
 	Image      string          `yaml:"image" json:"image"`
 	VCPU       int             `yaml:"vcpu" json:"vcpu"`
 	RAMMB      int             `yaml:"ram_mb" json:"ram_mb"`
+	TPM        bool            `yaml:"tpm,omitempty" json:"tpm,omitempty"`
+	ADDomain   string          `yaml:"ad_domain,omitempty" json:"ad_domain,omitempty"`
 	Interfaces []NodeInterface `yaml:"interfaces" json:"interfaces"`
 	Roles      []string        `yaml:"roles" json:"roles"`
 }
@@ -52,13 +67,14 @@ type NodeInterface struct {
 type TelemetrySpec struct {
 	Provider    string `yaml:"provider" json:"provider"`
 	WebhookPort int    `yaml:"webhook_port" json:"webhook_port"`
+	WebhookTLS  *bool  `yaml:"webhook_tls,omitempty" json:"webhook_tls,omitempty"`
 }
 
 // Scenario defines offensive actions and detection expectations decoupled from topology IPs.
 type Scenario struct {
 	APIVersion   string                  `yaml:"apiVersion" json:"apiVersion"`
 	Kind         string                  `yaml:"kind" json:"kind"`
-	Metadata     Metadata                `yaml:"metadata" json:"metadata"`
+	Metadata     ScenarioMetadata        `yaml:"metadata" json:"metadata"`
 	Selectors    map[string]NodeSelector `yaml:"selectors" json:"selectors"`
 	Steps        []ScenarioStep          `yaml:"steps" json:"steps"`
 	Expectations Expectations            `yaml:"expectations" json:"expectations"`
@@ -86,8 +102,10 @@ type ScenarioStep struct {
 
 // Expectations configures multi-key MTTD correlation windows.
 type Expectations struct {
-	MTTDWindowSec int      `yaml:"mttd_window_sec" json:"mttd_window_sec"`
-	MatchKeys     []string `yaml:"match_keys" json:"match_keys"`
+	MTTDWindowSec    int      `yaml:"mttd_window_sec" json:"mttd_window_sec"`
+	MatchKeys        []string `yaml:"match_keys" json:"match_keys"`
+	ExpectedRuleIDs  []string `yaml:"expected_rule_ids,omitempty" json:"expected_rule_ids,omitempty"`
+	ExpectedMitreIDs []string `yaml:"expected_mitre_ids,omitempty" json:"expected_mitre_ids,omitempty"`
 }
 
 // VMHandle uniquely identifies a VM managed by HypervisorPort.
@@ -151,4 +169,46 @@ func (r MTTDRecord) TimeToAlert() (time.Duration, bool) {
 		return 0, false
 	}
 	return d, true
+}
+
+// ExecutionLog records a streamed stdout/stderr or lifecycle log line from a range attack step.
+type ExecutionLog struct {
+	RangeID   string
+	TaskID    string
+	AgentID   string
+	Stream    string
+	Chunk     string
+	Timestamp time.Time
+}
+
+// AgentHeartbeat records a periodic health and resource sample reported by meteor-bot.
+type AgentHeartbeat struct {
+	RangeID       string
+	AgentID       string
+	CPUPct        float64
+	MemoryMB      uint64
+	ActiveWorkers uint32
+	QueueDepth    uint32
+	Timestamp     time.Time
+}
+
+// RangeSecrets stores per-range ephemeral PKI material, webhook auth tokens, and provisioning credentials.
+type RangeSecrets struct {
+	RangeID              string
+	CACertPEM            []byte
+	CAKeyPEM             []byte
+	ServerCertPEM        []byte
+	ServerKeyPEM         []byte
+	WebhookToken         string
+	SSHPrivateKeyPEM     []byte
+	SSHPublicKey         string
+	WindowsAdminPassword string
+}
+
+// DeterministicMAC computes a stable QEMU/KVM locally-administered unicast MAC address (52:54:00:xx:yy:zz)
+// from rangeID, nodeID, and interface index so libvirt XML and guest network configs match deterministically.
+func DeterministicMAC(rangeID, nodeID string, ifaceIdx int) string {
+	seed := fmt.Sprintf("%s/%s/%d", strings.TrimSpace(rangeID), strings.TrimSpace(nodeID), ifaceIdx)
+	sum := sha256.Sum256([]byte(seed))
+	return fmt.Sprintf("52:54:00:%02x:%02x:%02x", sum[0], sum[1], sum[2])
 }

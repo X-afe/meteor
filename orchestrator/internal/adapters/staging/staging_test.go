@@ -30,10 +30,10 @@ func TestArtifactCachePutGetListAndSecurityGuards(t *testing.T) {
 
 	ctx := context.Background()
 
-	// Reject secret-bearing filenames.
-	for _, secretName := range []string{"node.key", "ca.pem", "bundle.pfx", "tls.crt", ".env"} {
+	// Reject secret-bearing filenames and extensions.
+	for _, secretName := range []string{"node.key", "ca.pem", "bundle.pfx", "tls.crt", ".env", ".env.local", ".env.production", "id_ed25519", "vpn.ovpn", "vault.kdbx", "putty.ppk"} {
 		if _, err := cache.Put(ctx, secretName, srcFile, ""); err == nil {
-			t.Fatalf("expected secret extension %q to be rejected", secretName)
+			t.Fatalf("expected secret artifact %q to be rejected", secretName)
 		}
 	}
 
@@ -104,6 +104,7 @@ func TestEphemeralServerAuthAndTeardown(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GET without token failed: %v", err)
 	}
+	_, _ = io.Copy(io.Discard, resp.Body)
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("expected 401 without token, got %d", resp.StatusCode)
@@ -116,6 +117,7 @@ func TestEphemeralServerAuthAndTeardown(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GET with wrong token failed: %v", err)
 	}
+	_, _ = io.Copy(io.Discard, respBad.Body)
 	_ = respBad.Body.Close()
 	if respBad.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("expected 401 with wrong token, got %d", respBad.StatusCode)
@@ -147,9 +149,26 @@ func TestEphemeralServerAuthAndTeardown(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GET missing artifact failed: %v", err)
 	}
+	_, _ = io.Copy(io.Discard, respMissing.Body)
 	_ = respMissing.Body.Close()
 	if respMissing.StatusCode != http.StatusNotFound {
 		t.Fatalf("expected 404 for unregistered artifact, got %d", respMissing.StatusCode)
+	}
+
+	// Tampered file on disk -> 500.
+	if err := os.WriteFile(art.Path, []byte("tampered"), 0o600); err != nil {
+		t.Fatalf("tamper artifact: %v", err)
+	}
+	reqTampered, _ := http.NewRequest(http.MethodGet, url, nil)
+	reqTampered.Header.Set("Authorization", "Bearer "+srv.Token())
+	respTampered, err := http.DefaultClient.Do(reqTampered)
+	if err != nil {
+		t.Fatalf("GET tampered artifact failed: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, respTampered.Body)
+	_ = respTampered.Body.Close()
+	if respTampered.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("expected 500 for tampered artifact, got %d", respTampered.StatusCode)
 	}
 
 	// Immediate teardown.

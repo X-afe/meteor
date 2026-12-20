@@ -18,4 +18,5 @@ type TelemetryPort interface {
 	StartListener(ctx context.Context, listenAddr string) error
 	RegisterAdapter(provider string, adapter SIEMNormalizer) error
 	Alerts() <-chan domain.AlertEvent
+	SubscribeAlerts(ctx context.Context) (<-chan domain.AlertEvent, func())
 }

@@ -3,16 +3,52 @@
 package state
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/zalando/go-keyring"
 
 	"github.com/X-afe/meteor/orchestrator/internal/core/domain"
 	"github.com/X-afe/meteor/orchestrator/internal/core/ports"
 )
+
+type memKeyring struct {
+	mu   sync.Mutex
+	vals map[string]string
+	err  error
+}
+
+func (m *memKeyring) Get(service, user string) (string, error) {
+	if m.err != nil {
+		return "", m.err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	v, ok := m.vals[service+":"+user]
+	if !ok {
+		return "", keyring.ErrNotFound
+	}
+	return v, nil
+}
+
+func (m *memKeyring) Set(service, user, password string) error {
+	if m.err != nil {
+		return m.err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.vals == nil {
+		m.vals = make(map[string]string)
+	}
+	m.vals[service+":"+user] = password
+	return nil
+}
 
 func sampleTopology(name string) domain.Topology {
 	return domain.Topology{
@@ -240,5 +276,303 @@ func TestSQLiteStoreMTTDAndCascadeDelete(t *testing.T) {
 	}
 	if len(remaining) != 0 {
 		t.Fatalf("expected 0 MTTD records after DeleteRange, got %d", len(remaining))
+	}
+}
+
+func TestSQLiteStoreSecretsLogsAndFKConstraint(t *testing.T) {
+	restoreKR := setKeyringForTest(&memKeyring{err: errors.New("headless no dbus")})
+	defer restoreKR()
+
+	dbPath := filepath.Join(t.TempDir(), ".meteor.db")
+	store, err := OpenSQLite(dbPath)
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	info, err := os.Stat(dbPath)
+	if err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("expected 0600 permissions on %q, got %o err=%v", dbPath, info.Mode().Perm(), err)
+	}
+
+	ctx := context.Background()
+	// FK constraint must reject orphan MTTD rows referencing non-existent range.
+	if err := store.RecordMTTD(ctx, domain.MTTDRecord{
+		RangeID:          "missing-range",
+		TaskID:           "t1",
+		TargetHost:       "10.0.0.1",
+		MitreTechniqueID: "T1033",
+		StartedAt:        time.Now().UTC(),
+	}); err == nil {
+		t.Fatalf("expected FK constraint error when inserting MTTD without parent range")
+	}
+
+	if err := store.SaveRange(ctx, ports.RangeState{
+		RangeID:  "sec-lab",
+		Name:     "sec-lab",
+		Status:   "running",
+		Topology: sampleTopology("sec-lab"),
+	}); err != nil {
+		t.Fatalf("SaveRange: %v", err)
+	}
+
+	sec := domain.RangeSecrets{
+		RangeID:              "sec-lab",
+		CACertPEM:            []byte("CA-CERT"),
+		CAKeyPEM:             []byte("CA-KEY"),
+		WebhookToken:         "tok-123",
+		SSHPrivateKeyPEM:     []byte("SSH-PRIV"),
+		SSHPublicKey:         "ssh-ed25519 AAAA",
+		WindowsAdminPassword: "WinPass!123",
+	}
+	if err := store.SaveRangeSecrets(ctx, sec); err != nil {
+		t.Fatalf("SaveRangeSecrets: %v", err)
+	}
+	gotSec, err := store.GetRangeSecrets(ctx, "sec-lab")
+	if err != nil {
+		t.Fatalf("GetRangeSecrets: %v", err)
+	}
+	if gotSec.WebhookToken != "tok-123" || string(gotSec.CAKeyPEM) != "CA-KEY" || gotSec.WindowsAdminPassword != "WinPass!123" {
+		t.Fatalf("unexpected RangeSecrets roundtrip: %+v", gotSec)
+	}
+
+	// Verify WAL/SHM and .meteor.key sidecars are restricted to 0600 and secrets are encrypted at rest.
+	keyPath := filepath.Join(filepath.Dir(dbPath), ".meteor.key")
+	if keyInfo, err := os.Stat(keyPath); err != nil || keyInfo.Mode().Perm() != 0o600 {
+		t.Fatalf("expected 0600 permissions on %q, got %v err=%v", keyPath, keyInfo, err)
+	}
+	for _, sidecar := range []string{dbPath + "-wal", dbPath + "-shm"} {
+		if scInfo, scErr := os.Stat(sidecar); scErr == nil && scInfo.Mode().Perm() != 0o600 {
+			t.Fatalf("expected 0600 permissions on sidecar %q, got %o", sidecar, scInfo.Mode().Perm())
+		}
+	}
+	var rawRow rangeSecretsModel
+	if err := store.db.First(&rawRow, "range_id = ?", "sec-lab").Error; err != nil {
+		t.Fatalf("query raw range_secrets row: %v", err)
+	}
+	if string(rawRow.CAKeyPEM) == "CA-KEY" || rawRow.WebhookToken == "tok-123" || rawRow.WindowsAdminPassword == "WinPass!123" {
+		t.Fatalf("expected sensitive range_secrets fields to be encrypted at rest, got plaintext")
+	}
+
+	for i, chunk := range []string{"line-1", "line-2", "line-3"} {
+		if err := store.RecordExecutionLog(ctx, domain.ExecutionLog{
+			RangeID:   "sec-lab",
+			TaskID:    "task-1",
+			AgentID:   "attacker-bot",
+			Stream:    "stdout",
+			Chunk:     chunk,
+			Timestamp: time.Now().UTC().Add(time.Duration(i) * time.Millisecond),
+		}); err != nil {
+			t.Fatalf("RecordExecutionLog: %v", err)
+		}
+	}
+	logs, err := store.ListExecutionLogs(ctx, "sec-lab", 2)
+	if err != nil {
+		t.Fatalf("ListExecutionLogs: %v", err)
+	}
+	if len(logs) != 2 || logs[0].Chunk != "line-2" || logs[1].Chunk != "line-3" {
+		t.Fatalf("unexpected execution logs: %+v", logs)
+	}
+}
+
+func TestSQLiteStoreKeyringStorageAndHeadlessFallback(t *testing.T) {
+	kr := &memKeyring{}
+	restoreKR := setKeyringForTest(kr)
+	defer restoreKR()
+
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, ".meteor.db")
+	store, err := OpenSQLite(dbPath)
+	if err != nil {
+		t.Fatalf("OpenSQLite with keyring: %v", err)
+	}
+	ctx := context.Background()
+	if err := store.SaveRange(ctx, ports.RangeState{
+		RangeID:  "kr-lab",
+		Name:     "kr-lab",
+		Status:   "running",
+		Topology: sampleTopology("kr-lab"),
+	}); err != nil {
+		t.Fatalf("SaveRange: %v", err)
+	}
+	if err := store.SaveRangeSecrets(ctx, domain.RangeSecrets{
+		RangeID:      "kr-lab",
+		WebhookToken: "secret-via-keyring",
+	}); err != nil {
+		t.Fatalf("SaveRangeSecrets: %v", err)
+	}
+	_ = store.Close()
+
+	// Keyring must hold the master key and no plaintext .meteor.key should exist on disk.
+	if len(kr.vals) != 1 {
+		t.Fatalf("expected 1 keyring entry, got %d", len(kr.vals))
+	}
+	if _, statErr := os.Stat(filepath.Join(dir, ".meteor.key")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected no .meteor.key when keyring succeeds, statErr=%v", statErr)
+	}
+
+	// Reopening must retrieve the exact same key from keyring and decrypt secrets.
+	reopened, err := OpenSQLite(dbPath)
+	if err != nil {
+		t.Fatalf("reopen OpenSQLite: %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+	got, err := reopened.GetRangeSecrets(ctx, "kr-lab")
+	if err != nil || got.WebhookToken != "secret-via-keyring" {
+		t.Fatalf("expected decrypted secret from keyring, got=%+v err=%v", got, err)
+	}
+
+	// Verify headless fallback warns once and writes 0600 .meteor.key.
+	var warnBuf bytes.Buffer
+	prevOut := warnKeyringOut
+	warnKeyringOut = &warnBuf
+	warnKeyringOnce = sync.Once{}
+	defer func() { warnKeyringOut = prevOut }()
+
+	setKeyringForTest(&memKeyring{err: errors.New("no secret service")})
+	fallbackDB := filepath.Join(t.TempDir(), ".meteor.db")
+	fbStore, err := OpenSQLite(fallbackDB)
+	if err != nil {
+		t.Fatalf("OpenSQLite headless fallback: %v", err)
+	}
+	_ = fbStore.Close()
+	if !bytes.Contains(warnBuf.Bytes(), []byte("OS keyring unavailable")) {
+		t.Fatalf("expected headless keyring fallback warning, got %q", warnBuf.String())
+	}
+	fbKey := filepath.Join(filepath.Dir(fallbackDB), ".meteor.key")
+	if info, err := os.Stat(fbKey); err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("expected 0600 fallback key %q, got %v err=%v", fbKey, info, err)
+	}
+}
+
+func TestSQLiteStoreHardensSidecarsOnAllWritesAndPersistsHeartbeats(t *testing.T) {
+	restoreKR := setKeyringForTest(&memKeyring{})
+	defer restoreKR()
+
+	dbPath := filepath.Join(t.TempDir(), ".meteor.db")
+	store, err := OpenSQLite(dbPath)
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	ctx := context.Background()
+	if err := store.SaveRange(ctx, ports.RangeState{
+		RangeID:  "hb-lab",
+		Name:     "hb-lab",
+		Status:   "running",
+		Topology: sampleTopology("hb-lab"),
+	}); err != nil {
+		t.Fatalf("SaveRange: %v", err)
+	}
+
+	// Simulate loose permissions on WAL/SHM sidecars before a non-secret write.
+	for _, sidecar := range []string{dbPath + "-wal", dbPath + "-shm"} {
+		if _, statErr := os.Stat(sidecar); statErr == nil {
+			_ = os.Chmod(sidecar, 0o644)
+		}
+	}
+
+	baseTS := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+	for i := 0; i < 3; i++ {
+		if err := store.RecordAgentHeartbeat(ctx, domain.AgentHeartbeat{
+			RangeID:       "hb-lab",
+			AgentID:       "attacker-bot",
+			CPUPct:        float64(10 + i),
+			MemoryMB:      uint64(128 + i),
+			ActiveWorkers: 1,
+			QueueDepth:    uint32(i),
+			Timestamp:     baseTS.Add(time.Duration(i) * time.Second),
+		}); err != nil {
+			t.Fatalf("RecordAgentHeartbeat %d: %v", i, err)
+		}
+	}
+
+	for _, sidecar := range []string{dbPath + "-wal", dbPath + "-shm"} {
+		if scInfo, scErr := os.Stat(sidecar); scErr == nil && scInfo.Mode().Perm() != 0o600 {
+			t.Fatalf("expected 0600 on sidecar %q after non-secret write, got %o", sidecar, scInfo.Mode().Perm())
+		}
+	}
+
+	hbs, err := store.ListAgentHeartbeats(ctx, "hb-lab", 2)
+	if err != nil {
+		t.Fatalf("ListAgentHeartbeats: %v", err)
+	}
+	if len(hbs) != 2 || hbs[0].QueueDepth != 1 || hbs[1].QueueDepth != 2 {
+		t.Fatalf("unexpected heartbeats: %+v", hbs)
+	}
+
+	if err := store.DeleteRange(ctx, "hb-lab"); err != nil {
+		t.Fatalf("DeleteRange: %v", err)
+	}
+	afterDel, err := store.ListAgentHeartbeats(ctx, "hb-lab", 0)
+	if err != nil {
+		t.Fatalf("ListAgentHeartbeats after delete: %v", err)
+	}
+	if len(afterDel) != 0 {
+		t.Fatalf("expected 0 heartbeats after DeleteRange, got %d", len(afterDel))
+	}
+}
+
+func TestSQLiteStoreRefusesFallbackKeyOnExistingKeyringDB(t *testing.T) {
+	origKR := &memKeyring{}
+	restoreKR := setKeyringForTest(origKR)
+	defer restoreKR()
+
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, ".meteor.db")
+	keyPath := filepath.Join(dir, ".meteor.key")
+
+	store, err := OpenSQLite(dbPath)
+	if err != nil {
+		t.Fatalf("OpenSQLite initial: %v", err)
+	}
+	ctx := context.Background()
+	if err := store.SaveRange(ctx, ports.RangeState{
+		RangeID:  "kr-protect",
+		Name:     "kr-protect",
+		Status:   "running",
+		Topology: sampleTopology("kr-protect"),
+	}); err != nil {
+		t.Fatalf("SaveRange: %v", err)
+	}
+	if err := store.SaveRangeSecrets(ctx, domain.RangeSecrets{
+		RangeID:      "kr-protect",
+		WebhookToken: "token-must-survive",
+	}); err != nil {
+		t.Fatalf("SaveRangeSecrets: %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// Simulate headless session where OS keyring is unavailable.
+	setKeyringForTest(&memKeyring{err: errors.New("dbus unavailable")})
+	if _, err := OpenSQLite(dbPath); err == nil {
+		t.Fatalf("expected OpenSQLite to fail when OS keyring is unavailable on existing DB")
+	}
+	if _, statErr := os.Stat(keyPath); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("refused headless transition must not create %q (statErr=%v)", keyPath, statErr)
+	}
+
+	// Simulate empty keyring (ErrNotFound) when encrypted secrets already exist.
+	setKeyringForTest(&memKeyring{})
+	if _, err := OpenSQLite(dbPath); err == nil {
+		t.Fatalf("expected OpenSQLite to fail when keyring entry is missing for existing range_secrets")
+	}
+	if _, statErr := os.Stat(keyPath); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("missing keyring entry must not create %q (statErr=%v)", keyPath, statErr)
+	}
+
+	// Restoring original keyring must still decrypt the original secret cleanly.
+	setKeyringForTest(origKR)
+	reopened, err := OpenSQLite(dbPath)
+	if err != nil {
+		t.Fatalf("reopen OpenSQLite with original keyring: %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+	got, err := reopened.GetRangeSecrets(ctx, "kr-protect")
+	if err != nil || got.WebhookToken != "token-must-survive" {
+		t.Fatalf("expected original secret intact, got=%+v err=%v", got, err)
 	}
 }

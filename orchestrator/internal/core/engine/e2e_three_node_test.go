@@ -5,6 +5,7 @@ package engine_test
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"fmt"
 	"net"
 	"net/http"
@@ -58,8 +59,16 @@ func TestThreeNodeWazuhLabEndToEnd(t *testing.T) {
 		t.Fatalf("LoadScenario: %v", err)
 	}
 
-	// Adapt step executors/commands for Linux test host while preserving topology selectors,
-	// target-win01 IP (10.250.0.10), MITRE IDs (T1033, T1087.002), and 4-key MTTD expectations.
+	// On a Linux host test, target-win01 is not a booted Windows VM, so adapt target-win01
+	// OS image and steps to bash while preserving attacker-bot as executor, target-win01 IP, and 4-key MTTD.
+	for i := range topo.Nodes {
+		if topo.Nodes[i].ID == "target-win01" {
+			topo.Nodes[i].Image = "ubuntu-24.04-base"
+			topo.Nodes[i].Roles = []string{"target", "sysmon", "wazuh-agent"}
+		}
+	}
+	sc.Selectors["executor_node"] = domain.NodeSelector{Role: "meteor-bot", OS: "linux"}
+	sc.Selectors["primary_target"] = domain.NodeSelector{Role: "target", OS: "linux"}
 	for i := range sc.Steps {
 		sc.Steps[i].DelaySec = 0
 		sc.Steps[i].Executor = "bash"
@@ -175,7 +184,27 @@ func TestThreeNodeWazuhLabEndToEnd(t *testing.T) {
 		t.Fatalf("expected 2 step outcomes, got %d", len(outcomes))
 	}
 
-	// 4. Post simulated Wazuh Sysmon alerts for both steps to /webhook/wazuh
+	// Negative TLS 1.2 check: Go C2 server must reject TLS 1.2-only clients.
+	cliCert, err := rangePKI.IssueNodeCert("tls12-probe", []net.IP{net.ParseIP("127.0.0.1")})
+	if err != nil {
+		t.Fatalf("IssueNodeCert(tls12-probe): %v", err)
+	}
+	pair, err := tls.X509KeyPair(cliCert.CertPEM, cliCert.KeyPEM)
+	if err != nil {
+		t.Fatalf("X509KeyPair: %v", err)
+	}
+	tls12Cfg := &tls.Config{
+		MinVersion:         tls.VersionTLS12,
+		MaxVersion:         tls.VersionTLS12,
+		Certificates:       []tls.Certificate{pair},
+		InsecureSkipVerify: true, //nolint:gosec
+	}
+	if conn, dialErr := tls.Dial("tcp", c2Addr, tls12Cfg); dialErr == nil {
+		_ = conn.Close()
+		t.Fatalf("expected TLS 1.2 client handshake to fail against TLS 1.3-only C2 server")
+	}
+
+	// 4. Post simulated Wazuh Sysmon alerts for both steps to canonical /api/v1/webhooks/wazuh
 	for i, step := range sc.Steps {
 		ts := time.Now().UTC().Format(time.RFC3339Nano)
 		payload := fmt.Sprintf(`{
@@ -186,9 +215,9 @@ func TestThreeNodeWazuhLabEndToEnd(t *testing.T) {
 			"data": {"win": {"eventdata": {"commandLine": %q}}}
 		}`, i+1, ts, i+1, step.TechniqueID, step.Command)
 
-		resp, err := http.Post("http://"+webhookAddr+"/webhook/wazuh", "application/json", bytes.NewBufferString(payload))
+		resp, err := http.Post("http://"+webhookAddr+"/api/v1/webhooks/wazuh", "application/json", bytes.NewBufferString(payload))
 		if err != nil {
-			t.Fatalf("POST /webhook/wazuh: %v", err)
+			t.Fatalf("POST /api/v1/webhooks/wazuh: %v", err)
 		}
 		_ = resp.Body.Close()
 		if resp.StatusCode != http.StatusAccepted {

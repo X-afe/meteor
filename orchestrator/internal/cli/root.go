@@ -16,10 +16,15 @@ import (
 func NewRootCmd(version string) *cobra.Command {
 	v := viper.New()
 	v.SetEnvPrefix("METEOR")
-	v.SetEnvKeyReplacer(strings.NewReplacer("-", "_"))
+	v.SetEnvKeyReplacer(strings.NewReplacer("-", "_", ".", "_"))
 	v.AutomaticEnv()
 
 	defaultHome := defaultHomeDir()
+	v.SetConfigName(".meteor")
+	v.SetConfigType("yaml")
+	v.AddConfigPath(".")
+	v.AddConfigPath(defaultHome)
+	_ = v.ReadInConfig()
 
 	rootCmd := &cobra.Command{
 		Use:           "meteor",
@@ -49,6 +54,9 @@ func NewRootCmd(version string) *cobra.Command {
 		newLoadCmd(v),
 		newStopCmd(v),
 		newDestroyCmd(v),
+		newSnapshotCmd(v),
+		newDoctorCmd(v),
+		newCleanupCmd(v),
 		newTUICmd(v),
 	)
 
@@ -88,4 +96,16 @@ func expandHome(p string) string {
 		}
 	}
 	return p
+}
+
+func logVerbose(cmd *cobra.Command, v *viper.Viper, format string, args ...any) {
+	if v != nil && v.GetBool("verbose") {
+		_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "[meteor:verbose] "+format+"\n", args...)
+	}
+}
+
+func logWarn(cmd *cobra.Command, format string, args ...any) {
+	if cmd != nil {
+		_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "[meteor:warn] "+format+"\n", args...)
+	}
 }

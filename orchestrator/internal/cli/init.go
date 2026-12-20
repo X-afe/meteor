@@ -10,6 +10,7 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 
+	"github.com/X-afe/meteor/orchestrator/internal/adapters/images"
 	"github.com/X-afe/meteor/orchestrator/internal/adapters/state"
 )
 
@@ -27,10 +28,12 @@ func newInitCmd(v *viper.Viper) *cobra.Command {
 				filepath.Join(homeDir, "cache", "artifacts"),
 			}
 			for _, dir := range dirs {
-				if err := os.MkdirAll(dir, 0o750); err != nil {
+				if err := os.MkdirAll(dir, 0o755); err != nil {
 					return fmt.Errorf("create workspace directory %q: %w", dir, err)
 				}
 			}
+			images.EnsureTraversePerm(homeDir)
+			images.EnsureTraversePerm(filepath.Join(homeDir, "images"))
 
 			store, err := state.OpenSQLite(stateDB)
 			if err != nil {

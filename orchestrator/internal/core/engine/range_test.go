@@ -20,6 +20,8 @@ type fakeHypervisor struct {
 	stopped          map[string]bool
 	destroyedVMs     []string
 	destroyedNets    []string
+	snapshots        []string
+	reverted         []string
 	failCreateVMNode string
 }
 
@@ -70,12 +72,33 @@ func (f *fakeHypervisor) DestroyVM(_ context.Context, vmID string) error {
 	return nil
 }
 
-func (f *fakeHypervisor) SnapshotCreate(_ context.Context, _ string, _ string) error {
+func (f *fakeHypervisor) SnapshotCreate(_ context.Context, vmID string, name string) error {
+	f.snapshots = append(f.snapshots, vmID+":"+name)
 	return nil
 }
 
-func (f *fakeHypervisor) SnapshotRevert(_ context.Context, _ string, _ string) error {
+func (f *fakeHypervisor) SnapshotRevert(_ context.Context, vmID string, name string) error {
+	f.reverted = append(f.reverted, vmID+":"+name)
 	return nil
+}
+
+func (f *fakeHypervisor) ListManagedDomains(_ context.Context) ([]domain.VMHandle, error) {
+	out := make([]domain.VMHandle, 0, len(f.vms)+1)
+	for id, spec := range f.vms {
+		out = append(out, domain.VMHandle{ID: id, Name: "meteor-" + spec.RangeID + "-" + spec.Node.ID, NodeID: spec.Node.ID})
+	}
+	out = append(out, domain.VMHandle{ID: "orphan-uuid", Name: "meteor-orphan-node"})
+	return out, nil
+}
+
+func (f *fakeHypervisor) ListManagedNetworks(_ context.Context) ([]string, error) {
+	out := make([]string, 0, len(f.networks)+1)
+	for key := range f.networks {
+		parts := strings.SplitN(key, "/", 2)
+		out = append(out, "meteor-"+parts[0]+"-"+parts[1])
+	}
+	out = append(out, "meteor-orphan-net")
+	return out, nil
 }
 
 func (f *fakeHypervisor) GetMetrics(_ context.Context, vmID string) (domain.VMMetrics, error) {
@@ -83,11 +106,17 @@ func (f *fakeHypervisor) GetMetrics(_ context.Context, vmID string) (domain.VMMe
 }
 
 type fakeState struct {
-	ranges map[string]ports.RangeState
+	ranges  map[string]ports.RangeState
+	secrets map[string]domain.RangeSecrets
+	logs    map[string][]domain.ExecutionLog
 }
 
 func newFakeState() *fakeState {
-	return &fakeState{ranges: make(map[string]ports.RangeState)}
+	return &fakeState{
+		ranges:  make(map[string]ports.RangeState),
+		secrets: make(map[string]domain.RangeSecrets),
+		logs:    make(map[string][]domain.ExecutionLog),
+	}
 }
 
 func (s *fakeState) SaveRange(_ context.Context, st ports.RangeState) error {
@@ -116,7 +145,35 @@ func (s *fakeState) DeleteRange(_ context.Context, rangeID string) error {
 		return ports.ErrNotFound
 	}
 	delete(s.ranges, rangeID)
+	delete(s.secrets, rangeID)
+	delete(s.logs, rangeID)
 	return nil
+}
+
+func (s *fakeState) SaveRangeSecrets(_ context.Context, secrets domain.RangeSecrets) error {
+	s.secrets[secrets.RangeID] = secrets
+	return nil
+}
+
+func (s *fakeState) GetRangeSecrets(_ context.Context, rangeID string) (domain.RangeSecrets, error) {
+	sec, ok := s.secrets[rangeID]
+	if !ok {
+		return domain.RangeSecrets{}, ports.ErrNotFound
+	}
+	return sec, nil
+}
+
+func (s *fakeState) RecordExecutionLog(_ context.Context, entry domain.ExecutionLog) error {
+	s.logs[entry.RangeID] = append(s.logs[entry.RangeID], entry)
+	return nil
+}
+
+func (s *fakeState) ListExecutionLogs(_ context.Context, rangeID string, limit int) ([]domain.ExecutionLog, error) {
+	entries := s.logs[rangeID]
+	if limit > 0 && len(entries) > limit {
+		entries = entries[len(entries)-limit:]
+	}
+	return append([]domain.ExecutionLog(nil), entries...), nil
 }
 
 func (s *fakeState) RecordMTTD(_ context.Context, _ domain.MTTDRecord) error {
@@ -124,6 +181,14 @@ func (s *fakeState) RecordMTTD(_ context.Context, _ domain.MTTDRecord) error {
 }
 
 func (s *fakeState) ListMTTD(_ context.Context, _ string) ([]domain.MTTDRecord, error) {
+	return nil, nil
+}
+
+func (s *fakeState) RecordAgentHeartbeat(_ context.Context, _ domain.AgentHeartbeat) error {
+	return nil
+}
+
+func (s *fakeState) ListAgentHeartbeats(_ context.Context, _ string, _ int) ([]domain.AgentHeartbeat, error) {
 	return nil, nil
 }
 
@@ -251,5 +316,106 @@ func TestRangeEngineApplyRollbackOnFailure(t *testing.T) {
 	}
 	if len(st.ranges) != 0 {
 		t.Fatalf("expected no range persisted on failed Apply")
+	}
+}
+
+type fakeRangeProvisioner struct {
+	provisioned []string
+	fail        bool
+}
+
+func (f *fakeRangeProvisioner) ProvisionRange(_ context.Context, rs ports.RangeState) error {
+	if f.fail {
+		return fmt.Errorf("simulated provision error")
+	}
+	f.provisioned = append(f.provisioned, rs.RangeID)
+	return nil
+}
+
+func TestRangeEngineProvisionerSnapshotsAndReconcile(t *testing.T) {
+	hv := newFakeHypervisor()
+	st := newFakeState()
+	assets := &fakeAssets{}
+	prov := &fakeRangeProvisioner{}
+
+	eng := NewRangeEngine(hv, st, assets)
+	eng.SetProvisioner(prov)
+
+	ctx := context.Background()
+	rs, err := eng.Apply(ctx, sampleTopology())
+	if err != nil {
+		t.Fatalf("Apply with provisioner failed: %v", err)
+	}
+	if len(prov.provisioned) != 1 || prov.provisioned[0] != rs.RangeID {
+		t.Fatalf("expected ProvisionRange called for %q, got %+v", rs.RangeID, prov.provisioned)
+	}
+
+	if err := eng.SnapshotCreate(ctx, rs.RangeID, "target-win01", "baseline"); err != nil {
+		t.Fatalf("SnapshotCreate failed: %v", err)
+	}
+	if err := eng.SnapshotRevert(ctx, rs.RangeID, "target-win01", "baseline"); err != nil {
+		t.Fatalf("SnapshotRevert failed: %v", err)
+	}
+	if len(hv.snapshots) != 1 || len(hv.reverted) != 1 {
+		t.Fatalf("expected snapshot create & revert recorded, got %+v %+v", hv.snapshots, hv.reverted)
+	}
+
+	report, err := eng.Reconcile(ctx)
+	if err != nil {
+		t.Fatalf("Reconcile failed: %v", err)
+	}
+	if report.RangesChecked != 1 || len(report.OrphanDomains) != 1 || len(report.OrphanNetworks) != 1 {
+		t.Fatalf("unexpected ReconcileReport: %+v", report)
+	}
+
+	// Simulate missing VM in hypervisor and verify Reconcile marks running range degraded.
+	delete(hv.vms, rs.Handles[0].ID)
+	degradedReport, err := eng.Reconcile(ctx)
+	if err != nil {
+		t.Fatalf("Reconcile (missing VM) failed: %v", err)
+	}
+	if len(degradedReport.MissingDomains) != 1 {
+		t.Fatalf("expected 1 MissingDomain, got %+v", degradedReport)
+	}
+	updatedRS, err := st.GetRange(ctx, rs.RangeID)
+	if err != nil {
+		t.Fatalf("GetRange after Reconcile: %v", err)
+	}
+	if updatedRS.Status != "degraded" {
+		t.Fatalf("expected range status degraded after missing VM reconcile, got %q", updatedRS.Status)
+	}
+
+	// Simulate missing network and stuck provisioning range transitions.
+	stuckRS := ports.RangeState{
+		RangeID:  "stuck-lab",
+		Name:     "stuck-lab",
+		Status:   "provisioning",
+		Topology: sampleTopology(),
+	}
+	if err := st.SaveRange(ctx, stuckRS); err != nil {
+		t.Fatalf("SaveRange(stuck-lab): %v", err)
+	}
+	netReport, err := eng.Reconcile(ctx)
+	if err != nil {
+		t.Fatalf("Reconcile (missing net + stuck provisioning) failed: %v", err)
+	}
+	if len(netReport.MissingNetworks) == 0 {
+		t.Fatalf("expected MissingNetworks for stuck-lab, got %+v", netReport)
+	}
+	gotStuck, err := st.GetRange(ctx, "stuck-lab")
+	if err != nil || gotStuck.Status != "degraded" {
+		t.Fatalf("expected stuck provisioning range marked degraded, got=%+v err=%v", gotStuck, err)
+	}
+
+	// Verify provisioner failure triggers complete rollback including state deletion.
+	hvFail := newFakeHypervisor()
+	stFail := newFakeState()
+	engFail := NewRangeEngine(hvFail, stFail, &fakeAssets{})
+	engFail.SetProvisioner(&fakeRangeProvisioner{fail: true})
+	if _, err := engFail.Apply(ctx, sampleTopology()); err == nil || !strings.Contains(err.Error(), "simulated provision error") {
+		t.Fatalf("expected provisioner error, got %v", err)
+	}
+	if len(hvFail.vms) != 0 || len(hvFail.networks) != 0 || len(stFail.ranges) != 0 {
+		t.Fatalf("expected full rollback on provisioner failure")
 	}
 }

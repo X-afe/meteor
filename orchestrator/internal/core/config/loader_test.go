@@ -163,6 +163,31 @@ telemetry:`, 1),
 telemetry:`, 1),
 			want: "duplicate IP",
 		},
+		{
+			name: "node id with semicolon rejected",
+			yaml: strings.Replace(base, "id: node-1", "id: \"bad;id\"", 1),
+			want: "schema validation failed",
+		},
+		{
+			name: "node id with path traversal rejected",
+			yaml: strings.Replace(base, "id: node-1", "id: \"../escape\"", 1),
+			want: "schema validation failed",
+		},
+		{
+			name: "node id with leading hyphen rejected",
+			yaml: strings.Replace(base, "id: node-1", "id: \"-leading\"", 1),
+			want: "schema validation failed",
+		},
+		{
+			name: "node id with consecutive dots rejected",
+			yaml: strings.Replace(base, "id: node-1", "id: \"node..1\"", 1),
+			want: "schema validation failed",
+		},
+		{
+			name: "node id with trailing consecutive dots rejected",
+			yaml: strings.Replace(base, "id: node-1", "id: \"node..\"", 1),
+			want: "schema validation failed",
+		},
 	}
 
 	for _, tc := range cases {
@@ -175,6 +200,42 @@ telemetry:`, 1),
 				t.Fatalf("expected error containing %q, got %v", tc.want, err)
 			}
 		})
+	}
+}
+
+func TestTopologyNodeOptionalFieldsValid(t *testing.T) {
+	yamlDoc := `apiVersion: meteor.x-afe.org/v1alpha1
+kind: Topology
+metadata:
+  name: valid-optional-fields
+  license: MIT
+networks:
+  - name: mgmt-net
+    cidr: 10.250.0.0/24
+    management: true
+    egress: deny
+nodes:
+  - id: node.1_a
+    image: win2022-base
+    vcpu: 2
+    ram_mb: 4096
+    tpm: true
+    ad_domain: corp.local
+    interfaces:
+      - network: mgmt-net
+        ip: 10.250.0.10
+    roles:
+      - ad-dc
+telemetry:
+  provider: wazuh
+  webhook_port: 8443
+`
+	topo, err := ParseTopology([]byte(yamlDoc))
+	if err != nil {
+		t.Fatalf("ParseTopology valid optional fields failed: %v", err)
+	}
+	if !topo.Nodes[0].TPM || topo.Nodes[0].ADDomain != "corp.local" {
+		t.Fatalf("expected tpm=true and ad_domain=corp.local, got %+v", topo.Nodes[0])
 	}
 }
 

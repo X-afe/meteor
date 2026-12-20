@@ -33,6 +33,7 @@ type AgentInfo struct {
 type TaskDispatch struct {
 	TaskID           string
 	MitreTechniqueID string
+	ArtTest          string
 	TargetHost       string
 	Executor         string
 	Payload          string
@@ -83,5 +84,6 @@ type AgentC2Port interface {
 	ListAgents() []AgentInfo
 	DispatchTask(ctx context.Context, agentID string, task TaskDispatch) error
 	SendControl(ctx context.Context, agentID string, directive ControlDirective) error
+	Ping(ctx context.Context, agentID string) error
 	SubscribeEvents(ctx context.Context) (<-chan AgentEvent, func())
 }

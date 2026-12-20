@@ -86,11 +86,24 @@ func TestBuildLinuxCloudInitISO(t *testing.T) {
 	if !strings.Contains(files["user-data"], "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest") {
 		t.Fatalf("expected ssh key in user-data: %s", files["user-data"])
 	}
+	if !strings.Contains(files["user-data"], "install -d -o meteor -g meteor -m 0750 /etc/meteor/certs") {
+		t.Fatalf("expected /etc/meteor/certs pre-creation in user-data: %s", files["user-data"])
+	}
 	if !strings.Contains(files["network-config"], "10.250.0.30/24") || !strings.Contains(files["network-config"], "192.168.10.30/24") {
 		t.Fatalf("expected static IPs in network-config: %s", files["network-config"])
 	}
 	if strings.Contains(files["network-config"], "gateway4") || strings.Contains(files["network-config"], "0.0.0.0/0") {
 		t.Fatalf("default-deny network must not configure a default gateway: %s", files["network-config"])
+	}
+
+	macISO := filepath.Join(t.TempDir(), "attacker-bot-mac.iso")
+	if err := BuildLinuxCloudInitISOForRange(macISO, "lab-1", node, networks, "ssh-ed25519 AAAA"); err != nil {
+		t.Fatalf("BuildLinuxCloudInitISOForRange failed: %v", err)
+	}
+	_, macFiles := readISOEntries(t, macISO)
+	wantMAC := domain.DeterministicMAC("lab-1", "attacker-bot", 0)
+	if !strings.Contains(macFiles["network-config"], wantMAC) || !strings.Contains(macFiles["network-config"], "set-name: eth0") {
+		t.Fatalf("expected deterministic MAC %q in netplan:\n%s", wantMAC, macFiles["network-config"])
 	}
 }
 
@@ -123,7 +136,43 @@ func TestBuildWindowsUnattendISO(t *testing.T) {
 	if !strings.Contains(xml, "2k22\\amd64") {
 		t.Fatalf("expected Windows Server 2022 VirtIO driver path in autounattend.xml: %s", xml)
 	}
-	if !strings.Contains(xml, "10.250.0.10") || !strings.Contains(xml, "winrm quickconfig") {
-		t.Fatalf("expected static IP and WinRM config in autounattend.xml: %s", xml)
+	if !strings.Contains(xml, "10.250.0.10") || !strings.Contains(xml, "-SkipNetworkProfileCheck") || !strings.Contains(xml, "-Transport HTTPS") {
+		t.Fatalf("expected static IP, -SkipNetworkProfileCheck, and HTTPS WinRM in autounattend.xml: %s", xml)
+	}
+	if strings.Contains(xml, "AllowUnencrypted") {
+		t.Fatalf("autounattend.xml must not enable AllowUnencrypted WinRM: %s", xml)
+	}
+	for _, want := range []string{
+		"<DiskConfiguration>",
+		"<Type>EFI</Type>",
+		"<ImageInstall>",
+		"<AcceptEula>true</AcceptEula>",
+		"<OOBE>",
+		"<HideEULAPage>true</HideEULAPage>",
+	} {
+		if !strings.Contains(xml, want) {
+			t.Fatalf("expected %q in autounattend.xml:\n%s", want, xml)
+		}
+	}
+
+	buildISO := filepath.Join(t.TempDir(), "win2022-build.iso")
+	if err := BuildWindowsUnattendISOWithOptions(buildISO, node, networks, WindowsUnattendOptions{
+		ShutdownOnComplete: true,
+	}); err != nil {
+		t.Fatalf("BuildWindowsUnattendISOWithOptions failed: %v", err)
+	}
+	_, buildFiles := readISOEntries(t, buildISO)
+	if !strings.Contains(buildFiles["autounattend.xml"], "shutdown /s /t 5") {
+		t.Fatalf("expected shutdown command in build autounattend.xml")
+	}
+
+	winMACISO := filepath.Join(t.TempDir(), "target-win01-mac.iso")
+	if err := BuildWindowsUnattendISOForRange(winMACISO, "lab-1", node, networks, ""); err != nil {
+		t.Fatalf("BuildWindowsUnattendISOForRange failed: %v", err)
+	}
+	_, winMACFiles := readISOEntries(t, winMACISO)
+	wantWinMAC := domain.DeterministicMAC("lab-1", "target-win01", 0)
+	if !strings.Contains(winMACFiles["autounattend.xml"], wantWinMAC) || !strings.Contains(winMACFiles["autounattend.xml"], "-Dhcp Disabled") {
+		t.Fatalf("expected MAC match %q and Dhcp Disabled in autounattend.xml:\n%s", wantWinMAC, winMACFiles["autounattend.xml"])
 	}
 }

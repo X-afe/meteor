@@ -1,0 +1,428 @@
+// SPDX-License-Identifier: MPL-2.0
+
+package cli
+
+import (
+	"context"
+	"encoding/base64"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/X-afe/meteor/orchestrator/internal/adapters/staging"
+	"github.com/X-afe/meteor/orchestrator/internal/core/domain"
+	"github.com/X-afe/meteor/orchestrator/internal/core/ports"
+)
+
+type postRebootAuthSwitcher interface {
+	SetPostRebootAuth(targetID string, auth ports.AuthConfig) error
+}
+
+func orderNodesForProvisioning(nodes []domain.Node) []domain.Node {
+	ordered := make([]domain.Node, 0, len(nodes))
+	bucket := func(pred func(domain.Node) bool) {
+		for _, n := range nodes {
+			if pred(n) {
+				ordered = append(ordered, n)
+			}
+		}
+	}
+	bucket(func(n domain.Node) bool { return nodeHasRole(n, "siem-wazuh") })
+	bucket(func(n domain.Node) bool {
+		return !nodeHasRole(n, "siem-wazuh") && (nodeHasRole(n, "ad-dc") || nodeHasRole(n, "domain-controller"))
+	})
+	bucket(func(n domain.Node) bool {
+		return !nodeHasRole(n, "siem-wazuh") && !nodeHasRole(n, "ad-dc") && !nodeHasRole(n, "domain-controller") &&
+			(nodeHasRole(n, "ad-member") || nodeHasRole(n, "domain-member"))
+	})
+	bucket(func(n domain.Node) bool {
+		return !nodeHasRole(n, "siem-wazuh") && !nodeHasRole(n, "ad-dc") && !nodeHasRole(n, "domain-controller") &&
+			!nodeHasRole(n, "ad-member") && !nodeHasRole(n, "domain-member")
+	})
+	return ordered
+}
+
+func resolveADDCIP(topo domain.Topology) string {
+	for _, n := range topo.Nodes {
+		if nodeHasRole(n, "ad-dc") || nodeHasRole(n, "domain-controller") {
+			if ip := nodeManagementIP(n, topo); ip != "" {
+				return ip
+			}
+		}
+	}
+	return ""
+}
+
+func resolveADDomain(node domain.Node, topo domain.Topology) string {
+	if dom := strings.TrimSpace(node.ADDomain); dom != "" {
+		return dom
+	}
+	for _, n := range topo.Nodes {
+		if nodeHasRole(n, "ad-dc") || nodeHasRole(n, "domain-controller") {
+			if dom := strings.TrimSpace(n.ADDomain); dom != "" {
+				return dom
+			}
+		}
+	}
+	return "meteor.local"
+}
+
+func resolveWazuhManagerIP(topo domain.Topology) string {
+	for _, n := range topo.Nodes {
+		if nodeHasRole(n, "siem-wazuh") {
+			if ip := nodeManagementIP(n, topo); ip != "" {
+				return ip
+			}
+		}
+	}
+	return ""
+}
+
+func resolveWebhookTLS(topo domain.Topology, forceTLS bool) bool {
+	if forceTLS {
+		return true
+	}
+	if topo.Telemetry.WebhookTLS != nil {
+		return *topo.Telemetry.WebhookTLS
+	}
+	whPort := topo.Telemetry.WebhookPort
+	if whPort <= 0 {
+		whPort = 8443
+	}
+	return whPort == 8443
+}
+
+func provisionNodeRoles(
+	ctx context.Context,
+	prov ports.ProvisionerPort,
+	target ports.Target,
+	node domain.Node,
+	topo domain.Topology,
+	srv *staging.EphemeralServer,
+	mgmtBridgeIP string,
+	webhookToken string,
+	forceWebhookTLS bool,
+	waitTimeout time.Duration,
+	verboseLog func(format string, args ...any),
+	warnLog func(format string, args ...any),
+) error {
+	if verboseLog == nil {
+		verboseLog = func(string, ...any) {}
+	}
+	if warnLog == nil {
+		warnLog = verboseLog
+	}
+	isWin := target.OS == "windows"
+	if isWin && (nodeHasRole(node, "ad-dc") || nodeHasRole(node, "domain-controller")) {
+		adDomain := resolveADDomain(node, topo)
+		if err := provisionADRole(ctx, prov, target, srv, "ad-dc-setup.ps1", "", adDomain, waitTimeout, warnLog); err != nil {
+			return fmt.Errorf("provision ad-dc on %q: %w", node.ID, err)
+		}
+	}
+	if isWin && (nodeHasRole(node, "ad-member") || nodeHasRole(node, "domain-member")) {
+		dcIP := resolveADDCIP(topo)
+		adDomain := resolveADDomain(node, topo)
+		if err := provisionADRole(ctx, prov, target, srv, "ad-member-join.ps1", dcIP, adDomain, waitTimeout, warnLog); err != nil {
+			return fmt.Errorf("provision ad-member on %q: %w", node.ID, err)
+		}
+	}
+	if nodeHasRole(node, "meteor-bot") {
+		if err := stageAndLaunchAgent(ctx, prov, target, srv, mgmtBridgeIP, isWin); err != nil {
+			return fmt.Errorf("stage meteor-bot on %q: %w", node.ID, err)
+		}
+	}
+	if nodeHasRole(node, "siem-wazuh") {
+		if err := provisionWazuhManager(ctx, prov, target, srv, topo, mgmtBridgeIP, webhookToken, forceWebhookTLS, warnLog); err != nil {
+			return fmt.Errorf("provision siem-wazuh on %q: %w", node.ID, err)
+		}
+	}
+	if nodeHasRole(node, "wazuh-agent") {
+		wazuhIP := resolveWazuhManagerIP(topo)
+		if err := provisionWazuhAgent(ctx, prov, target, srv, wazuhIP, isWin, waitTimeout, verboseLog, warnLog); err != nil {
+			return fmt.Errorf("provision wazuh-agent on %q: %w", node.ID, err)
+		}
+	}
+	if isWin && nodeHasRole(node, "sysmon") {
+		if err := provisionSysmon(ctx, prov, target, srv, warnLog); err != nil {
+			return fmt.Errorf("provision sysmon on %q: %w", node.ID, err)
+		}
+	}
+	return nil
+}
+
+func provisionADRole(
+	ctx context.Context,
+	prov ports.ProvisionerPort,
+	target ports.Target,
+	srv *staging.EphemeralServer,
+	scriptName string,
+	dcIP string,
+	adDomain string,
+	waitTimeout time.Duration,
+	warnLog func(format string, args ...any),
+) error {
+	url, err := srv.ArtifactURL(scriptName)
+	if err != nil {
+		warnLog("%s not staged in artifact cache; skipping AD provisioning on %q", scriptName, target.NodeID)
+		return nil
+	}
+	resolvedDomain := strings.TrimSpace(adDomain)
+	if resolvedDomain == "" {
+		resolvedDomain = "meteor.local"
+	}
+	args := []string{fmt.Sprintf("-DomainName '%s'", psSingleQuote(resolvedDomain))}
+	if trimmedIP := strings.TrimSpace(dcIP); trimmedIP != "" {
+		args = append(args, fmt.Sprintf("-DCIP '%s'", psSingleQuote(trimmedIP)))
+	}
+	pwSetup := ""
+	if target.Auth.Password != "" {
+		pwB64 := base64.StdEncoding.EncodeToString([]byte(target.Auth.Password))
+		pwSetup = fmt.Sprintf("$pw = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('%s')); ", pwB64)
+		args = append(args, "-AdminPassword $pw")
+	}
+	escapedScript := psSingleQuote(scriptName)
+	cmd := fmt.Sprintf(
+		"powershell -NoProfile -Command \"New-Item -ItemType Directory -Force -Path 'C:\\ProgramData\\meteor' | Out-Null; Invoke-WebRequest -UseBasicParsing -Uri '%s' -Headers @{Authorization='Bearer %s'} -OutFile 'C:\\ProgramData\\meteor\\%s'; %s& 'C:\\ProgramData\\meteor\\%s' %s; if ($LASTEXITCODE -eq 3010) { exit 3010 } elseif (-not $?) { if ($LASTEXITCODE) { exit $LASTEXITCODE }; exit 1 }\"",
+		psSingleQuote(url),
+		psSingleQuote(srv.Token()),
+		escapedScript,
+		pwSetup,
+		escapedScript,
+		strings.Join(args, " "),
+	)
+	res, execErr := prov.Exec(ctx, target, cmd)
+	if execErr != nil || (res.ExitCode != 0 && res.ExitCode != 3010) {
+		return fmt.Errorf("%s failed (exit=%d stderr=%q): %v", scriptName, res.ExitCode, res.Stderr, execErr)
+	}
+	domainAuth := target.Auth
+	domainAuth.Kind = ports.AuthNTLM
+	if domainAuth.Domain == "" {
+		domainAuth.Domain = resolvedDomain
+	}
+	if res.ExitCode == 3010 {
+		if switcher, ok := prov.(postRebootAuthSwitcher); ok {
+			if err := switcher.SetPostRebootAuth(target.NodeID, domainAuth); err != nil {
+				return fmt.Errorf("stage post-reboot auth context on %q: %w", target.NodeID, err)
+			}
+		}
+		if err := prov.RebootAndWait(ctx, target, waitTimeout); err != nil {
+			return fmt.Errorf("reboot after %s on %q: %w", scriptName, target.NodeID, err)
+		}
+	}
+	if err := prov.SwitchAuthContext(target.NodeID, domainAuth); err != nil {
+		return fmt.Errorf("switch auth context on %q: %w", target.NodeID, err)
+	}
+	return nil
+}
+
+func provisionWazuhManager(
+	ctx context.Context,
+	prov ports.ProvisionerPort,
+	target ports.Target,
+	srv *staging.EphemeralServer,
+	topo domain.Topology,
+	mgmtBridgeIP string,
+	webhookToken string,
+	forceWebhookTLS bool,
+	warnLog func(format string, args ...any),
+) error {
+	if url, err := srv.ArtifactURL("wazuh-install.sh"); err == nil {
+		installCmd := fmt.Sprintf(
+			"sudo mkdir -p /opt/meteor && sudo curl -fsSL -H %s %s -o /opt/meteor/wazuh-install.sh && sudo chmod 0750 /opt/meteor/wazuh-install.sh && sudo bash /opt/meteor/wazuh-install.sh -a -i",
+			shQuote("Authorization: Bearer "+srv.Token()), shQuote(url),
+		)
+		res, execErr := prov.Exec(ctx, target, installCmd)
+		if execErr != nil || res.ExitCode != 0 {
+			return fmt.Errorf("wazuh-install.sh failed (exit=%d stderr=%q): %v", res.ExitCode, res.Stderr, execErr)
+		}
+	} else {
+		warnLog("wazuh-install.sh not staged in artifact cache on %q; configuring webhook integration on existing Wazuh host", target.NodeID)
+	}
+
+	whPort := topo.Telemetry.WebhookPort
+	if whPort <= 0 {
+		whPort = 8443
+	}
+	scheme := "http"
+	if resolveWebhookTLS(topo, forceWebhookTLS) {
+		scheme = "https"
+	}
+	webhookURL := fmt.Sprintf("%s://%s:%d/api/v1/webhooks/wazuh", scheme, mgmtBridgeIP, whPort)
+
+	scriptContent := buildWazuhWebhookIntegrationScript(webhookURL, webhookToken)
+	tmpFile, err := os.CreateTemp("", "custom-meteor-webhook-*.py")
+	if err != nil {
+		return fmt.Errorf("create temp wazuh integration script: %w", err)
+	}
+	tmpPath := tmpFile.Name()
+	defer func() { _ = os.Remove(tmpPath) }()
+	if _, err := tmpFile.WriteString(scriptContent); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
+		return err
+	}
+
+	remoteTmp := "/tmp/custom-meteor-webhook.py"
+	if err := prov.Upload(ctx, target, tmpPath, remoteTmp, 0o750); err != nil {
+		return fmt.Errorf("upload wazuh webhook script: %w", err)
+	}
+
+	pyPatch := "import pathlib, sys, xml.sax.saxutils as x; p=pathlib.Path('/var/ossec/etc/ossec.conf'); txt=p.read_text(encoding='utf-8') if p.exists() else ''; hook=x.escape(sys.argv[1]); entry=f'  <integration><name>custom-meteor-webhook.py</name><hook_url>{hook}</hook_url><alert_format>json</alert_format></integration>\\n'; idx=txt.rfind('</ossec_config>'); (p.write_text(txt[:idx]+entry+txt[idx:], encoding='utf-8') if ('custom-meteor-webhook.py' not in txt and idx!=-1) else None)"
+	configCmd := fmt.Sprintf(
+		"WAZUH_GRP=root; if getent group wazuh >/dev/null 2>&1; then WAZUH_GRP=wazuh; elif getent group ossec >/dev/null 2>&1; then WAZUH_GRP=ossec; fi; "+
+			"if [ -d /etc/meteor/certs ]; then sudo chmod 0755 /etc/meteor /etc/meteor/certs; fi; "+
+			"sudo mkdir -p /var/ossec/integrations && sudo mv %s /var/ossec/integrations/custom-meteor-webhook.py && "+
+			"sudo chown \"root:${WAZUH_GRP}\" /var/ossec/integrations/custom-meteor-webhook.py && sudo chmod 0750 /var/ossec/integrations/custom-meteor-webhook.py && "+
+			"if [ -f /var/ossec/etc/ossec.conf ] && ! sudo grep -q 'custom-meteor-webhook.py' /var/ossec/etc/ossec.conf; then sudo python3 -c %s %s; fi && "+
+			"if sudo systemctl list-unit-files wazuh-manager.service 2>/dev/null | grep -q wazuh-manager; then sudo systemctl restart wazuh-manager; fi",
+		shQuote(remoteTmp), shQuote(pyPatch), shQuote(webhookURL),
+	)
+	res, err := prov.Exec(ctx, target, configCmd)
+	if err != nil || res.ExitCode != 0 {
+		return fmt.Errorf("configure wazuh integration failed (exit=%d stderr=%q): %v", res.ExitCode, res.Stderr, err)
+	}
+	return nil
+}
+
+func provisionWazuhAgent(
+	ctx context.Context,
+	prov ports.ProvisionerPort,
+	target ports.Target,
+	srv *staging.EphemeralServer,
+	wazuhIP string,
+	isWindows bool,
+	waitTimeout time.Duration,
+	verboseLog func(format string, args ...any),
+	warnLog func(format string, args ...any),
+) error {
+	if strings.TrimSpace(wazuhIP) == "" {
+		verboseLog("skipping wazuh-agent configuration on %q: no siem-wazuh manager IP in topology", target.NodeID)
+		return nil
+	}
+
+	if isWindows {
+		url, err := srv.ArtifactURL("wazuh-agent.msi")
+		if err != nil {
+			warnLog("wazuh-agent.msi not staged in artifact cache; skipping wazuh-agent install on %q", target.NodeID)
+			return nil
+		}
+		cmd := fmt.Sprintf(
+			"powershell -NoProfile -Command \"New-Item -ItemType Directory -Force -Path 'C:\\ProgramData\\meteor' | Out-Null; Invoke-WebRequest -UseBasicParsing -Uri '%s' -Headers @{Authorization='Bearer %s'} -OutFile 'C:\\ProgramData\\meteor\\wazuh-agent.msi'; $p = Start-Process msiexec.exe -Wait -PassThru -ArgumentList '/i','C:\\ProgramData\\meteor\\wazuh-agent.msi','/qn',('WAZUH_MANAGER=' + '%s'),('WAZUH_AGENT_NAME=' + '%s'); if ($p.ExitCode -ne 0 -and $p.ExitCode -ne 3010) { exit $p.ExitCode }; Start-Service -Name WazuhSvc; if ($p.ExitCode -eq 3010) { exit 3010 }\"",
+			psSingleQuote(url), psSingleQuote(srv.Token()), psSingleQuote(wazuhIP), psSingleQuote(target.NodeID),
+		)
+		res, execErr := prov.Exec(ctx, target, cmd)
+		if execErr != nil || (res.ExitCode != 0 && res.ExitCode != 3010) {
+			return fmt.Errorf("windows wazuh-agent install failed (exit=%d stderr=%q): %v", res.ExitCode, res.Stderr, execErr)
+		}
+		if res.ExitCode == 3010 {
+			if err := prov.RebootAndWait(ctx, target, waitTimeout); err != nil {
+				return fmt.Errorf("reboot after wazuh-agent.msi on %q: %w", target.NodeID, err)
+			}
+		}
+		return nil
+	}
+
+	for _, pkg := range []string{"wazuh-agent.deb", "wazuh-agent.rpm"} {
+		url, err := srv.ArtifactURL(pkg)
+		if err != nil {
+			continue
+		}
+		installLine := "sudo dpkg -i /tmp/wazuh-agent.pkg"
+		if strings.HasSuffix(pkg, ".rpm") {
+			installLine = "sudo rpm -Uvh /tmp/wazuh-agent.pkg"
+		}
+		cmd := fmt.Sprintf(
+			"sudo curl -fsSL -H %s %s -o /tmp/wazuh-agent.pkg && sudo WAZUH_MANAGER=%s WAZUH_AGENT_NAME=%s %s && sudo systemctl enable --now wazuh-agent",
+			shQuote("Authorization: Bearer "+srv.Token()), shQuote(url), shQuote(wazuhIP), shQuote(target.NodeID), strings.TrimPrefix(installLine, "sudo "),
+		)
+		res, execErr := prov.Exec(ctx, target, cmd)
+		if execErr != nil || res.ExitCode != 0 {
+			return fmt.Errorf("linux %s install failed (exit=%d stderr=%q): %v", pkg, res.ExitCode, res.Stderr, execErr)
+		}
+		return nil
+	}
+
+	warnLog("wazuh-agent.deb/.rpm not staged in artifact cache; skipping wazuh-agent install on %q", target.NodeID)
+	return nil
+}
+
+func provisionSysmon(
+	ctx context.Context,
+	prov ports.ProvisionerPort,
+	target ports.Target,
+	srv *staging.EphemeralServer,
+	warnLog func(format string, args ...any),
+) error {
+	url, err := srv.ArtifactURL("Sysmon64.exe")
+	if err != nil {
+		warnLog("Sysmon64.exe not staged in artifact cache; skipping Sysmon install on %q", target.NodeID)
+		return nil
+	}
+	cfgSetup := ""
+	installFlag := "-accepteula -i"
+	if cfgURL, cfgErr := srv.ArtifactURL("sysmonconfig.xml"); cfgErr == nil {
+		cfgSetup = fmt.Sprintf(
+			"Invoke-WebRequest -UseBasicParsing -Uri '%s' -Headers @{Authorization='Bearer %s'} -OutFile 'C:\\ProgramData\\meteor\\sysmonconfig.xml'; ",
+			psSingleQuote(cfgURL), psSingleQuote(srv.Token()),
+		)
+		installFlag = "-accepteula -i C:\\ProgramData\\meteor\\sysmonconfig.xml"
+	}
+	cmd := fmt.Sprintf(
+		"powershell -NoProfile -Command \"New-Item -ItemType Directory -Force -Path 'C:\\ProgramData\\meteor' | Out-Null; Invoke-WebRequest -UseBasicParsing -Uri '%s' -Headers @{Authorization='Bearer %s'} -OutFile 'C:\\ProgramData\\meteor\\Sysmon64.exe'; %s& 'C:\\ProgramData\\meteor\\Sysmon64.exe' %s; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\"",
+		psSingleQuote(url), psSingleQuote(srv.Token()), cfgSetup, installFlag,
+	)
+	res, execErr := prov.Exec(ctx, target, cmd)
+	if execErr != nil || res.ExitCode != 0 {
+		return fmt.Errorf("windows sysmon install failed (exit=%d stderr=%q): %v", res.ExitCode, res.Stderr, execErr)
+	}
+	return nil
+}
+
+func buildWazuhWebhookIntegrationScript(webhookURL, bearerToken string) string {
+	return fmt.Sprintf(`#!/usr/bin/env python3
+import json
+import ssl
+import sys
+import urllib.request
+
+WEBHOOK_URL = %q
+BEARER_TOKEN = %q
+CA_CERT = "/etc/meteor/certs/ca.crt"
+
+def main():
+    if len(sys.argv) < 2:
+        return
+    with open(sys.argv[1], "r", encoding="utf-8") as fh:
+        payload = fh.read().encode("utf-8")
+    req = urllib.request.Request(
+        WEBHOOK_URL,
+        data=payload,
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {BEARER_TOKEN}",
+        },
+        method="POST",
+    )
+    ctx = None
+    if WEBHOOK_URL.startswith("https://"):
+        ctx = ssl.create_default_context(cafile=CA_CERT)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+    with urllib.request.urlopen(req, context=ctx, timeout=5) as resp:
+        _ = resp.read()
+
+if __name__ == "__main__":
+    main()
+`, filepath.ToSlash(webhookURL), bearerToken)
+}
+
+func psSingleQuote(s string) string {
+	return strings.ReplaceAll(s, "'", "''")
+}
+
+func shQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}

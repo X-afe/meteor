@@ -152,7 +152,7 @@ func extractCommandLine(a wazuhAlert) string {
 	if len(a.Data.Audit.Execve) > 0 {
 		return strings.TrimSpace(strings.Join(a.Data.Audit.Execve, " "))
 	}
-	return strings.TrimSpace(a.FullLog)
+	return ""
 }
 
 func computeCommandHash(command string) string {

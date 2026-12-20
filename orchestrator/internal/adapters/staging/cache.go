@@ -17,13 +17,31 @@ import (
 )
 
 var forbiddenSecretExtensions = map[string]struct{}{
-	".key": {},
-	".pem": {},
-	".p12": {},
-	".pfx": {},
-	".crt": {},
-	".cer": {},
-	".env": {},
+	".key":      {},
+	".pem":      {},
+	".p12":      {},
+	".pfx":      {},
+	".crt":      {},
+	".cer":      {},
+	".env":      {},
+	".ppk":      {},
+	".kdbx":     {},
+	".ovpn":     {},
+	".jks":      {},
+	".keystore": {},
+	".asc":      {},
+	".gpg":      {},
+}
+
+var forbiddenSecretNames = map[string]struct{}{
+	"id_rsa":          {},
+	"id_ed25519":      {},
+	"id_ecdsa":        {},
+	"id_dsa":          {},
+	"authorized_keys": {},
+	"known_hosts":     {},
+	"shadow":          {},
+	"credentials":     {},
 }
 
 // Artifact represents a SHA-256 verified non-secret installer cached for ephemeral staging.
@@ -196,6 +214,13 @@ func validateArtifactName(name string) error {
 	}
 	if strings.ContainsAny(trimmed, "/\\") || strings.Contains(trimmed, "..") {
 		return fmt.Errorf("staging: artifact name %q must not contain path separators or traversal", name)
+	}
+	lowerName := strings.ToLower(trimmed)
+	if lowerName == ".env" || strings.HasPrefix(lowerName, ".env.") {
+		return fmt.Errorf("staging: refusing secret-bearing dotenv file %q (secrets must travel via SSH/WinRM)", name)
+	}
+	if _, forbidden := forbiddenSecretNames[lowerName]; forbidden {
+		return fmt.Errorf("staging: refusing secret-bearing filename %q (secrets must travel via SSH/WinRM)", name)
 	}
 	ext := strings.ToLower(filepath.Ext(trimmed))
 	if _, forbidden := forbiddenSecretExtensions[ext]; forbidden {

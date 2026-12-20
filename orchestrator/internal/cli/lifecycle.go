@@ -4,24 +4,38 @@ package cli
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/pem"
 	"fmt"
+	"net"
+	"net/netip"
+	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
+	"golang.org/x/crypto/ssh"
 
 	"github.com/X-afe/meteor/orchestrator/internal/adapters/hypervisor"
 	"github.com/X-afe/meteor/orchestrator/internal/adapters/images"
+	"github.com/X-afe/meteor/orchestrator/internal/adapters/pki"
+	"github.com/X-afe/meteor/orchestrator/internal/adapters/provisioner"
+	"github.com/X-afe/meteor/orchestrator/internal/adapters/staging"
 	"github.com/X-afe/meteor/orchestrator/internal/adapters/state"
 	"github.com/X-afe/meteor/orchestrator/internal/core/config"
 	"github.com/X-afe/meteor/orchestrator/internal/core/domain"
 	"github.com/X-afe/meteor/orchestrator/internal/core/engine"
+	"github.com/X-afe/meteor/orchestrator/internal/core/ports"
 )
 
 type imageAssetPreparer struct {
-	store     *images.Store
-	sshPubKey string
+	store         *images.Store
+	sshPubKey     string
+	adminPassword string
 }
 
 func (p *imageAssetPreparer) PrepareNodeAssets(
@@ -41,20 +55,33 @@ func (p *imageAssetPreparer) PrepareNodeAssets(
 	}
 
 	seedPath := filepath.Join(p.store.SeedISOsDir(rangeID), node.ID+".iso")
-	if strings.EqualFold(golden.OS, "windows") || strings.Contains(strings.ToLower(node.Image), "win") {
-		if err := images.BuildWindowsUnattendISO(seedPath, node, networks, ""); err != nil {
+	var isWin bool
+	if strings.TrimSpace(golden.OS) != "" {
+		isWin = strings.EqualFold(strings.TrimSpace(golden.OS), "windows")
+	} else {
+		isWin = strings.Contains(strings.ToLower(node.Image), "win")
+	}
+	if isWin {
+		if err := images.BuildWindowsUnattendISOForRange(seedPath, rangeID, node, networks, p.adminPassword); err != nil {
 			return engine.NodeAssets{}, err
 		}
 	} else {
-		if err := images.BuildLinuxCloudInitISO(seedPath, node, networks, p.sshPubKey); err != nil {
+		if err := images.BuildLinuxCloudInitISOForRange(seedPath, rangeID, node, networks, p.sshPubKey); err != nil {
 			return engine.NodeAssets{}, err
 		}
 	}
 
+	virtioPath := ""
+	if isWin {
+		virtioPath = p.store.ResolveVirtIOWinISO()
+	}
+
 	return engine.NodeAssets{
+		OS:            golden.OS,
 		OverlayQCOW2:  overlayPath,
 		SeedISOPath:   seedPath,
-		VirtIOISOPath: p.store.ResolveVirtIOWinISO(),
+		VirtIOISOPath: virtioPath,
+		EnableTPM:     node.TPM,
 	}, nil
 }
 
@@ -62,20 +89,215 @@ func (p *imageAssetPreparer) CleanupRangeAssets(rangeID string) error {
 	return p.store.RemoveRangeArtifacts(rangeID)
 }
 
-func openRangeEngine(v *viper.Viper) (*engine.RangeEngine, func(), error) {
+type applyProvisioner struct {
+	store           ports.StatePort
+	homeDir         string
+	sshPrivPEM      []byte
+	sshPubKey       string
+	adminPassword   string
+	skipProvision   bool
+	webhookTLS      bool
+	timeout         time.Duration
+	verboseLog      func(format string, args ...any)
+	warnLog         func(format string, args ...any)
+	provisionRouter ports.ProvisionerPort
+	onStagingReady  func(ctx context.Context, stagingPort int) func()
+}
+
+func (p *applyProvisioner) ProvisionRange(ctx context.Context, rs ports.RangeState) error {
+	rangePKI, err := pki.NewRangePKI(rs.RangeID, 24*time.Hour)
+	if err != nil {
+		return err
+	}
+	caCertPEM, caKeyPEM, err := rangePKI.ExportCA()
+	if err != nil {
+		return err
+	}
+	tokBytes := make([]byte, 24)
+	if _, err := rand.Read(tokBytes); err != nil {
+		return fmt.Errorf("generate webhook token: %w", err)
+	}
+
+	secrets := domain.RangeSecrets{
+		RangeID:              rs.RangeID,
+		CACertPEM:            caCertPEM,
+		CAKeyPEM:             caKeyPEM,
+		WebhookToken:         hex.EncodeToString(tokBytes),
+		SSHPrivateKeyPEM:     p.sshPrivPEM,
+		SSHPublicKey:         p.sshPubKey,
+		WindowsAdminPassword: p.adminPassword,
+	}
+	if err := p.store.SaveRangeSecrets(ctx, secrets); err != nil {
+		return err
+	}
+
+	if p.skipProvision {
+		p.verboseLog("skipping post-boot provisioning for range %q (--skip-provision)", rs.RangeID)
+		return nil
+	}
+
+	mgmtBridgeIP := managementBridgeIP(rs.Topology)
+	if mgmtBridgeIP == "" {
+		return fmt.Errorf("provision range %q: topology has no management network bridge IP", rs.RangeID)
+	}
+
+	cache := staging.NewArtifactCache(p.homeDir)
+	artifacts, _ := cache.List()
+	srv, err := staging.StartEphemeralServer(mgmtBridgeIP, artifacts)
+	if err != nil {
+		return fmt.Errorf("start ephemeral staging on %s: %w", mgmtBridgeIP, err)
+	}
+	defer func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = srv.Close(shutCtx)
+	}()
+
+	if p.onStagingReady != nil {
+		if _, portStr, splitErr := net.SplitHostPort(srv.Addr()); splitErr == nil {
+			var stagingPort int
+			if _, scanErr := fmt.Sscanf(portStr, "%d", &stagingPort); scanErr == nil && stagingPort > 0 {
+				if restore := p.onStagingReady(ctx, stagingPort); restore != nil {
+					defer restore()
+				}
+			}
+		}
+	}
+
+	router := p.provisionRouter
+	if router == nil {
+		winAd := provisioner.NewWinRMAdapter()
+		winAd.SetHTTPS(true, true)
+		router = provisioner.NewRouter(provisioner.NewSSHAdapter(), winAd)
+	}
+
+	waitTimeout := p.timeout
+	if waitTimeout <= 0 {
+		waitTimeout = 3 * time.Minute
+	}
+
+	imgStore := images.NewStore(p.homeDir)
+	for _, node := range orderNodesForProvisioning(rs.Topology.Nodes) {
+		ip := nodeManagementIP(node, rs.Topology)
+		if ip == "" {
+			continue
+		}
+		isWin := isWindowsNodeWithStore(imgStore, node)
+		target := ports.Target{
+			NodeID: node.ID,
+			Host:   ip,
+			OS:     "linux",
+			Auth: ports.AuthConfig{
+				Kind:       ports.AuthSSHKey,
+				Username:   "meteor",
+				PrivateKey: p.sshPrivPEM,
+			},
+		}
+		remoteCertDir := "/etc/meteor/certs"
+		if isWin {
+			target.OS = "windows"
+			target.Port = 5986
+			target.Auth = ports.AuthConfig{
+				Kind:     ports.AuthNTLM,
+				Username: "Administrator",
+				Password: p.adminPassword,
+			}
+			remoteCertDir = `C:\ProgramData\meteor\certs`
+		}
+
+		p.verboseLog("waiting for %s readiness on %s (%s)", target.OS, node.ID, ip)
+		if err := router.WaitReady(ctx, target, waitTimeout); err != nil {
+			return fmt.Errorf("provision node %q: %w", node.ID, err)
+		}
+
+		if !isWin {
+			prepCmd := "sudo install -d -m 0755 /etc/meteor && sudo install -d -o \"$(id -u)\" -g \"$(id -g)\" -m 0750 /etc/meteor/certs"
+			if res, prepErr := router.Exec(ctx, target, prepCmd); prepErr != nil || res.ExitCode != 0 {
+				return fmt.Errorf("prepare cert directory on %q (exit=%d stderr=%q): %v", node.ID, res.ExitCode, res.Stderr, prepErr)
+			}
+		}
+
+		nodeIPs := collectNodeIPs(node)
+		nodeCert, err := rangePKI.IssueNodeCert(node.ID, nodeIPs)
+		if err != nil {
+			return fmt.Errorf("issue node cert for %q: %w", node.ID, err)
+		}
+		if err := pki.DeployNodeCerts(ctx, router, target, nodeCert, remoteCertDir); err != nil {
+			return err
+		}
+
+		if err := provisionNodeRoles(ctx, router, target, node, rs.Topology, srv, mgmtBridgeIP, secrets.WebhookToken, p.webhookTLS, waitTimeout, p.verboseLog, p.warnLog); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func stageAndLaunchAgent(
+	ctx context.Context,
+	prov ports.ProvisionerPort,
+	target ports.Target,
+	srv *staging.EphemeralServer,
+	mgmtBridgeIP string,
+	isWindows bool,
+) error {
+	if isWindows {
+		url, err := srv.ArtifactURL("meteor-bot-windows-amd64.exe")
+		if err != nil {
+			return fmt.Errorf("meteor-bot-windows-amd64.exe not found in staging cache: %w", err)
+		}
+		cmd := fmt.Sprintf(
+			"powershell -NoProfile -Command \"New-Item -ItemType Directory -Force -Path 'C:\\ProgramData\\meteor' | Out-Null; Invoke-WebRequest -UseBasicParsing -Uri '%s' -Headers @{Authorization='Bearer %s'} -OutFile 'C:\\ProgramData\\meteor\\meteor-bot.exe'; $p = Start-Process -FilePath 'C:\\ProgramData\\meteor\\meteor-bot.exe' -ArgumentList '--endpoint','https://%s:50051','--server-name','meteor-core','--ca-cert','C:\\ProgramData\\meteor\\certs\\ca.crt','--client-cert','C:\\ProgramData\\meteor\\certs\\node.crt','--client-key','C:\\ProgramData\\meteor\\certs\\node.key','--agent-id','%s' -RedirectStandardOutput 'C:\\ProgramData\\meteor\\meteor-bot.out.log' -RedirectStandardError 'C:\\ProgramData\\meteor\\meteor-bot.err.log' -WindowStyle Hidden -PassThru; Start-Sleep -Milliseconds 500; if (-not (Get-Process -Id $p.Id -ErrorAction SilentlyContinue)) { if (Test-Path 'C:\\ProgramData\\meteor\\meteor-bot.err.log') { Get-Content 'C:\\ProgramData\\meteor\\meteor-bot.err.log' -Tail 20 | Write-Error }; exit 1 }\"",
+			psSingleQuote(url), psSingleQuote(srv.Token()), psSingleQuote(mgmtBridgeIP), psSingleQuote(target.NodeID),
+		)
+		res, err := prov.Exec(ctx, target, cmd)
+		if err != nil || res.ExitCode != 0 {
+			return fmt.Errorf("windows stage/launch failed (exit=%d stderr=%q): %v", res.ExitCode, res.Stderr, err)
+		}
+		return nil
+	}
+
+	url, err := srv.ArtifactURL("meteor-bot-linux-amd64")
+	if err != nil {
+		return fmt.Errorf("meteor-bot-linux-amd64 not found in staging cache: %w", err)
+	}
+	endpointURL := "https://" + mgmtBridgeIP + ":50051"
+	cmd := fmt.Sprintf(
+		"sudo mkdir -p /usr/local/bin /var/log/meteor && sudo chown \"$(id -u):$(id -g)\" /var/log/meteor && sudo chmod 0750 /var/log/meteor && "+
+			"if [ -f /etc/meteor/certs/node.key ]; then sudo chown \"$(id -u):$(id -g)\" /etc/meteor/certs/node.key && sudo chmod 0600 /etc/meteor/certs/node.key; fi && "+
+			"sudo curl -fsSL -H %s %s -o /usr/local/bin/meteor-bot && sudo chmod 0755 /usr/local/bin/meteor-bot && "+
+			"if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then "+
+			"UNIT=$(printf '[Unit]\\nDescription=METEOR Attack Agent\\nAfter=network-online.target\\n\\n[Service]\\nType=simple\\nUser=%%s\\nGroup=%%s\\nExecStart=/usr/local/bin/meteor-bot --endpoint \"%%s\" --server-name meteor-core --ca-cert /etc/meteor/certs/ca.crt --client-cert /etc/meteor/certs/node.crt --client-key /etc/meteor/certs/node.key --agent-id \"%%s\"\\nStandardOutput=append:/var/log/meteor/meteor-bot.log\\nStandardError=append:/var/log/meteor/meteor-bot.log\\nRestart=on-failure\\n\\n[Install]\\nWantedBy=multi-user.target\\n' \"$(id -un)\" \"$(id -gn)\" %s %s); "+
+			"printf '%%s' \"$UNIT\" | sudo tee /etc/systemd/system/meteor-bot.service >/dev/null && sudo systemctl daemon-reload && sudo systemctl enable --now meteor-bot.service && sleep 0.5 && (sudo systemctl is-active --quiet meteor-bot.service || { sudo tail -n 20 /var/log/meteor/meteor-bot.log >&2; exit 1; }); "+
+			"else nohup /usr/local/bin/meteor-bot --endpoint %s --server-name meteor-core --ca-cert /etc/meteor/certs/ca.crt --client-cert /etc/meteor/certs/node.crt --client-key /etc/meteor/certs/node.key --agent-id %s >/var/log/meteor/meteor-bot.log 2>&1 </dev/null & pid=$!; sleep 0.5; kill -0 \"$pid\"; fi",
+		shQuote("Authorization: Bearer "+srv.Token()),
+		shQuote(url),
+		shQuote(endpointURL),
+		shQuote(target.NodeID),
+		shQuote(endpointURL),
+		shQuote(target.NodeID),
+	)
+	res, err := prov.Exec(ctx, target, cmd)
+	if err != nil || res.ExitCode != 0 {
+		return fmt.Errorf("linux stage/launch failed (exit=%d stderr=%q): %v", res.ExitCode, res.Stderr, err)
+	}
+	return nil
+}
+
+func openRangeEngine(v *viper.Viper) (*engine.RangeEngine, *state.SQLiteStore, func(), error) {
 	homeDir := expandHome(v.GetString("home-dir"))
 	stateDB := expandHome(v.GetString("state-db"))
 	sock := strings.TrimSpace(v.GetString("libvirt-socket"))
 
 	store, err := state.OpenSQLite(stateDB)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 
 	hv, err := hypervisor.ConnectLibvirt(sock)
 	if err != nil {
 		_ = store.Close()
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 
 	imgStore := images.NewStore(homeDir)
@@ -86,27 +308,117 @@ func openRangeEngine(v *viper.Viper) (*engine.RangeEngine, func(), error) {
 		_ = hv.Close()
 		_ = store.Close()
 	}
-	return eng, cleanup, nil
+	return eng, store, cleanup, nil
 }
 
 func newApplyCmd(v *viper.Viper) *cobra.Command {
 	var topologyPath string
+	var fileAlias string
+	var sshPubKey string
+	var sshPrivKeyPath string
+	var adminPassword string
+	var skipProvision bool
+	var webhookTLS bool
+	var provisionTimeout time.Duration
 
 	cmd := &cobra.Command{
 		Use:   "apply",
-		Short: "Deploy isolated lab topology, networks, overlays, and VMs",
+		Short: "Deploy isolated lab topology, networks, overlays, VMs, PKI, and provisioning",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			topo, err := config.LoadTopology(topologyPath)
+			path := strings.TrimSpace(topologyPath)
+			if path == "" {
+				path = strings.TrimSpace(fileAlias)
+			}
+			if path == "" {
+				return fmt.Errorf("--topology (-t) is required")
+			}
+
+			topo, err := config.LoadTopology(path)
 			if err != nil {
 				return err
 			}
 
-			eng, cleanup, err := openRangeEngine(v)
+			sshPrivPEM, resolvedPubKey, err := resolveSSHKeypair(sshPubKey, sshPrivKeyPath, skipProvision)
 			if err != nil {
 				return err
 			}
-			defer cleanup()
+
+			resolvedPass := strings.TrimSpace(adminPassword)
+			if resolvedPass == "" {
+				resolvedPass, err = images.GenerateRandomPassword()
+				if err != nil {
+					return err
+				}
+			}
+
+			homeDir := expandHome(v.GetString("home-dir"))
+			stateDB := expandHome(v.GetString("state-db"))
+			sock := strings.TrimSpace(v.GetString("libvirt-socket"))
+
+			store, err := state.OpenSQLite(stateDB)
+			if err != nil {
+				return err
+			}
+			defer func() { _ = store.Close() }()
+
+			hv, err := hypervisor.ConnectLibvirt(sock)
+			if err != nil {
+				return err
+			}
+			defer func() { _ = hv.Close() }()
+
+			imgStore := images.NewStore(homeDir)
+			hv.SetVirtIOISOPath(imgStore.ResolveVirtIOWinISO())
+			baseAllowPorts := baseHostAllowPorts(topo)
+			hv.SetHostAllowPorts(baseAllowPorts)
+
+			eng := engine.NewRangeEngine(hv, store, &imageAssetPreparer{
+				store:         imgStore,
+				sshPubKey:     resolvedPubKey,
+				adminPassword: resolvedPass,
+			})
+			if report, recErr := eng.Reconcile(cmd.Context()); recErr != nil {
+				logWarn(cmd, "startup reconcile failed: %v", recErr)
+			} else if len(report.OrphanDomains) > 0 || len(report.OrphanNetworks) > 0 || len(report.MissingDomains) > 0 || len(report.MissingNetworks) > 0 {
+				logWarn(cmd, "startup reconcile: missing_vms=%d missing_nets=%d orphan_vms=%d orphan_nets=%d",
+					len(report.MissingDomains), len(report.MissingNetworks), len(report.OrphanDomains), len(report.OrphanNetworks))
+			}
+			eng.SetProvisioner(&applyProvisioner{
+				store:         store,
+				homeDir:       homeDir,
+				sshPrivPEM:    sshPrivPEM,
+				sshPubKey:     resolvedPubKey,
+				adminPassword: resolvedPass,
+				skipProvision: skipProvision,
+				webhookTLS:    webhookTLS,
+				timeout:       provisionTimeout,
+				verboseLog: func(format string, args ...any) {
+					logVerbose(cmd, v, format, args...)
+				},
+				warnLog: func(format string, args ...any) {
+					logWarn(cmd, format, args...)
+				},
+				onStagingReady: func(ctx context.Context, stagingPort int) func() {
+					withStaging := append(append([]int(nil), baseAllowPorts...), stagingPort)
+					for _, n := range topo.Networks {
+						if n.Management {
+							if err := hv.UpdateManagementNWFilter(ctx, sanitizeRangeIDForCLI(topo.Metadata.Name), n, withStaging); err != nil {
+								logVerbose(cmd, v, "warning: failed to open staging port %d in nwfilter for %q: %v", stagingPort, n.Name, err)
+							}
+						}
+					}
+					return func() {
+						restoreCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+						defer cancel()
+						for _, n := range topo.Networks {
+							if n.Management {
+								_ = hv.UpdateManagementNWFilter(restoreCtx, sanitizeRangeIDForCLI(topo.Metadata.Name), n, baseAllowPorts)
+							}
+						}
+					}
+				},
+			})
 
 			rs, err := eng.Apply(cmd.Context(), topo)
 			if err != nil {
@@ -124,8 +436,15 @@ func newApplyCmd(v *viper.Viper) *cobra.Command {
 		},
 	}
 
-	cmd.Flags().StringVarP(&topologyPath, "topology", "f", "", "Path to topology.yaml")
-	_ = cmd.MarkFlagRequired("topology")
+	cmd.Flags().StringVarP(&topologyPath, "topology", "t", "", "Path to topology.yaml")
+	cmd.Flags().StringVarP(&fileAlias, "file", "f", "", "Deprecated alias for --topology")
+	_ = cmd.Flags().MarkHidden("file")
+	cmd.Flags().StringVar(&sshPubKey, "ssh-pubkey", "", "SSH public key for Linux cloud-init (auto-generated if omitted)")
+	cmd.Flags().StringVar(&sshPrivKeyPath, "ssh-privkey", "", "Path to SSH private key matching --ssh-pubkey for Linux provisioning")
+	cmd.Flags().StringVar(&adminPassword, "admin-password", "", "Windows Administrator password for autounattend/WinRM (random if omitted)")
+	cmd.Flags().BoolVar(&skipProvision, "skip-provision", false, "Skip waiting for SSH/WinRM provisioning after starting VMs")
+	cmd.Flags().BoolVar(&webhookTLS, "webhook-tls", false, "Configure SIEM webhook integration URLs to use HTTPS/TLS 1.3 regardless of port")
+	cmd.Flags().DurationVar(&provisionTimeout, "provision-timeout", 3*time.Minute, "Maximum time to wait for each VM SSH/WinRM endpoint")
 
 	return cmd
 }
@@ -138,7 +457,7 @@ func newStopCmd(v *viper.Viper) *cobra.Command {
 		Short: "Pause/shut down running range VMs cleanly",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			eng, cleanup, err := openRangeEngine(v)
+			eng, _, cleanup, err := openRangeEngine(v)
 			if err != nil {
 				return err
 			}
@@ -174,7 +493,7 @@ func newDestroyCmd(v *viper.Viper) *cobra.Command {
 		Short: "Tear down range VMs, overlays, networks, and persisted state",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			eng, cleanup, err := openRangeEngine(v)
+			eng, _, cleanup, err := openRangeEngine(v)
 			if err != nil {
 				return err
 			}
@@ -193,4 +512,140 @@ func newDestroyCmd(v *viper.Viper) *cobra.Command {
 	_ = cmd.MarkFlagRequired("range")
 
 	return cmd
+}
+
+func resolveSSHKeypair(sshPubKey, sshPrivKeyPath string, skipProvision bool) ([]byte, string, error) {
+	pub := strings.TrimSpace(sshPubKey)
+	privPath := strings.TrimSpace(sshPrivKeyPath)
+	if privPath != "" {
+		privPEM, err := os.ReadFile(expandHome(privPath))
+		if err != nil {
+			return nil, "", fmt.Errorf("read --ssh-privkey %q: %w", privPath, err)
+		}
+		signer, err := ssh.ParsePrivateKey(privPEM)
+		if err != nil {
+			return nil, "", fmt.Errorf("parse --ssh-privkey %q: %w", privPath, err)
+		}
+		if pub == "" {
+			pub = strings.TrimSpace(string(ssh.MarshalAuthorizedKey(signer.PublicKey())))
+		}
+		return privPEM, pub, nil
+	}
+	if pub != "" {
+		if !skipProvision {
+			return nil, "", fmt.Errorf("--ssh-pubkey requires --ssh-privkey for SSH provisioning (or pass --skip-provision)")
+		}
+		return nil, pub, nil
+	}
+	return generateEphemeralSSHKeypair()
+}
+
+func generateEphemeralSSHKeypair() ([]byte, string, error) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return nil, "", fmt.Errorf("generate ephemeral ssh keypair: %w", err)
+	}
+	block, err := ssh.MarshalPrivateKey(priv, "")
+	if err != nil {
+		return nil, "", fmt.Errorf("marshal ephemeral ssh private key: %w", err)
+	}
+	sshPub, err := ssh.NewPublicKey(pub)
+	if err != nil {
+		return nil, "", fmt.Errorf("encode ephemeral ssh public key: %w", err)
+	}
+	pubLine := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(sshPub)))
+	return pem.EncodeToMemory(block), pubLine, nil
+}
+
+func managementBridgeIP(topo domain.Topology) string {
+	for _, n := range topo.Networks {
+		if !n.Management {
+			continue
+		}
+		prefix, err := netip.ParsePrefix(n.CIDR)
+		if err != nil {
+			continue
+		}
+		gw := prefix.Masked().Addr().Next()
+		if prefix.Contains(gw) {
+			return gw.String()
+		}
+	}
+	return ""
+}
+
+func nodeManagementIP(node domain.Node, topo domain.Topology) string {
+	mgmtName := ""
+	for _, n := range topo.Networks {
+		if n.Management {
+			mgmtName = n.Name
+			break
+		}
+	}
+	for _, iface := range node.Interfaces {
+		if iface.Network == mgmtName && iface.IP != "" {
+			return iface.IP
+		}
+	}
+	if len(node.Interfaces) > 0 {
+		return node.Interfaces[0].IP
+	}
+	return ""
+}
+
+func collectNodeIPs(node domain.Node) []net.IP {
+	ips := make([]net.IP, 0, len(node.Interfaces))
+	for _, iface := range node.Interfaces {
+		if parsed := net.ParseIP(iface.IP); parsed != nil {
+			ips = append(ips, parsed)
+		}
+	}
+	return ips
+}
+
+func isWindowsNodeWithStore(store *images.Store, node domain.Node) bool {
+	if store != nil {
+		if golden, err := store.Resolve(node.Image); err == nil && strings.TrimSpace(golden.OS) != "" {
+			return strings.EqualFold(strings.TrimSpace(golden.OS), "windows")
+		}
+	}
+	return isWindowsNode(node)
+}
+
+func isWindowsNode(node domain.Node) bool {
+	return strings.Contains(strings.ToLower(node.Image), "win")
+}
+
+func baseHostAllowPorts(topo domain.Topology) []int {
+	whPort := topo.Telemetry.WebhookPort
+	if whPort <= 0 {
+		whPort = 8443
+	}
+	return []int{50051, whPort}
+}
+
+func sanitizeRangeIDForCLI(name string) string {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	var b strings.Builder
+	lastDash := false
+	for _, r := range lower {
+		isAlnum := (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9')
+		if isAlnum {
+			b.WriteRune(r)
+			lastDash = false
+		} else if !lastDash && b.Len() > 0 {
+			b.WriteByte('-')
+			lastDash = true
+		}
+	}
+	return strings.TrimRight(b.String(), "-")
+}
+
+func nodeHasRole(node domain.Node, role string) bool {
+	for _, r := range node.Roles {
+		if strings.EqualFold(r, role) {
+			return true
+		}
+	}
+	return false
 }

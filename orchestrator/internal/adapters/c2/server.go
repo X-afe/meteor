@@ -17,17 +17,58 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 
 	"github.com/X-afe/meteor/orchestrator/internal/core/ports"
 	"github.com/X-afe/meteor/orchestrator/pkg/c2v1"
 )
 
+var _ ports.AgentC2Port = (*Server)(nil)
+
 const outboundQueueCap = 64
+
+type streamSender struct {
+	ch     chan *c2v1.CoreCommand
+	closed chan struct{}
+	once   sync.Once
+}
+
+func newStreamSender() *streamSender {
+	return &streamSender{
+		ch:     make(chan *c2v1.CoreCommand, outboundQueueCap),
+		closed: make(chan struct{}),
+	}
+}
+
+func (ss *streamSender) close() {
+	if ss == nil {
+		return
+	}
+	ss.once.Do(func() {
+		close(ss.closed)
+	})
+}
+
+func (ss *streamSender) send(ctx context.Context, cmd *c2v1.CoreCommand) error {
+	select {
+	case <-ss.closed:
+		return fmt.Errorf("c2: agent stream closed")
+	default:
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-ss.closed:
+		return fmt.Errorf("c2: agent stream closed")
+	case ss.ch <- cmd:
+		return nil
+	}
+}
 
 type agentSession struct {
 	info   ports.AgentInfo
-	sendCh chan *c2v1.CoreCommand
+	sender *streamSender
 }
 
 // Server implements c2v1.AgentServiceServer over TLS 1.3 mTLS and satisfies ports.AgentC2Port.
@@ -53,10 +94,16 @@ func NewServer() *Server {
 	}
 }
 
-// Start binds listenAddr with strict mTLS credentials and serves AgentService in the background.
+// Start binds listenAddr with strict TLS 1.3 mTLS credentials and serves AgentService in the background.
 func (s *Server) Start(listenAddr string, tlsCfg *tls.Config) (string, error) {
 	if tlsCfg == nil {
 		return "", fmt.Errorf("c2: tlsCfg must not be nil")
+	}
+	if tlsCfg.MinVersion < tls.VersionTLS13 {
+		return "", fmt.Errorf("c2: tlsCfg.MinVersion must enforce TLS 1.3 (0x%x)", tls.VersionTLS13)
+	}
+	if tlsCfg.ClientAuth != tls.RequireAndVerifyClientCert {
+		return "", fmt.Errorf("c2: tlsCfg.ClientAuth must require and verify client certificates")
 	}
 
 	lis, err := net.Listen("tcp", listenAddr)
@@ -84,20 +131,49 @@ func (s *Server) Stop() {
 	s.mu.Lock()
 	srv := s.grpcServer
 	s.grpcServer = nil
+	for _, sess := range s.agents {
+		if sess.sender != nil {
+			sess.sender.close()
+			sess.sender = nil
+		}
+		sess.info.Connected = false
+	}
 	s.mu.Unlock()
 
 	if srv != nil {
-		srv.GracefulStop()
+		done := make(chan struct{})
+		go func() {
+			srv.GracefulStop()
+			close(done)
+		}()
+		timer := time.NewTimer(3 * time.Second)
+		defer timer.Stop()
+		select {
+		case <-done:
+		case <-timer.C:
+			srv.Stop()
+		}
 	}
 }
 
 // Register records a meteor-bot agent's host metadata prior to opening ControlStream.
-func (s *Server) Register(_ context.Context, req *c2v1.RegisterRequest) (*c2v1.RegisterResponse, error) {
+func (s *Server) Register(ctx context.Context, req *c2v1.RegisterRequest) (*c2v1.RegisterResponse, error) {
 	agentID := strings.TrimSpace(req.GetAgentId())
 	if agentID == "" {
 		return &c2v1.RegisterResponse{
 			Accepted: false,
 			Reason:   "agent_id must not be empty",
+		}, nil
+	}
+	if err := verifyPeerAgentID(ctx, agentID); err != nil {
+		return nil, err
+	}
+
+	protoVer := strings.TrimSpace(req.GetProtoVersion())
+	if !isSupportedProtoVersion(protoVer) {
+		return &c2v1.RegisterResponse{
+			Accepted: false,
+			Reason:   fmt.Sprintf("unsupported proto_version %q (expected v1 or meteor.c2.v1)", protoVer),
 		}, nil
 	}
 
@@ -108,7 +184,7 @@ func (s *Server) Register(_ context.Context, req *c2v1.RegisterRequest) (*c2v1.R
 		Arch:           req.GetArch(),
 		IPAddresses:    append([]string(nil), req.GetIpAddresses()...),
 		PrivilegeLevel: req.GetPrivilegeLevel(),
-		ProtoVersion:   req.GetProtoVersion(),
+		ProtoVersion:   protoVer,
 		Connected:      false,
 	}
 
@@ -116,8 +192,7 @@ func (s *Server) Register(_ context.Context, req *c2v1.RegisterRequest) (*c2v1.R
 	sess, ok := s.agents[agentID]
 	if !ok {
 		sess = &agentSession{
-			info:   info,
-			sendCh: make(chan *c2v1.CoreCommand, outboundQueueCap),
+			info: info,
 		}
 		s.agents[agentID] = sess
 	} else {
@@ -150,12 +225,18 @@ func (s *Server) ControlStream(stream grpc.BidiStreamingServer[c2v1.AgentEvent, 
 	if agentID == "" {
 		return status.Error(codes.InvalidArgument, "first AgentEvent must carry agent_id")
 	}
+	if err := verifyPeerAgentID(ctx, agentID); err != nil {
+		return err
+	}
 
-	sendCh, info := s.attachStream(agentID)
-	defer s.detachStream(agentID, sendCh)
+	sender, info, err := s.attachStream(agentID)
+	if err != nil {
+		return err
+	}
+	defer s.detachStream(agentID, sender)
 
 	s.notifyWaiters(agentID, info)
-	s.publishEvent(protoEventToPort(first))
+	s.publishEvent(protoEventToPort(first, agentID))
 
 	sendErrCh := make(chan error, 1)
 	go func() {
@@ -164,11 +245,10 @@ func (s *Server) ControlStream(stream grpc.BidiStreamingServer[c2v1.AgentEvent, 
 			case <-ctx.Done():
 				sendErrCh <- ctx.Err()
 				return
-			case cmd, ok := <-sendCh:
-				if !ok {
-					sendErrCh <- nil
-					return
-				}
+			case <-sender.closed:
+				sendErrCh <- nil
+				return
+			case cmd := <-sender.ch:
 				if err := stream.Send(cmd); err != nil {
 					sendErrCh <- err
 					return
@@ -189,7 +269,11 @@ func (s *Server) ControlStream(stream grpc.BidiStreamingServer[c2v1.AgentEvent, 
 				recvErrCh <- err
 				return
 			}
-			s.publishEvent(protoEventToPort(evt))
+			if evtID := strings.TrimSpace(evt.GetAgentId()); evtID != "" && evtID != agentID {
+				recvErrCh <- status.Errorf(codes.PermissionDenied, "agent_id %q does not match authenticated stream identity %q", evtID, agentID)
+				return
+			}
+			s.publishEvent(protoEventToPort(evt, agentID))
 		}
 	}()
 
@@ -201,39 +285,30 @@ func (s *Server) ControlStream(stream grpc.BidiStreamingServer[c2v1.AgentEvent, 
 	}
 }
 
-func (s *Server) attachStream(agentID string) (chan *c2v1.CoreCommand, ports.AgentInfo) {
+func (s *Server) attachStream(agentID string) (*streamSender, ports.AgentInfo, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	sendCh := make(chan *c2v1.CoreCommand, outboundQueueCap)
 	sess, ok := s.agents[agentID]
-	if !ok {
-		sess = &agentSession{
-			info: ports.AgentInfo{
-				AgentID:   agentID,
-				Connected: true,
-			},
-			sendCh: sendCh,
-		}
-		s.agents[agentID] = sess
-	} else {
-		if sess.sendCh != nil {
-			close(sess.sendCh)
-		}
-		sess.sendCh = sendCh
-		sess.info.Connected = true
+	if !ok || !isSupportedProtoVersion(sess.info.ProtoVersion) {
+		return nil, ports.AgentInfo{}, status.Errorf(codes.FailedPrecondition, "agent %q must register with a supported proto_version before opening ControlStream", agentID)
 	}
-	return sendCh, sess.info
+
+	sender := newStreamSender()
+	sess.sender.close()
+	sess.sender = sender
+	sess.info.Connected = true
+	return sender, sess.info, nil
 }
 
-func (s *Server) detachStream(agentID string, sendCh chan *c2v1.CoreCommand) {
+func (s *Server) detachStream(agentID string, sender *streamSender) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	sess, ok := s.agents[agentID]
-	if ok && sess.sendCh == sendCh {
-		close(sess.sendCh)
-		sess.sendCh = nil
+	if ok && sess.sender == sender {
+		sess.sender.close()
+		sess.sender = nil
 		sess.info.Connected = false
 	}
 }
@@ -266,9 +341,31 @@ func (s *Server) WaitForAgent(ctx context.Context, agentID string) (ports.AgentI
 
 	select {
 	case <-ctx.Done():
+		s.removeWaiter(agentID, ch)
 		return ports.AgentInfo{}, fmt.Errorf("c2: waiting for agent %q: %w", agentID, ctx.Err())
 	case info := <-ch:
 		return info, nil
+	}
+}
+
+func (s *Server) removeWaiter(agentID string, target chan ports.AgentInfo) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	list := s.waiters[agentID]
+	if len(list) == 0 {
+		return
+	}
+	filtered := list[:0]
+	for _, ch := range list {
+		if ch != target {
+			filtered = append(filtered, ch)
+		}
+	}
+	if len(filtered) == 0 {
+		delete(s.waiters, agentID)
+	} else {
+		s.waiters[agentID] = filtered
 	}
 }
 
@@ -296,6 +393,7 @@ func (s *Server) DispatchTask(ctx context.Context, agentID string, task ports.Ta
 				Payload:          task.Payload,
 				TimeoutSec:       int32(task.TimeoutSec),
 				Priority:         int32(task.Priority),
+				ArtTest:          task.ArtTest,
 			},
 		},
 	}
@@ -316,24 +414,61 @@ func (s *Server) SendControl(ctx context.Context, agentID string, directive port
 	return s.sendCommand(ctx, agentID, cmd)
 }
 
+// Ping requests an immediate heartbeat from the connected agentID.
+func (s *Server) Ping(ctx context.Context, agentID string) error {
+	cmd := &c2v1.CoreCommand{
+		Kind: &c2v1.CoreCommand_Ping{
+			Ping: &c2v1.Ping{
+				TimestampUnixMs: time.Now().UTC().UnixMilli(),
+			},
+		},
+	}
+	return s.sendCommand(ctx, agentID, cmd)
+}
+
 func (s *Server) sendCommand(ctx context.Context, agentID string, cmd *c2v1.CoreCommand) error {
 	s.mu.RLock()
 	sess, ok := s.agents[agentID]
-	var sendCh chan *c2v1.CoreCommand
+	var sender *streamSender
 	if ok && sess.info.Connected {
-		sendCh = sess.sendCh
+		sender = sess.sender
 	}
 	s.mu.RUnlock()
 
-	if sendCh == nil {
+	if sender == nil {
 		return fmt.Errorf("c2: agent %q is not connected", agentID)
 	}
 
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case sendCh <- cmd:
+	return sender.send(ctx, cmd)
+}
+
+func verifyPeerAgentID(ctx context.Context, agentID string) error {
+	p, ok := peer.FromContext(ctx)
+	if !ok || p.AuthInfo == nil {
+		return status.Error(codes.Unauthenticated, "missing mTLS peer authentication info")
+	}
+	tlsInfo, ok := p.AuthInfo.(credentials.TLSInfo)
+	if !ok || len(tlsInfo.State.VerifiedChains) == 0 || len(tlsInfo.State.VerifiedChains[0]) == 0 {
+		return status.Error(codes.Unauthenticated, "missing verified mTLS client certificate")
+	}
+	leaf := tlsInfo.State.VerifiedChains[0][0]
+	if strings.EqualFold(strings.TrimSpace(leaf.Subject.CommonName), agentID) {
 		return nil
+	}
+	for _, dns := range leaf.DNSNames {
+		if strings.EqualFold(strings.TrimSpace(dns), agentID) {
+			return nil
+		}
+	}
+	return status.Errorf(codes.PermissionDenied, "client certificate identity %q does not match agent_id %q", leaf.Subject.CommonName, agentID)
+}
+
+func isSupportedProtoVersion(ver string) bool {
+	switch strings.ToLower(strings.TrimSpace(ver)) {
+	case "v1", "meteor.c2.v1":
+		return true
+	default:
+		return false
 	}
 }
 
@@ -381,6 +516,8 @@ func mapExecutorType(raw string) c2v1.ExecutorType {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "powershell", "pwsh":
 		return c2v1.ExecutorType_EXECUTOR_TYPE_POWERSHELL
+	case "command_prompt", "cmd":
+		return c2v1.ExecutorType_EXECUTOR_TYPE_COMMAND_PROMPT
 	case "bash", "sh":
 		return c2v1.ExecutorType_EXECUTOR_TYPE_BASH
 	case "python", "python3":
@@ -405,9 +542,13 @@ func mapControlAction(action ports.ControlActionType) c2v1.ControlActionType {
 	}
 }
 
-func protoEventToPort(evt *c2v1.AgentEvent) ports.AgentEvent {
+func protoEventToPort(evt *c2v1.AgentEvent, streamAgentID string) ports.AgentEvent {
+	resolvedID := strings.TrimSpace(evt.GetAgentId())
+	if resolvedID == "" {
+		resolvedID = streamAgentID
+	}
 	out := ports.AgentEvent{
-		AgentID: evt.GetAgentId(),
+		AgentID: resolvedID,
 	}
 	switch k := evt.GetKind().(type) {
 	case *c2v1.AgentEvent_Heartbeat:

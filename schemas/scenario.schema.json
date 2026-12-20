@@ -54,7 +54,7 @@
           "technique_id": { "type": "string", "pattern": "^T[0-9]{4}(\\.[0-9]{3})?$" },
           "art_test": { "type": "string" },
           "target_ref": { "type": "string", "minLength": 1 },
-          "executor": { "type": "string", "enum": ["powershell", "bash", "python"] },
+          "executor": { "type": "string", "enum": ["powershell", "command_prompt", "bash", "python"] },
           "command": { "type": "string", "minLength": 1 },
           "delay_sec": { "type": "integer", "minimum": 0 },
           "timeout_sec": { "type": "integer", "minimum": 1 },
@@ -79,6 +79,14 @@
             "type": "string",
             "enum": ["target_ip", "mitre_technique_id", "time_window", "command_hash"]
           }
+        },
+        "expected_rule_ids": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "expected_mitre_ids": {
+          "type": "array",
+          "items": { "type": "string", "pattern": "^T[0-9]{4}(\\.[0-9]{3})?$" }
         }
       }
     }

@@ -30,20 +30,46 @@ var _ ports.ProvisionerPort = (*SSHAdapter)(nil)
 type SSHAdapter struct {
 	mu              sync.RWMutex
 	authOverrides   map[string]ports.AuthConfig
+	hostKeys        map[string]string
 	pollInterval    time.Duration
 	rebootDropDelay time.Duration
 	hostKeyCallback ssh.HostKeyCallback
 }
 
-// NewSSHAdapter creates an SSHAdapter with sensible defaults for ephemeral cyber range VMs.
+// NewSSHAdapter creates an SSHAdapter using Trust-On-First-Use (TOFU) host key pinning.
 func NewSSHAdapter() *SSHAdapter {
-	return &SSHAdapter{
+	ad := &SSHAdapter{
 		authOverrides:   make(map[string]ports.AuthConfig),
+		hostKeys:        make(map[string]string),
 		pollInterval:    1 * time.Second,
 		rebootDropDelay: 2 * time.Second,
-		// Range VMs generate fresh host keys per deployment.
-		hostKeyCallback: ssh.InsecureIgnoreHostKey(),
 	}
+	ad.hostKeyCallback = ad.tofuHostKeyCallback
+	return ad
+}
+
+// SetHostKeyCallback overrides the SSH host key verification callback.
+func (a *SSHAdapter) SetHostKeyCallback(cb ssh.HostKeyCallback) {
+	a.mu.Lock()
+	a.hostKeyCallback = cb
+	a.mu.Unlock()
+}
+
+func (a *SSHAdapter) tofuHostKeyCallback(hostname string, _ net.Addr, key ssh.PublicKey) error {
+	fp := ssh.FingerprintSHA256(key)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.hostKeys == nil {
+		a.hostKeys = make(map[string]string)
+	}
+	if pinned, ok := a.hostKeys[hostname]; ok {
+		if pinned != fp {
+			return fmt.Errorf("provisioner: ssh host key mismatch for %q: got %s, pinned %s", hostname, fp, pinned)
+		}
+		return nil
+	}
+	a.hostKeys[hostname] = fp
+	return nil
 }
 
 // SwitchAuthContext updates the credentials used for subsequent operations on targetID.
@@ -194,23 +220,73 @@ func (a *SSHAdapter) Upload(ctx context.Context, target ports.Target, localPath 
 	return nil
 }
 
-// RebootAndWait triggers a reboot on the target and polls until SSH becomes ready again.
+// RebootAndWait triggers a reboot on the target, waits for transport drop (or boot_id change),
+// and polls until SSH becomes ready again.
 func (a *SSHAdapter) RebootAndWait(ctx context.Context, target ports.Target, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
+	prevBootID := ""
+	if res, err := a.Exec(ctx, target, "cat /proc/sys/kernel/random/boot_id 2>/dev/null || true"); err == nil && res.ExitCode == 0 {
+		prevBootID = strings.TrimSpace(res.Stdout)
+	}
+
 	// Ignore transport drops because sshd frequently terminates during reboot.
 	_, _ = a.Exec(ctx, target, "sudo reboot || reboot")
 
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-time.After(a.rebootDropDelay):
+	dropWait := a.rebootDropDelay
+	if dropWait <= 0 {
+		dropWait = 2 * time.Second
+	}
+	dropDeadline := time.Now().Add(dropWait)
+	for time.Now().Before(dropDeadline) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		client, err := a.dialSSH(ctx, target)
+		if err != nil {
+			// Transport dropped cleanly; proceed to WaitReady.
+			break
+		}
+		_ = client.Close()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(a.pollInterval):
+		}
 	}
 
 	remaining := time.Until(deadline)
 	if timeout > 0 && remaining <= 0 {
 		return fmt.Errorf("provisioner: reboot timeout expired for %q", target.NodeID)
 	}
-	return a.WaitReady(ctx, target, remaining)
+	if err := a.WaitReady(ctx, target, remaining); err != nil {
+		return err
+	}
+
+	// Verify Linux boot_id rotated when available (ignores mock/non-procfs outputs).
+	if len(prevBootID) == 36 {
+		for {
+			res, err := a.Exec(ctx, target, "cat /proc/sys/kernel/random/boot_id 2>/dev/null || true")
+			if err == nil {
+				newBootID := strings.TrimSpace(res.Stdout)
+				if newBootID != "" && newBootID != prevBootID {
+					return nil
+				}
+			}
+			remaining = time.Until(deadline)
+			if timeout > 0 && remaining <= 0 {
+				return fmt.Errorf("provisioner: ssh reboot verification timed out for %q (boot_id unchanged)", target.NodeID)
+			}
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(a.pollInterval):
+			}
+			if err := a.WaitReady(ctx, target, time.Until(deadline)); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func (a *SSHAdapter) dialSSH(ctx context.Context, target ports.Target) (*ssh.Client, error) {
@@ -234,10 +310,14 @@ func (a *SSHAdapter) dialSSH(ctx context.Context, target ports.Target) (*ssh.Cli
 		return nil, fmt.Errorf("provisioner: target %q auth: %w", target.NodeID, err)
 	}
 
+	a.mu.RLock()
+	cb := a.hostKeyCallback
+	a.mu.RUnlock()
+
 	cfg := &ssh.ClientConfig{
 		User:            auth.Username,
 		Auth:            methods,
-		HostKeyCallback: a.hostKeyCallback,
+		HostKeyCallback: cb,
 		Timeout:         5 * time.Second,
 	}
 

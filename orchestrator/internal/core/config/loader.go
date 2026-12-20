@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/netip"
 	"os"
+	"strings"
 	"sync"
 
 	"github.com/santhosh-tekuri/jsonschema/v6"
@@ -171,6 +172,9 @@ func validateTopologySemantics(topo domain.Topology) error {
 
 	seenNodes := make(map[string]struct{}, len(topo.Nodes))
 	for _, node := range topo.Nodes {
+		if strings.Contains(node.ID, "..") {
+			return fmt.Errorf("config: node id %q must not contain consecutive dots", node.ID)
+		}
 		if _, dup := seenNodes[node.ID]; dup {
 			return fmt.Errorf("config: duplicate node id %q", node.ID)
 		}

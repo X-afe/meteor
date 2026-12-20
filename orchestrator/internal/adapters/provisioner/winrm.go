@@ -29,21 +29,47 @@ const winrmUploadRawChunkBytes = 3072
 type WinRMAdapter struct {
 	mu                 sync.RWMutex
 	authOverrides      map[string]ports.AuthConfig
+	postRebootAuth     map[string]ports.AuthConfig
 	pollInterval       time.Duration
 	rebootDropDelay    time.Duration
 	useHTTPS           bool
 	insecureSkipVerify bool
+	caCert             []byte
 	krbConfigPath      string
+	useBasicInTest     bool
 }
 
 // NewWinRMAdapter creates a WinRMAdapter configured for local lab WinRM provisioning.
 func NewWinRMAdapter() *WinRMAdapter {
 	return &WinRMAdapter{
 		authOverrides:      make(map[string]ports.AuthConfig),
+		postRebootAuth:     make(map[string]ports.AuthConfig),
 		pollInterval:       2 * time.Second,
 		rebootDropDelay:    5 * time.Second,
 		insecureSkipVerify: true,
 	}
+}
+
+// SetHTTPS configures HTTPS transport and TLS certificate verification for WinRM.
+func (a *WinRMAdapter) SetHTTPS(useHTTPS, insecureSkipVerify bool) {
+	a.mu.Lock()
+	a.useHTTPS = useHTTPS
+	a.insecureSkipVerify = insecureSkipVerify
+	a.mu.Unlock()
+}
+
+// SetCACert configures a PEM-encoded CA certificate for WinRM HTTPS verification.
+func (a *WinRMAdapter) SetCACert(caPEM []byte) {
+	a.mu.Lock()
+	a.caCert = append([]byte(nil), caPEM...)
+	a.mu.Unlock()
+}
+
+// SetKrbConfigPath configures a custom krb5.conf path for Kerberos WinRM sessions.
+func (a *WinRMAdapter) SetKrbConfigPath(path string) {
+	a.mu.Lock()
+	a.krbConfigPath = strings.TrimSpace(path)
+	a.mu.Unlock()
 }
 
 // SwitchAuthContext updates credentials for targetID (for example Workgroup -> AD Domain).
@@ -52,9 +78,40 @@ func (a *WinRMAdapter) SwitchAuthContext(targetID string, auth ports.AuthConfig)
 		return fmt.Errorf("provisioner: targetID must not be empty")
 	}
 	a.mu.Lock()
+	if a.authOverrides == nil {
+		a.authOverrides = make(map[string]ports.AuthConfig)
+	}
 	a.authOverrides[targetID] = auth
 	a.mu.Unlock()
 	return nil
+}
+
+// SetPostRebootAuth stages credentials for targetID to be promoted automatically
+// before post-reboot readiness polling (for example Workgroup -> AD Domain after DC promotion).
+func (a *WinRMAdapter) SetPostRebootAuth(targetID string, auth ports.AuthConfig) error {
+	if strings.TrimSpace(targetID) == "" {
+		return fmt.Errorf("provisioner: targetID must not be empty")
+	}
+	a.mu.Lock()
+	if a.postRebootAuth == nil {
+		a.postRebootAuth = make(map[string]ports.AuthConfig)
+	}
+	a.postRebootAuth[targetID] = auth
+	a.mu.Unlock()
+	return nil
+}
+
+func (a *WinRMAdapter) takePostRebootAuth(targetID string) (ports.AuthConfig, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.postRebootAuth == nil {
+		return ports.AuthConfig{}, false
+	}
+	auth, ok := a.postRebootAuth[targetID]
+	if ok {
+		delete(a.postRebootAuth, targetID)
+	}
+	return auth, ok
 }
 
 func (a *WinRMAdapter) effectiveAuth(target ports.Target) ports.AuthConfig {
@@ -117,8 +174,8 @@ func (a *WinRMAdapter) Exec(ctx context.Context, target ports.Target, command st
 }
 
 // Upload transfers localPath to remotePath over WinRM using chunked PowerShell Base64
-// staging and verifies the resulting SHA-256 hash on the Windows target.
-func (a *WinRMAdapter) Upload(ctx context.Context, target ports.Target, localPath string, remotePath string, _ fs.FileMode) error {
+// staging, verifies the resulting SHA-256 hash, and restricts ACLs for sensitive modes (e.g. 0600).
+func (a *WinRMAdapter) Upload(ctx context.Context, target ports.Target, localPath string, remotePath string, mode fs.FileMode) error {
 	raw, err := os.ReadFile(localPath)
 	if err != nil {
 		return fmt.Errorf("provisioner: read local file %q: %w", localPath, err)
@@ -133,8 +190,10 @@ func (a *WinRMAdapter) Upload(ctx context.Context, target ports.Target, localPat
 		psEscape(remotePath),
 		psEscape(b64Stage),
 	)
-	if res, err := a.Exec(ctx, target, prepCmd); err != nil || res.ExitCode != 0 {
-		return fmt.Errorf("provisioner: prepare upload dir for %q (exit=%d stderr=%q): %w", remotePath, res.ExitCode, res.Stderr, err)
+	if res, err := a.Exec(ctx, target, prepCmd); err != nil {
+		return fmt.Errorf("provisioner: prepare upload dir for %q: %w", remotePath, err)
+	} else if res.ExitCode != 0 {
+		return fmt.Errorf("provisioner: prepare upload dir for %q (exit=%d stderr=%q)", remotePath, res.ExitCode, res.Stderr)
 	}
 
 	for off := 0; off < len(raw); off += winrmUploadRawChunkBytes {
@@ -148,43 +207,106 @@ func (a *WinRMAdapter) Upload(ctx context.Context, target ports.Target, localPat
 			psEscape(b64Stage),
 			chunkB64,
 		)
-		if res, err := a.Exec(ctx, target, appendCmd); err != nil || res.ExitCode != 0 {
-			return fmt.Errorf("provisioner: upload chunk to %q (exit=%d stderr=%q): %w", remotePath, res.ExitCode, res.Stderr, err)
+		if res, err := a.Exec(ctx, target, appendCmd); err != nil {
+			return fmt.Errorf("provisioner: upload chunk to %q: %w", remotePath, err)
+		} else if res.ExitCode != 0 {
+			return fmt.Errorf("provisioner: upload chunk to %q (exit=%d stderr=%q)", remotePath, res.ExitCode, res.Stderr)
 		}
 	}
 
+	aclCmd := ""
+	if mode != 0 && mode.Perm()&0o077 == 0 {
+		aclCmd = fmt.Sprintf("; $null = & icacls '%s' /inheritance:r /grant:r '*S-1-5-32-544:F' '*S-1-5-18:F'; if ($LASTEXITCODE -ne 0) { throw ('icacls failed with exit ' + $LASTEXITCODE) }", psEscape(remotePath))
+	}
+
 	finalizeCmd := fmt.Sprintf(
-		"powershell -NoProfile -Command \"$b64 = if (Test-Path '%s') { [IO.File]::ReadAllText('%s') } else { '' }; [IO.File]::WriteAllBytes('%s', [Convert]::FromBase64String($b64)); Remove-Item -Force -ErrorAction SilentlyContinue '%s'; $h = (Get-FileHash -Algorithm SHA256 '%s').Hash.ToUpper(); if ($h -ne '%s') { throw ('SHA256 mismatch: ' + $h) }\"",
+		"powershell -NoProfile -Command \"$b64 = if (Test-Path '%s') { [IO.File]::ReadAllText('%s') } else { '' }; [IO.File]::WriteAllBytes('%s', [Convert]::FromBase64String($b64)); Remove-Item -Force -ErrorAction SilentlyContinue '%s'; $h = (Get-FileHash -Algorithm SHA256 '%s').Hash.ToUpper(); if ($h -ne '%s') { throw ('SHA256 mismatch: ' + $h) }%s\"",
 		psEscape(b64Stage),
 		psEscape(b64Stage),
 		psEscape(remotePath),
 		psEscape(b64Stage),
 		psEscape(remotePath),
 		expectedSHA,
+		aclCmd,
 	)
-	if res, err := a.Exec(ctx, target, finalizeCmd); err != nil || res.ExitCode != 0 {
-		return fmt.Errorf("provisioner: finalize upload %q (exit=%d stderr=%q): %w", remotePath, res.ExitCode, res.Stderr, err)
+	if res, err := a.Exec(ctx, target, finalizeCmd); err != nil {
+		return fmt.Errorf("provisioner: finalize upload %q: %w", remotePath, err)
+	} else if res.ExitCode != 0 {
+		return fmt.Errorf("provisioner: finalize upload %q (exit=%d stderr=%q)", remotePath, res.ExitCode, res.Stderr)
 	}
 
 	return nil
 }
 
-// RebootAndWait restarts the Windows host and waits for WinRM to become ready again.
+// RebootAndWait restarts the Windows host, waits for WinRM disconnect, and polls readiness again.
 func (a *WinRMAdapter) RebootAndWait(ctx context.Context, target ports.Target, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
+	const bootTimeCmd = "powershell -NoProfile -Command \"(Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToUniversalTime().ToString('o')\""
+	prevBootTime := ""
+	if res, err := a.Exec(ctx, target, bootTimeCmd); err == nil && res.ExitCode == 0 {
+		candidate := strings.TrimSpace(res.Stdout)
+		if _, parseErr := time.Parse(time.RFC3339Nano, candidate); parseErr == nil {
+			prevBootTime = candidate
+		}
+	}
+
 	_, _ = a.Exec(ctx, target, "shutdown /r /t 0 /f")
 
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-time.After(a.rebootDropDelay):
+	dropWait := a.rebootDropDelay
+	if dropWait <= 0 {
+		dropWait = 5 * time.Second
+	}
+	dropDeadline := time.Now().Add(dropWait)
+	for time.Now().Before(dropDeadline) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if res, err := a.Exec(ctx, target, "echo meteor-reboot-check"); err != nil || res.ExitCode != 0 {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(a.pollInterval):
+		}
 	}
 
 	remaining := time.Until(deadline)
 	if timeout > 0 && remaining <= 0 {
 		return fmt.Errorf("provisioner: winrm reboot timeout expired for %q", target.NodeID)
 	}
-	return a.WaitReady(ctx, target, remaining)
+	if postAuth, ok := a.takePostRebootAuth(target.NodeID); ok {
+		if err := a.SwitchAuthContext(target.NodeID, postAuth); err != nil {
+			return err
+		}
+	}
+	if err := a.WaitReady(ctx, target, remaining); err != nil {
+		return err
+	}
+
+	if prevBootTime != "" {
+		for {
+			if res, err := a.Exec(ctx, target, bootTimeCmd); err == nil && res.ExitCode == 0 {
+				cur := strings.TrimSpace(res.Stdout)
+				if _, parseErr := time.Parse(time.RFC3339Nano, cur); parseErr == nil && cur != prevBootTime {
+					return nil
+				}
+			}
+			remaining = time.Until(deadline)
+			if timeout > 0 && remaining <= 0 {
+				return fmt.Errorf("provisioner: winrm reboot verification timed out for %q (LastBootUpTime unchanged)", target.NodeID)
+			}
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(a.pollInterval):
+			}
+			if err := a.WaitReady(ctx, target, time.Until(deadline)); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func (a *WinRMAdapter) newClient(target ports.Target) (*winrm.Client, error) {
@@ -192,9 +314,17 @@ func (a *WinRMAdapter) newClient(target ports.Target) (*winrm.Client, error) {
 		return nil, fmt.Errorf("provisioner: winrm target %q host must not be empty", target.NodeID)
 	}
 
+	a.mu.RLock()
+	useHTTPS := a.useHTTPS
+	insecure := a.insecureSkipVerify
+	caCert := append([]byte(nil), a.caCert...)
+	krbCfg := a.krbConfigPath
+	useBasic := a.useBasicInTest
+	a.mu.RUnlock()
+
 	port := target.Port
 	if port <= 0 {
-		if a.useHTTPS {
+		if useHTTPS {
 			port = 5986
 		} else {
 			port = 5985
@@ -207,18 +337,20 @@ func (a *WinRMAdapter) newClient(target ports.Target) (*winrm.Client, error) {
 	}
 	username := formatWinRMUsername(auth)
 
-	endpoint := winrm.NewEndpoint(target.Host, port, a.useHTTPS, a.insecureSkipVerify, nil, nil, nil, 60*time.Second)
+	endpoint := winrm.NewEndpoint(target.Host, port, useHTTPS, insecure, caCert, nil, nil, 60*time.Second)
 	params := winrm.NewParameters("PT60S", "en-US", 153600)
 
 	proto := "http"
-	if a.useHTTPS {
+	if useHTTPS {
 		proto = "https"
 	}
 
 	switch auth.Kind {
 	case "", ports.AuthNTLM:
-		params.TransportDecorator = func() winrm.Transporter {
-			return &winrm.ClientNTLM{}
+		if !useBasic {
+			params.TransportDecorator = func() winrm.Transporter {
+				return &winrm.ClientNTLM{}
+			}
 		}
 	case ports.AuthKerberos:
 		settings := &winrm.Settings{
@@ -227,9 +359,9 @@ func (a *WinRMAdapter) newClient(target ports.Target) (*winrm.Client, error) {
 			WinRMHost:     target.Host,
 			WinRMPort:     port,
 			WinRMProto:    proto,
-			WinRMInsecure: a.insecureSkipVerify,
+			WinRMInsecure: insecure,
 			KrbRealm:      strings.ToUpper(strings.TrimSpace(auth.Domain)),
-			KrbConfig:     a.krbConfigPath,
+			KrbConfig:     krbCfg,
 		}
 		params.TransportDecorator = func() winrm.Transporter {
 			return winrm.NewClientKerberos(settings)

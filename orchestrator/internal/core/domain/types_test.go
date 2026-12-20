@@ -33,3 +33,18 @@ func TestMTTDRecordTimeToAlert(t *testing.T) {
 		t.Fatalf("expected ok=false when AlertedAt is nil")
 	}
 }
+
+func TestDeterministicMAC(t *testing.T) {
+	m1 := DeterministicMAC("lab-1", "node-a", 0)
+	m2 := DeterministicMAC("lab-1", "node-a", 0)
+	m3 := DeterministicMAC("lab-1", "node-a", 1)
+	if m1 != m2 {
+		t.Fatalf("expected deterministic MAC, got %q != %q", m1, m2)
+	}
+	if m1 == m3 {
+		t.Fatalf("expected distinct MACs per interface index, got %q", m1)
+	}
+	if len(m1) != 17 || m1[:9] != "52:54:00:" {
+		t.Fatalf("unexpected QEMU MAC format: %q", m1)
+	}
+}

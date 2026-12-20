@@ -102,4 +102,68 @@ func TestStoreImportListResolveAndOverlay(t *testing.T) {
 	if _, err := os.Stat(store.OverlaysDir("lab-1")); !os.IsNotExist(err) {
 		t.Fatalf("expected overlay dir to be removed, got err=%v", err)
 	}
+
+	// Verify virtio-win.iso import and SHA-256 verification.
+	virtioSrc := filepath.Join(srcDir, "virtio-win.iso")
+	virtioBytes := []byte("ISO-VIRTIO-TEST")
+	if err := os.WriteFile(virtioSrc, virtioBytes, 0o600); err != nil {
+		t.Fatalf("write virtioSrc: %v", err)
+	}
+	vSum := sha256.Sum256(virtioBytes)
+	vSHA := hex.EncodeToString(vSum[:])
+
+	if _, err := store.ImportVirtIOWinISO(ctx, virtioSrc, strings.Repeat("b", 64)); err == nil {
+		t.Fatalf("expected virtio-win.iso sha256 mismatch error")
+	}
+	vPath, err := store.ImportVirtIOWinISO(ctx, virtioSrc, vSHA)
+	if err != nil {
+		t.Fatalf("ImportVirtIOWinISO failed: %v", err)
+	}
+	if got := store.ResolveVirtIOWinISO(); got != vPath {
+		t.Fatalf("ResolveVirtIOWinISO = %q, want %q", got, vPath)
+	}
+}
+
+func TestStoreEnsuresTraversePermissionsForLibvirtQEMU(t *testing.T) {
+	homeDir := filepath.Join(t.TempDir(), "restricted-home")
+	if err := os.MkdirAll(homeDir, 0o750); err != nil {
+		t.Fatalf("mkdir restricted home: %v", err)
+	}
+	if err := os.Chmod(homeDir, 0o750); err != nil {
+		t.Fatalf("chmod 0750: %v", err)
+	}
+
+	srcQCOW2 := filepath.Join(t.TempDir(), "src.qcow2")
+	if out, err := exec.Command("qemu-img", "create", "-f", "qcow2", srcQCOW2, "1M").CombinedOutput(); err != nil {
+		t.Fatalf("qemu-img create failed: %v: %s", err, string(out))
+	}
+
+	store := NewStore(homeDir)
+	ctx := context.Background()
+	golden, err := store.Import(ctx, ImportOptions{
+		Name:   "ubuntu-24.04-base",
+		OS:     "linux",
+		Source: srcQCOW2,
+	})
+	if err != nil {
+		t.Fatalf("Import failed: %v", err)
+	}
+	if _, err := store.CreateOverlay(ctx, "perm-range", "node-1", golden.Path); err != nil {
+		t.Fatalf("CreateOverlay failed: %v", err)
+	}
+
+	for _, dir := range []string{
+		homeDir,
+		store.ImagesDir(),
+		filepath.Dir(store.OverlaysDir("perm-range")),
+		store.OverlaysDir("perm-range"),
+	} {
+		info, statErr := os.Stat(dir)
+		if statErr != nil {
+			t.Fatalf("stat %q: %v", dir, statErr)
+		}
+		if info.Mode().Perm()&0o001 == 0 {
+			t.Fatalf("expected world traverse (+x) on %q, got mode %o", dir, info.Mode().Perm())
+		}
+	}
 }

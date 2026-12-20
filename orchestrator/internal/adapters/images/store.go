@@ -79,62 +79,16 @@ func (s *Store) Import(ctx context.Context, opts ImportOptions) (GoldenImage, er
 		return GoldenImage{}, fmt.Errorf("images: source path or URL must not be empty")
 	}
 
-	if err := os.MkdirAll(s.ImagesDir(), 0o750); err != nil {
+	if err := os.MkdirAll(s.ImagesDir(), 0o755); err != nil {
 		return GoldenImage{}, fmt.Errorf("images: create directory %q: %w", s.ImagesDir(), err)
 	}
+	ensureTraversePerm(s.homeDir)
+	ensureTraversePerm(s.ImagesDir())
 
 	destPath := filepath.Join(s.ImagesDir(), opts.Name+".qcow2")
-	tmpPath := destPath + ".tmp"
-
-	reader, err := openImageSource(ctx, src)
+	written, actualSHA, absPath, err := s.stageVerifiedFile(ctx, src, destPath, opts.ExpectedSHA256)
 	if err != nil {
 		return GoldenImage{}, err
-	}
-	defer func() { _ = reader.Close() }()
-
-	tmpFile, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o640)
-	if err != nil {
-		return GoldenImage{}, fmt.Errorf("images: create temp file %q: %w", tmpPath, err)
-	}
-
-	cleanupTmp := true
-	defer func() {
-		if cleanupTmp {
-			_ = os.Remove(tmpPath)
-		}
-	}()
-
-	hasher := sha256.New()
-	written, copyErr := io.Copy(io.MultiWriter(tmpFile, hasher), reader)
-	closeErr := tmpFile.Close()
-	if copyErr != nil {
-		return GoldenImage{}, fmt.Errorf("images: copy source %q: %w", src, copyErr)
-	}
-	if closeErr != nil {
-		return GoldenImage{}, fmt.Errorf("images: close temp file %q: %w", tmpPath, closeErr)
-	}
-
-	actualSHA := hex.EncodeToString(hasher.Sum(nil))
-	if expected := strings.TrimSpace(opts.ExpectedSHA256); expected != "" {
-		if !strings.EqualFold(actualSHA, expected) {
-			return GoldenImage{}, fmt.Errorf("images: sha256 mismatch for %q: got %s, want %s", opts.Name, actualSHA, strings.ToLower(expected))
-		}
-	}
-
-	// Ensure existing read-only target can be replaced atomically.
-	_ = os.Chmod(destPath, 0o640)
-	if err := os.Rename(tmpPath, destPath); err != nil {
-		return GoldenImage{}, fmt.Errorf("images: finalize image %q: %w", destPath, err)
-	}
-	cleanupTmp = false
-
-	if err := os.Chmod(destPath, 0o444); err != nil {
-		return GoldenImage{}, fmt.Errorf("images: set immutable mode on %q: %w", destPath, err)
-	}
-
-	absPath, err := filepath.Abs(destPath)
-	if err != nil {
-		absPath = destPath
 	}
 
 	entry := GoldenImage{
@@ -150,6 +104,79 @@ func (s *Store) Import(ctx context.Context, opts ImportOptions) (GoldenImage, er
 		return GoldenImage{}, err
 	}
 	return entry, nil
+}
+
+// ImportVirtIOWinISO imports and SHA-256 verifies virtio-win.iso into <homeDir>/images/virtio-win.iso.
+func (s *Store) ImportVirtIOWinISO(ctx context.Context, source, expectedSHA256 string) (string, error) {
+	src := strings.TrimSpace(source)
+	if src == "" {
+		return "", fmt.Errorf("images: virtio-win source path or URL must not be empty")
+	}
+	if err := os.MkdirAll(s.ImagesDir(), 0o755); err != nil {
+		return "", fmt.Errorf("images: create directory %q: %w", s.ImagesDir(), err)
+	}
+	ensureTraversePerm(s.homeDir)
+	ensureTraversePerm(s.ImagesDir())
+	destPath := filepath.Join(s.ImagesDir(), "virtio-win.iso")
+	_, _, absPath, err := s.stageVerifiedFile(ctx, src, destPath, expectedSHA256)
+	if err != nil {
+		return "", err
+	}
+	return absPath, nil
+}
+
+func (s *Store) stageVerifiedFile(ctx context.Context, src, destPath, expectedSHA256 string) (int64, string, string, error) {
+	tmpPath := destPath + ".tmp"
+	reader, err := openImageSource(ctx, src)
+	if err != nil {
+		return 0, "", "", err
+	}
+	defer func() { _ = reader.Close() }()
+
+	tmpFile, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o640)
+	if err != nil {
+		return 0, "", "", fmt.Errorf("images: create temp file %q: %w", tmpPath, err)
+	}
+
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	hasher := sha256.New()
+	written, copyErr := io.Copy(io.MultiWriter(tmpFile, hasher), reader)
+	closeErr := tmpFile.Close()
+	if copyErr != nil {
+		return 0, "", "", fmt.Errorf("images: copy source %q: %w", src, copyErr)
+	}
+	if closeErr != nil {
+		return 0, "", "", fmt.Errorf("images: close temp file %q: %w", tmpPath, closeErr)
+	}
+
+	actualSHA := hex.EncodeToString(hasher.Sum(nil))
+	if expected := strings.TrimSpace(expectedSHA256); expected != "" {
+		if !strings.EqualFold(actualSHA, expected) {
+			return 0, "", "", fmt.Errorf("images: sha256 mismatch for %q: got %s, want %s", filepath.Base(destPath), actualSHA, strings.ToLower(expected))
+		}
+	}
+
+	_ = os.Chmod(destPath, 0o640)
+	if err := os.Rename(tmpPath, destPath); err != nil {
+		return 0, "", "", fmt.Errorf("images: finalize image %q: %w", destPath, err)
+	}
+	cleanupTmp = false
+
+	if err := os.Chmod(destPath, 0o444); err != nil {
+		return 0, "", "", fmt.Errorf("images: set immutable mode on %q: %w", destPath, err)
+	}
+
+	absPath, err := filepath.Abs(destPath)
+	if err != nil {
+		absPath = destPath
+	}
+	return written, actualSHA, absPath, nil
 }
 
 // List returns all golden images recorded in manifest.json whose files exist on disk.
@@ -241,9 +268,12 @@ func (s *Store) CreateOverlay(ctx context.Context, rangeID, nodeID, baseImagePat
 	}
 
 	overlayDir := s.OverlaysDir(rangeID)
-	if err := os.MkdirAll(overlayDir, 0o750); err != nil {
+	if err := os.MkdirAll(overlayDir, 0o755); err != nil {
 		return "", fmt.Errorf("images: create overlay dir %q: %w", overlayDir, err)
 	}
+	ensureTraversePerm(s.homeDir)
+	ensureTraversePerm(filepath.Dir(overlayDir))
+	ensureTraversePerm(overlayDir)
 
 	overlayPath := filepath.Join(overlayDir, nodeID+".qcow2")
 	absOverlay, err := filepath.Abs(overlayPath)
@@ -255,6 +285,8 @@ func (s *Store) CreateOverlay(ctx context.Context, rangeID, nodeID, baseImagePat
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return "", fmt.Errorf("images: qemu-img create overlay %q: %w: %s", absOverlay, err, strings.TrimSpace(string(out)))
 	}
+	// Ensure libvirt-qemu can read/write the CoW overlay file.
+	_ = os.Chmod(absOverlay, 0o664)
 	return absOverlay, nil
 }
 
@@ -353,6 +385,26 @@ func validateSafeName(val, label string) error {
 		return fmt.Errorf("images: %s %q must not contain path separators or traversal", label, val)
 	}
 	return nil
+}
+
+// EnsureTraversePerm guarantees world execute/traverse permission on dir so libvirt-qemu
+// can resolve backing images, CoW overlays, and seed ISOs inside user-owned workspaces.
+func EnsureTraversePerm(dir string) {
+	ensureTraversePerm(dir)
+}
+
+func ensureTraversePerm(dir string) {
+	if strings.TrimSpace(dir) == "" {
+		return
+	}
+	info, err := os.Stat(dir)
+	if err != nil || !info.IsDir() {
+		return
+	}
+	perm := info.Mode().Perm()
+	if perm&0o001 == 0 {
+		_ = os.Chmod(dir, perm|0o111)
+	}
 }
 
 func inferOSFromImageName(name string) string {

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/digitalocean/go-libvirt"
 
@@ -20,24 +21,30 @@ type fakeLibvirtClient struct {
 	networks      map[string]libvirt.Network
 	netActive     map[string]bool
 	netXMLs       map[string]string
+	nwfilters     map[string]libvirt.Nwfilter
+	nwfilterXMLs  map[string]string
 	domains       map[string]libvirt.Domain
 	domActive     map[string]bool
 	domXMLs       map[string]string
 	snapshots     map[string]map[string]libvirt.DomainSnapshot
 	revertedSnaps []string
 	nextDomID     int32
+	cpuTimeNS     uint64
 }
 
 func newFakeLibvirtClient() *fakeLibvirtClient {
 	return &fakeLibvirtClient{
-		networks:  make(map[string]libvirt.Network),
-		netActive: make(map[string]bool),
-		netXMLs:   make(map[string]string),
-		domains:   make(map[string]libvirt.Domain),
-		domActive: make(map[string]bool),
-		domXMLs:   make(map[string]string),
-		snapshots: make(map[string]map[string]libvirt.DomainSnapshot),
-		nextDomID: 1,
+		networks:     make(map[string]libvirt.Network),
+		netActive:    make(map[string]bool),
+		netXMLs:      make(map[string]string),
+		nwfilters:    make(map[string]libvirt.Nwfilter),
+		nwfilterXMLs: make(map[string]string),
+		domains:      make(map[string]libvirt.Domain),
+		domActive:    make(map[string]bool),
+		domXMLs:      make(map[string]string),
+		snapshots:    make(map[string]map[string]libvirt.DomainSnapshot),
+		nextDomID:    1,
+		cpuTimeNS:    2_000_000_000,
 	}
 }
 
@@ -54,6 +61,61 @@ func extractXMLTag(xmlDesc, tag string) string {
 		return ""
 	}
 	return rest[:end]
+}
+
+func (f *fakeLibvirtClient) ConnectListAllNetworks(_ int32, _ libvirt.ConnectListAllNetworksFlags) ([]libvirt.Network, uint32, error) {
+	out := make([]libvirt.Network, 0, len(f.networks))
+	for _, n := range f.networks {
+		out = append(out, n)
+	}
+	return out, uint32(len(out)), nil
+}
+
+func (f *fakeLibvirtClient) ConnectListAllDomains(_ int32, _ libvirt.ConnectListAllDomainsFlags) ([]libvirt.Domain, uint32, error) {
+	out := make([]libvirt.Domain, 0, len(f.domains))
+	for _, d := range f.domains {
+		out = append(out, d)
+	}
+	return out, uint32(len(out)), nil
+}
+
+func (f *fakeLibvirtClient) NwfilterDefineXML(xmlDesc string) (libvirt.Nwfilter, error) {
+	start := strings.Index(xmlDesc, "name='")
+	if start < 0 {
+		return libvirt.Nwfilter{}, errors.New("missing filter name")
+	}
+	rest := xmlDesc[start+len("name='"):]
+	end := strings.IndexByte(rest, '\'')
+	name := rest[:end]
+
+	var uuid libvirt.UUID
+	copy(uuid[:], fmt.Sprintf("%-16s", name))
+	if existing, exists := f.nwfilters[name]; exists {
+		wantUUID := formatLibvirtUUID(existing.UUID)
+		if !strings.Contains(xmlDesc, "<uuid>"+wantUUID+"</uuid>") {
+			return libvirt.Nwfilter{}, fmt.Errorf("operation failed: filter '%s' already exists with uuid %s", name, wantUUID)
+		}
+		uuid = existing.UUID
+	}
+
+	nwf := libvirt.Nwfilter{Name: name, UUID: uuid}
+	f.nwfilters[name] = nwf
+	f.nwfilterXMLs[name] = xmlDesc
+	return nwf, nil
+}
+
+func (f *fakeLibvirtClient) NwfilterLookupByName(name string) (libvirt.Nwfilter, error) {
+	nwf, ok := f.nwfilters[name]
+	if !ok {
+		return libvirt.Nwfilter{}, fmt.Errorf("nwfilter %q not found", name)
+	}
+	return nwf, nil
+}
+
+func (f *fakeLibvirtClient) NwfilterUndefine(nwf libvirt.Nwfilter) error {
+	delete(f.nwfilters, nwf.Name)
+	delete(f.nwfilterXMLs, nwf.Name)
+	return nil
 }
 
 func (f *fakeLibvirtClient) NetworkLookupByName(name string) (libvirt.Network, error) {
@@ -181,7 +243,8 @@ func (f *fakeLibvirtClient) DomainGetInfo(dom libvirt.Domain) (uint8, uint64, ui
 	if f.domActive[dom.Name] {
 		state = uint8(libvirt.DomainRunning)
 	}
-	return state, 4096 * 1024, 2048 * 1024, 2, 12345, nil
+	f.cpuTimeNS += 50_000_000
+	return state, 4096 * 1024, 2048 * 1024, 2, f.cpuTimeNS, nil
 }
 
 func (f *fakeLibvirtClient) Disconnect() error {
@@ -206,23 +269,82 @@ func TestBuildNetworkXML(t *testing.T) {
 	if strings.Contains(xmlStr, "<forward") {
 		t.Fatalf("default-deny network must not contain <forward>:\n%s", xmlStr)
 	}
+	if strings.Contains(xmlStr, "<portgroup") {
+		t.Fatalf("standard linux bridge network must not contain invalid <portgroup><vlan>:\n%s", xmlStr)
+	}
 	if !strings.Contains(xmlStr, "<ip address='192.168.10.1' prefix='24'/>") {
 		t.Fatalf("expected bridge gateway IP in XML:\n%s", xmlStr)
 	}
-	if !strings.Contains(xmlStr, "<tag id='10'/>") {
-		t.Fatalf("expected VLAN tag 10 in XML:\n%s", xmlStr)
+	if !strings.Contains(xmlStr, "Project=Meteor range=range-01 segment=corp-vlan10 vlan=10") {
+		t.Fatalf("expected Project=Meteor description with vlan metadata in XML:\n%s", xmlStr)
+	}
+
+	filterXML, err := BuildNWFilterXML("range-01", domain.Network{
+		Name:       "mgmt-net",
+		CIDR:       "10.250.0.0/24",
+		Management: true,
+		Egress:     "deny",
+	}, nil)
+	if err != nil {
+		t.Fatalf("BuildNWFilterXML failed: %v", err)
+	}
+	for _, want := range []string{
+		"name='meteor-fw-range-01-mgmt-net'",
+		"dstportstart='50051'",
+		"dstportstart='8443'",
+		"<rule action='accept' direction='inout' priority='300' statematch='false'>",
+		"<rule action='drop' direction='inout' priority='900'>",
+	} {
+		if !strings.Contains(filterXML, want) {
+			t.Fatalf("expected %q in nwfilter XML:\n%s", want, filterXML)
+		}
 	}
 
 	if _, err := BuildNetworkXML("range-01", domain.Network{Name: "bad", CIDR: "not-a-cidr", Egress: "deny"}); err == nil {
 		t.Fatalf("expected error for invalid CIDR")
 	}
+
+	if strings.Contains(filterXML, "32768") || strings.Contains(filterXML, "60999") {
+		t.Fatalf("nwfilter must not expose TCP 32768-60999 broadly:\n%s", filterXML)
+	}
+
+	natFilter, err := BuildNWFilterXML("range-01", domain.Network{
+		Name:       "nat-mgmt",
+		CIDR:       "10.250.1.0/24",
+		Management: true,
+		Egress:     "nat",
+	}, []int{50051, 9443, 41234})
+	if err != nil {
+		t.Fatalf("BuildNWFilterXML(nat): %v", err)
+	}
+	for _, want := range []string{"dstportstart='9443'", "dstportstart='41234'"} {
+		if !strings.Contains(natFilter, want) {
+			t.Fatalf("expected custom/staging port %q in nwfilter:\n%s", want, natFilter)
+		}
+	}
+	if strings.Contains(natFilter, "priority='900'") {
+		t.Fatalf("egress=nat nwfilter must not emit catch-all priority=900 drop:\n%s", natFilter)
+	}
+}
+
+func TestInferLibvirtURI(t *testing.T) {
+	if got := inferLibvirtURI("/run/libvirt/virtnetworkd-sock"); got != uriNetwork {
+		t.Fatalf("got %q, want %q", got, uriNetwork)
+	}
+	if got := inferLibvirtURI("/run/libvirt/virtnwfilterd-sock"); got != uriNWFilter {
+		t.Fatalf("got %q, want %q", got, uriNWFilter)
+	}
+	if got := inferLibvirtURI("/run/libvirt/virtqemud-sock"); got != uriQEMU {
+		t.Fatalf("got %q, want %q", got, uriQEMU)
+	}
 }
 
 func TestBuildDomainXML(t *testing.T) {
 	spec := ports.VMSpec{
-		RangeID:      "lab1",
-		OverlayQCOW2: "/tmp/lab1/win01.qcow2",
-		SeedISOPath:  "/tmp/lab1/win01-unattend.iso",
+		RangeID:         "lab1",
+		OverlayQCOW2:    "/tmp/lab1/win01.qcow2",
+		SeedISOPath:     "/tmp/lab1/win01-unattend.iso",
+		EnforceNWFilter: true,
 		Node: domain.Node{
 			ID:    "target-win01",
 			Image: "win2022-base",
@@ -242,16 +364,55 @@ func TestBuildDomainXML(t *testing.T) {
 	}
 	for _, want := range []string{
 		"<name>meteor-lab1-target-win01</name>",
+		"<description>Project=Meteor range=lab1 node=target-win01</description>",
 		"<memory unit='MiB'>4096</memory>",
 		"<vcpu placement='static'>2</vcpu>",
+		"<os firmware='efi'>",
+		"<hyperv mode='custom'>",
 		"/tmp/lab1/win01.qcow2",
 		"/tmp/lab1/win01-unattend.iso",
 		"/home/user/.meteor/images/virtio-win.iso",
+		domain.DeterministicMAC("lab1", "target-win01", 0),
 		"<source network='meteor-lab1-mgmt-net'/>",
+		"<filterref filter='meteor-fw-lab1-mgmt-net'/>",
 		"<source network='meteor-lab1-corp-vlan10'/>",
+		"<filterref filter='meteor-fw-lab1-corp-vlan10'/>",
 	} {
 		if !strings.Contains(xmlStr, want) {
 			t.Fatalf("expected %q in domain XML:\n%s", want, xmlStr)
+		}
+	}
+
+	// Linux VMs must never attach virtio-win.iso even if VirtIOISOPath is passed.
+	linuxSpec := spec
+	linuxSpec.Node.ID = "attacker-bot"
+	linuxSpec.Node.Image = "ubuntu-24.04-base"
+	linuxSpec.VirtIOISOPath = "/home/user/.meteor/images/virtio-win.iso"
+	linuxXML, err := BuildDomainXML(linuxSpec, "/home/user/.meteor/images/virtio-win.iso")
+	if err != nil {
+		t.Fatalf("BuildDomainXML(linux): %v", err)
+	}
+	if strings.Contains(linuxXML, "virtio-win.iso") || strings.Contains(linuxXML, "dev='sdb'") || strings.Contains(linuxXML, "firmware='efi'") || strings.Contains(linuxXML, "bus='sata'") {
+		t.Fatalf("Linux domain XML must not attach virtio-win.iso, Windows EFI, or SATA CDROM:\n%s", linuxXML)
+	}
+	for _, want := range []string{"<target dev='vdb' bus='virtio'/>", "<sysinfo type='smbios'>", "<entry name='serial'>ds=nocloud</entry>", "<smbios mode='sysinfo'/>"} {
+		if !strings.Contains(linuxXML, want) {
+			t.Fatalf("expected %q in Linux domain XML:\n%s", want, linuxXML)
+		}
+	}
+
+	// Explicit OS="windows" must work even when Node.Image does not contain "win", and EnableTPM emits <tpm>.
+	nonWinNameSpec := spec
+	nonWinNameSpec.OS = "windows"
+	nonWinNameSpec.EnableTPM = true
+	nonWinNameSpec.Node.Image = "server2022-eval"
+	nonWinNameXML, err := BuildDomainXML(nonWinNameSpec, "/home/user/.meteor/images/virtio-win.iso")
+	if err != nil {
+		t.Fatalf("BuildDomainXML(OS=windows, non-win image): %v", err)
+	}
+	for _, want := range []string{"<os firmware='efi'>", "<hyperv mode='custom'>", "virtio-win.iso", "<tpm model='tpm-crb'>", "<backend type='emulator' version='2.0'/>"} {
+		if !strings.Contains(nonWinNameXML, want) {
+			t.Fatalf("expected %q in domain XML for OS=windows + EnableTPM:\n%s", want, nonWinNameXML)
 		}
 	}
 }
@@ -259,6 +420,7 @@ func TestBuildDomainXML(t *testing.T) {
 func TestLibvirtAdapterLifecycle(t *testing.T) {
 	fake := newFakeLibvirtClient()
 	hv := NewLibvirtAdapter(fake, fake, "/opt/virtio-win.iso")
+	hv.SetNWFilterClient(fake)
 	defer func() { _ = hv.Close() }()
 
 	ctx := context.Background()
@@ -269,6 +431,15 @@ func TestLibvirtAdapterLifecycle(t *testing.T) {
 	}
 	if !fake.netActive["meteor-lab1-mgmt-net"] {
 		t.Fatalf("expected network to be active")
+	}
+	if _, ok := fake.nwfilters["meteor-fw-lab1-mgmt-net"]; !ok {
+		t.Fatalf("expected nwfilter to be defined")
+	}
+	if err := hv.UpdateManagementNWFilter(ctx, "lab1", netSpec, []int{50051, 8443, 41745}); err != nil {
+		t.Fatalf("UpdateManagementNWFilter failed: %v", err)
+	}
+	if !strings.Contains(fake.nwfilterXMLs["meteor-fw-lab1-mgmt-net"], "dstportstart='41745'") || !strings.Contains(fake.nwfilterXMLs["meteor-fw-lab1-mgmt-net"], "<uuid>") {
+		t.Fatalf("expected updated staging port and preserved UUID in nwfilter XML:\n%s", fake.nwfilterXMLs["meteor-fw-lab1-mgmt-net"])
 	}
 
 	handle, err := hv.CreateVM(ctx, ports.VMSpec{
@@ -299,12 +470,31 @@ func TestLibvirtAdapterLifecycle(t *testing.T) {
 	if err := hv.StartVM(ctx, handle.ID); err != nil {
 		t.Fatalf("StartVM failed: %v", err)
 	}
+	// Simulate an already-running VM with accumulated CPU time (e.g., 10s across 2 vCPUs = 5s uptime).
+	fake.cpuTimeNS = 10_000_000_000
+	firstMetrics, err := hv.GetMetrics(ctx, handle.ID)
+	if err != nil {
+		t.Fatalf("first GetMetrics failed: %v", err)
+	}
+	time.Sleep(15 * time.Millisecond)
 	metrics, err := hv.GetMetrics(ctx, handle.ID)
 	if err != nil {
 		t.Fatalf("GetMetrics failed: %v", err)
 	}
-	if metrics.State != "running" || metrics.MemoryMB != 2048 {
+	if metrics.UptimeSec < firstMetrics.UptimeSec {
+		t.Fatalf("expected monotonic UptimeSec across polls: poll1=%d poll2=%d", firstMetrics.UptimeSec, metrics.UptimeSec)
+	}
+	if metrics.State != "running" || metrics.MemoryMB != 2048 || metrics.CPUPct <= 0 || metrics.UptimeSec == 0 {
 		t.Fatalf("unexpected metrics: %+v", metrics)
+	}
+
+	doms, err := hv.ListManagedDomains(ctx)
+	if err != nil || len(doms) != 1 {
+		t.Fatalf("ListManagedDomains failed: doms=%+v err=%v", doms, err)
+	}
+	nets, err := hv.ListManagedNetworks(ctx)
+	if err != nil || len(nets) != 1 {
+		t.Fatalf("ListManagedNetworks failed: nets=%+v err=%v", nets, err)
 	}
 
 	if err := hv.SnapshotCreate(ctx, handle.ID, "clean-baseline"); err != nil {
@@ -328,8 +518,21 @@ func TestLibvirtAdapterLifecycle(t *testing.T) {
 		t.Fatalf("expected stopped state, got %q", stoppedMetrics.State)
 	}
 
+	// Re-seed cpuSamples via GetMetrics and confirm DestroyVM clears it.
+	if err := hv.StartVM(ctx, handle.ID); err != nil {
+		t.Fatalf("restart VM: %v", err)
+	}
+	if _, err := hv.GetMetrics(ctx, handle.ID); err != nil {
+		t.Fatalf("GetMetrics before DestroyVM: %v", err)
+	}
 	if err := hv.DestroyVM(ctx, handle.ID); err != nil {
 		t.Fatalf("DestroyVM failed: %v", err)
+	}
+	hv.mu.Lock()
+	_, sampleStillPresent := hv.cpuSamples[handle.ID]
+	hv.mu.Unlock()
+	if sampleStillPresent {
+		t.Fatalf("expected DestroyVM to delete cpuSamples entry for %q", handle.ID)
 	}
 	if _, err := hex.DecodeString(handle.ID); err != nil {
 		t.Fatalf("expected hex UUID handle ID, got %q", handle.ID)
@@ -338,10 +541,13 @@ func TestLibvirtAdapterLifecycle(t *testing.T) {
 		t.Fatalf("expected domain to be undefined after DestroyVM")
 	}
 
-	if err := hv.DestroyNetwork(ctx, "lab1", "mgmt-net"); err != nil {
-		t.Fatalf("DestroyNetwork failed: %v", err)
+	if err := hv.DestroyNetworkByName(ctx, "meteor-lab1-mgmt-net"); err != nil {
+		t.Fatalf("DestroyNetworkByName failed: %v", err)
 	}
 	if _, exists := fake.networks["meteor-lab1-mgmt-net"]; exists {
-		t.Fatalf("expected network to be undefined after DestroyNetwork")
+		t.Fatalf("expected network to be undefined after DestroyNetworkByName")
+	}
+	if _, exists := fake.nwfilters["meteor-fw-lab1-mgmt-net"]; exists {
+		t.Fatalf("expected nwfilter to be undefined after DestroyNetworkByName")
 	}
 }

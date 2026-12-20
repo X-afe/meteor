@@ -5,17 +5,21 @@ package tui
 import (
 	"context"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
 
+	"github.com/X-afe/meteor/orchestrator/internal/adapters/state"
+	"github.com/X-afe/meteor/orchestrator/internal/adapters/telemetry"
 	"github.com/X-afe/meteor/orchestrator/internal/core/domain"
 	"github.com/X-afe/meteor/orchestrator/internal/core/ports"
 )
 
 type stubTUIController struct {
-	sent []ports.ControlDirective
+	sent  []ports.ControlDirective
+	pings []string
 }
 
 func (s *stubTUIController) WaitForAgent(_ context.Context, agentID string) (ports.AgentInfo, error) {
@@ -35,9 +39,15 @@ func (s *stubTUIController) SendControl(_ context.Context, _ string, d ports.Con
 	return nil
 }
 
+func (s *stubTUIController) Ping(_ context.Context, agentID string) error {
+	s.pings = append(s.pings, agentID)
+	return nil
+}
+
 func (s *stubTUIController) SubscribeEvents(_ context.Context) (<-chan ports.AgentEvent, func()) {
 	ch := make(chan ports.AgentEvent)
-	return ch, func() { close(ch) }
+	var once sync.Once
+	return ch, func() { once.Do(func() { close(ch) }) }
 }
 
 func TestTUIModelRenderAndControls(t *testing.T) {
@@ -74,10 +84,10 @@ func TestTUIModelRenderAndControls(t *testing.T) {
 			StartedAt:        t0,
 			AlertedAt:        &alerted,
 		},
-	})
+	}).WithTelemetry(telemetry.NewWebhookListener())
 
-	if cmd := m.Init(); cmd != nil {
-		t.Fatalf("expected nil Init cmd")
+	if cmd := m.Init(); cmd == nil {
+		t.Fatalf("expected live C2 Init cmd when c2 controller is attached")
 	}
 
 	next, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 36})
@@ -143,10 +153,124 @@ func TestTUIModelRenderAndControls(t *testing.T) {
 		}
 	}
 
+	// Trigger ping 'i' and prioritize '+'.
+	next, cmd = m.Update(tea.KeyPressMsg{Code: 'i', Text: "i"})
+	m = next.(Model)
+	if cmd == nil {
+		t.Fatalf("expected ping cmd")
+	}
+	_ = cmd()
+	if len(ctrl.pings) != 1 || ctrl.pings[0] != "attacker-bot" {
+		t.Fatalf("expected Ping sent to attacker-bot, got %+v", ctrl.pings)
+	}
+
+	next, cmd = m.Update(tea.KeyPressMsg{Code: '+', Text: "+"})
+	m = next.(Model)
+	if cmd == nil {
+		t.Fatalf("expected prioritize cmd")
+	}
+	_ = cmd()
+	if len(ctrl.sent) != 3 || ctrl.sent[2].Action != ports.ControlActionPrioritize || ctrl.sent[2].TaskID != "step-1" {
+		t.Fatalf("expected Prioritize directive for step-1, got %+v", ctrl.sent)
+	}
+
 	// Verify quit keybinding.
 	next, quitCmd := m.Update(tea.KeyPressMsg{Code: 'q', Text: "q"})
 	m = next.(Model)
 	if !m.quitting || quitCmd == nil {
 		t.Fatalf("expected quitting=true and tea.Quit cmd")
+	}
+}
+
+func TestTUIReadOnlyStatePolling(t *testing.T) {
+	store, err := state.OpenSQLite(":memory:")
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	ctx := context.Background()
+	rs := ports.RangeState{
+		RangeID: "poll-lab",
+		Name:    "poll-lab",
+		Status:  "running",
+		Topology: domain.Topology{
+			Nodes: []domain.Node{
+				{
+					ID:         "attacker-bot",
+					Roles:      []string{"meteor-bot"},
+					Interfaces: []domain.NodeInterface{{Network: "mgmt-net", IP: "10.250.0.30"}},
+				},
+			},
+		},
+	}
+	if err := store.SaveRange(ctx, rs); err != nil {
+		t.Fatalf("SaveRange: %v", err)
+	}
+	if err := store.RecordAgentHeartbeat(ctx, domain.AgentHeartbeat{
+		RangeID:       "poll-lab",
+		AgentID:       "attacker-bot",
+		CPUPct:        12.5,
+		MemoryMB:      256,
+		ActiveWorkers: 1,
+		QueueDepth:    0,
+		Timestamp:     time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("RecordAgentHeartbeat: %v", err)
+	}
+	if err := store.RecordExecutionLog(ctx, domain.ExecutionLog{
+		RangeID:   "poll-lab",
+		TaskID:    "t1",
+		AgentID:   "bot",
+		Stream:    "stdout",
+		Chunk:     "sqlite-stream-line",
+		Timestamp: time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("RecordExecutionLog: %v", err)
+	}
+
+	m := NewModel(rs, nil, nil).WithState(store)
+	if cmd := m.Init(); cmd == nil {
+		t.Fatalf("expected live polling Init cmd when StatePort is attached")
+	}
+
+	// Read-only mode must not mutate paused state on 'p'.
+	next, cmd := m.Update(tea.KeyPressMsg{Code: 'p', Text: "p"})
+	m = next.(Model)
+	if m.paused || cmd != nil || !strings.Contains(m.statusBanner, "Read-only") {
+		t.Fatalf("expected read-only pause no-op, got paused=%v banner=%q", m.paused, m.statusBanner)
+	}
+
+	snap := fetchStateSnapshotCmd(store, "poll-lab")()
+	next, _ = m.Update(snap)
+	m = next.(Model)
+	view := m.View()
+	if !strings.Contains(view.Content, "sqlite-stream-line") {
+		t.Fatalf("expected execution log from SQLite in TUI view:\n%s", view.Content)
+	}
+	if !strings.Contains(view.Content, "cpu=12.5% mem=256MB") {
+		t.Fatalf("expected heartbeat telemetry from ListAgentHeartbeats in TUI view:\n%s", view.Content)
+	}
+
+	// Live C2 mode should load initial historical SQLite logs once when logs are empty,
+	// without overwriting subsequent live C2 events.
+	liveM := NewModel(rs, &stubTUIController{}, nil).WithState(store)
+	next, _ = liveM.Update(fetchStateSnapshotCmd(store, "poll-lab")())
+	liveM = next.(Model)
+	if !liveM.initialLogsLoaded || len(liveM.logs) == 0 || !strings.Contains(liveM.logs[0], "sqlite-stream-line") {
+		t.Fatalf("expected initial historical logs loaded in live C2 TUI, got %+v", liveM.logs)
+	}
+	next, _ = liveM.Update(AgentEventMsg{Event: ports.AgentEvent{
+		AgentID: "attacker-bot",
+		Kind:    ports.EventTaskLog,
+		TaskID:  "t2",
+		Stream:  "stdout",
+		Chunk:   "live-event-line",
+	}})
+	liveM = next.(Model)
+	next, _ = liveM.Update(fetchStateSnapshotCmd(store, "poll-lab")())
+	liveM = next.(Model)
+	if !strings.Contains(strings.Join(liveM.logs, "\n"), "live-event-line") {
+		t.Fatalf("expected live C2 log preserved after subsequent stateSnapshotMsg, got %+v", liveM.logs)
 	}
 }

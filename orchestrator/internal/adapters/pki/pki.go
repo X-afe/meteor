@@ -103,6 +103,52 @@ func (p *RangePKI) CAPEM() []byte {
 	return out
 }
 
+// ExportCA exports the PEM-encoded Root CA certificate and ECDSA private key for persisted range reuse.
+func (p *RangePKI) ExportCA() ([]byte, []byte, error) {
+	if p == nil || p.caKey == nil || len(p.caPEM) == 0 {
+		return nil, nil, fmt.Errorf("pki: range CA is uninitialized")
+	}
+	keyDER, err := x509.MarshalECPrivateKey(p.caKey)
+	if err != nil {
+		return nil, nil, fmt.Errorf("pki: marshal CA key: %w", err)
+	}
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+	return p.CAPEM(), keyPEM, nil
+}
+
+// LoadRangePKI reconstructs a RangePKI from persisted PEM-encoded CA certificate and private key material.
+func LoadRangePKI(rangeID string, ttl time.Duration, caCertPEM, caKeyPEM []byte) (*RangePKI, error) {
+	if strings.TrimSpace(rangeID) == "" {
+		return nil, fmt.Errorf("pki: rangeID must not be empty")
+	}
+	if ttl <= 0 {
+		ttl = defaultPKITTL
+	}
+	certBlock, _ := pem.Decode(caCertPEM)
+	if certBlock == nil {
+		return nil, fmt.Errorf("pki: invalid CA certificate PEM")
+	}
+	caCert, err := x509.ParseCertificate(certBlock.Bytes)
+	if err != nil {
+		return nil, fmt.Errorf("pki: parse CA certificate: %w", err)
+	}
+	keyBlock, _ := pem.Decode(caKeyPEM)
+	if keyBlock == nil {
+		return nil, fmt.Errorf("pki: invalid CA private key PEM")
+	}
+	caKey, err := x509.ParseECPrivateKey(keyBlock.Bytes)
+	if err != nil {
+		return nil, fmt.Errorf("pki: parse CA private key: %w", err)
+	}
+	return &RangePKI{
+		rangeID: rangeID,
+		ttl:     ttl,
+		caCert:  caCert,
+		caKey:   caKey,
+		caPEM:   append([]byte(nil), caCertPEM...),
+	}, nil
+}
+
 // IssueServerCert issues an ECDSA P-256 server mTLS certificate signed by the range Root CA.
 func (p *RangePKI) IssueServerCert(commonName string, dnsNames []string, ipAddrs []net.IP) (CertBundle, error) {
 	return p.issueLeaf(commonName, dnsNames, ipAddrs, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth})
@@ -188,6 +234,20 @@ func (p *RangePKI) ServerTLSConfig(serverBundle CertBundle) (*tls.Config, error)
 		Certificates: []tls.Certificate{pair},
 		ClientAuth:   tls.RequireAndVerifyClientCert,
 		ClientCAs:    pool,
+	}, nil
+}
+
+// WebhookTLSConfig constructs a strict TLS 1.3 server configuration for SIEM webhook ingestion
+// (authenticating callers with a bearer token rather than client certificates).
+func (p *RangePKI) WebhookTLSConfig(serverBundle CertBundle) (*tls.Config, error) {
+	pair, err := tls.X509KeyPair(serverBundle.CertPEM, serverBundle.KeyPEM)
+	if err != nil {
+		return nil, fmt.Errorf("pki: load webhook server keypair: %w", err)
+	}
+	return &tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		Certificates: []tls.Certificate{pair},
+		ClientAuth:   tls.NoClientCert,
 	}, nil
 }
 

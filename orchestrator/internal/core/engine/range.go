@@ -14,9 +14,11 @@ import (
 
 // NodeAssets holds per-node disk overlay and seed ISO paths prepared outside core domain logic.
 type NodeAssets struct {
+	OS            string
 	OverlayQCOW2  string
 	SeedISOPath   string
 	VirtIOISOPath string
+	EnableTPM     bool
 }
 
 // AssetPreparer prepares and cleans up QCOW2 overlays and seed ISOs for a range.
@@ -25,11 +27,33 @@ type AssetPreparer interface {
 	CleanupRangeAssets(rangeID string) error
 }
 
+// RangeProvisioner provisions guest OS dependencies, ephemeral installer staging, and mTLS PKI
+// after VMs have booted.
+type RangeProvisioner interface {
+	ProvisionRange(ctx context.Context, rs ports.RangeState) error
+}
+
+// HypervisorInspector is optionally implemented by HypervisorPort adapters to discover live libvirt artifacts.
+type HypervisorInspector interface {
+	ListManagedDomains(ctx context.Context) ([]domain.VMHandle, error)
+	ListManagedNetworks(ctx context.Context) ([]string, error)
+}
+
+// ReconcileReport summarizes drift between .meteor.db and live hypervisor domains/networks.
+type ReconcileReport struct {
+	RangesChecked   int
+	MissingDomains  []string
+	MissingNetworks []string
+	OrphanDomains   []domain.VMHandle
+	OrphanNetworks  []string
+}
+
 // RangeEngine orchestrates cyber range deployments, stops, and teardowns across Hexagonal ports.
 type RangeEngine struct {
-	hv     ports.HypervisorPort
-	state  ports.StatePort
-	assets AssetPreparer
+	hv          ports.HypervisorPort
+	state       ports.StatePort
+	assets      AssetPreparer
+	provisioner RangeProvisioner
 }
 
 // NewRangeEngine constructs a RangeEngine wired to HypervisorPort, StatePort, and AssetPreparer.
@@ -39,6 +63,11 @@ func NewRangeEngine(hv ports.HypervisorPort, state ports.StatePort, assets Asset
 		state:  state,
 		assets: assets,
 	}
+}
+
+// SetProvisioner attaches an optional post-boot RangeProvisioner executed at the end of Apply.
+func (e *RangeEngine) SetProvisioner(p RangeProvisioner) {
+	e.provisioner = p
 }
 
 // Apply provisions isolated networks, per-node CoW overlays and seed ISOs, VMs, and state persistence.
@@ -64,9 +93,15 @@ func (e *RangeEngine) Apply(ctx context.Context, topo domain.Topology) (ports.Ra
 
 	var createdNets []string
 	var createdHandles []domain.VMHandle
+	statePersisted := false
 
 	rollback := func(cause error) error {
 		var rbErrs []error
+		if statePersisted {
+			if err := e.state.DeleteRange(ctx, rangeID); err != nil && !errors.Is(err, ports.ErrNotFound) {
+				rbErrs = append(rbErrs, fmt.Errorf("rollback delete state %q: %w", rangeID, err))
+			}
+		}
 		for i := len(createdHandles) - 1; i >= 0; i-- {
 			if err := e.hv.DestroyVM(ctx, createdHandles[i].ID); err != nil {
 				rbErrs = append(rbErrs, fmt.Errorf("rollback destroy vm %q: %w", createdHandles[i].Name, err))
@@ -102,9 +137,12 @@ func (e *RangeEngine) Apply(ctx context.Context, topo domain.Topology) (ports.Ra
 		handle, err := e.hv.CreateVM(ctx, ports.VMSpec{
 			RangeID:       rangeID,
 			Node:          node,
+			OS:            nodeAssets.OS,
 			OverlayQCOW2:  nodeAssets.OverlayQCOW2,
 			SeedISOPath:   nodeAssets.SeedISOPath,
+			VirtIOISOPath: nodeAssets.VirtIOISOPath,
 			ManagementNet: mgmtNet,
+			EnableTPM:     nodeAssets.EnableTPM,
 		})
 		if err != nil {
 			return ports.RangeState{}, rollback(fmt.Errorf("engine: create VM for node %q: %w", node.ID, err))
@@ -119,12 +157,24 @@ func (e *RangeEngine) Apply(ctx context.Context, topo domain.Topology) (ports.Ra
 	rs := ports.RangeState{
 		RangeID:  rangeID,
 		Name:     topo.Metadata.Name,
-		Status:   "running",
+		Status:   "provisioning",
 		Topology: topo,
 		Handles:  createdHandles,
 	}
 	if err := e.state.SaveRange(ctx, rs); err != nil {
 		return ports.RangeState{}, rollback(fmt.Errorf("engine: persist range state %q: %w", rangeID, err))
+	}
+	statePersisted = true
+
+	if e.provisioner != nil {
+		if err := e.provisioner.ProvisionRange(ctx, rs); err != nil {
+			return ports.RangeState{}, rollback(fmt.Errorf("engine: provision range %q: %w", rangeID, err))
+		}
+	}
+
+	rs.Status = "running"
+	if err := e.state.SaveRange(ctx, rs); err != nil {
+		return ports.RangeState{}, rollback(fmt.Errorf("engine: persist running state %q: %w", rangeID, err))
 	}
 
 	return rs, nil
@@ -181,6 +231,115 @@ func (e *RangeEngine) Destroy(ctx context.Context, rangeID string) error {
 	}
 
 	return errors.Join(errs...)
+}
+
+// SnapshotCreate creates a named snapshot for nodeID inside rangeID.
+func (e *RangeEngine) SnapshotCreate(ctx context.Context, rangeID, nodeID, snapName string) error {
+	handle, err := e.resolveNodeHandle(ctx, rangeID, nodeID)
+	if err != nil {
+		return err
+	}
+	return e.hv.SnapshotCreate(ctx, handle.ID, snapName)
+}
+
+// SnapshotRevert reverts nodeID inside rangeID to a previously created snapshot.
+func (e *RangeEngine) SnapshotRevert(ctx context.Context, rangeID, nodeID, snapName string) error {
+	handle, err := e.resolveNodeHandle(ctx, rangeID, nodeID)
+	if err != nil {
+		return err
+	}
+	return e.hv.SnapshotRevert(ctx, handle.ID, snapName)
+}
+
+func (e *RangeEngine) resolveNodeHandle(ctx context.Context, rangeID, nodeID string) (domain.VMHandle, error) {
+	rs, err := e.state.GetRange(ctx, rangeID)
+	if err != nil {
+		return domain.VMHandle{}, err
+	}
+	for _, h := range rs.Handles {
+		if h.NodeID == nodeID || h.Name == nodeID || h.ID == nodeID {
+			return h, nil
+		}
+	}
+	return domain.VMHandle{}, fmt.Errorf("engine: node %q not found in range %q", nodeID, rangeID)
+}
+
+// Reconcile compares persisted ranges in StatePort against live libvirt domains and networks.
+func (e *RangeEngine) Reconcile(ctx context.Context) (ReconcileReport, error) {
+	inspector, ok := e.hv.(HypervisorInspector)
+	if !ok {
+		return ReconcileReport{}, fmt.Errorf("engine: hypervisor does not support managed resource inspection")
+	}
+
+	ranges, err := e.state.ListRanges(ctx)
+	if err != nil {
+		return ReconcileReport{}, err
+	}
+	liveDomains, err := inspector.ListManagedDomains(ctx)
+	if err != nil {
+		return ReconcileReport{}, err
+	}
+	liveNets, err := inspector.ListManagedNetworks(ctx)
+	if err != nil {
+		return ReconcileReport{}, err
+	}
+
+	expectedDomNames := make(map[string]struct{})
+	expectedNetNames := make(map[string]struct{})
+	for _, rs := range ranges {
+		for _, h := range rs.Handles {
+			expectedDomNames[h.Name] = struct{}{}
+		}
+		for _, n := range rs.Topology.Networks {
+			expectedNetNames[fmt.Sprintf("meteor-%s-%s", rs.RangeID, n.Name)] = struct{}{}
+		}
+	}
+
+	liveDomMap := make(map[string]domain.VMHandle, len(liveDomains))
+	for _, d := range liveDomains {
+		liveDomMap[d.Name] = d
+	}
+	liveNetMap := make(map[string]struct{}, len(liveNets))
+	for _, n := range liveNets {
+		liveNetMap[n] = struct{}{}
+	}
+
+	report := ReconcileReport{
+		RangesChecked: len(ranges),
+	}
+	for _, rs := range ranges {
+		rangeMissing := false
+		for _, h := range rs.Handles {
+			if _, exists := liveDomMap[h.Name]; !exists {
+				report.MissingDomains = append(report.MissingDomains, h.Name)
+				rangeMissing = true
+			}
+		}
+		for _, n := range rs.Topology.Networks {
+			netName := fmt.Sprintf("meteor-%s-%s", rs.RangeID, n.Name)
+			if _, exists := liveNetMap[netName]; !exists {
+				report.MissingNetworks = append(report.MissingNetworks, netName)
+				rangeMissing = true
+			}
+		}
+		if (rangeMissing && rs.Status == "running") || rs.Status == "provisioning" {
+			rs.Status = "degraded"
+			if saveErr := e.state.SaveRange(ctx, rs); saveErr != nil {
+				return report, fmt.Errorf("engine: mark range %q degraded: %w", rs.RangeID, saveErr)
+			}
+		}
+	}
+	for _, d := range liveDomains {
+		if _, expected := expectedDomNames[d.Name]; !expected {
+			report.OrphanDomains = append(report.OrphanDomains, d)
+		}
+	}
+	for _, n := range liveNets {
+		if _, expected := expectedNetNames[n]; !expected {
+			report.OrphanNetworks = append(report.OrphanNetworks, n)
+		}
+	}
+	return report, nil
 }
 
 func sanitizeRangeID(name string) string {

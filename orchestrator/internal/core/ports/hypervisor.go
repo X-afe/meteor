@@ -10,11 +10,15 @@ import (
 
 // VMSpec describes the resources and image overlay needed to define a VM.
 type VMSpec struct {
-	RangeID       string
-	Node          domain.Node
-	OverlayQCOW2  string
-	SeedISOPath   string
-	ManagementNet string
+	RangeID         string
+	Node            domain.Node
+	OS              string
+	OverlayQCOW2    string
+	SeedISOPath     string
+	VirtIOISOPath   string
+	ManagementNet   string
+	EnforceNWFilter bool
+	EnableTPM       bool
 }
 
 // HypervisorPort abstracts local/remote hypervisor lifecycles, QCOW2 CoW overlays, and SDN isolation.
