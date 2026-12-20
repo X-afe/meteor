@@ -9,8 +9,8 @@
 ## 1. Executive Summary
 
 - **Open Drifts & Bugs:** **0 remaining (`0 P0`, `0 P1`, `0 P2`, `0 P3`)** - all 4 previously open drifts (`DRIFT-P2-01` through `DRIFT-P3-01`) plus 5 additional real-world live-KVM integration bugs uncovered during QEMU/libvirt execution have been resolved and verified.
-- **Verification Baseline:** `make check` (`gofmt`, `go vet`, `golangci-lint` with `0 issues`, `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `schemas/*.json`), `make build-agents` (`x86_64-unknown-linux-musl` + `x86_64-pc-windows-gnu`), Windows `cargo clippy --target x86_64-pc-windows-gnu --all-targets -- -D warnings`, uncached `CGO_ENABLED=0 go test -count=1 ./...`, `go test -race -count=1 ./...`, `19/19` Rust tests, schema parity checks, and isolated live multi-VM KVM/QEMU E2E (`init`, `doctor`, `image import`, `validate`, `apply`, `load` with TLS 1.3 mTLS C2 + TLS 1.3 Wazuh webhook 100% 4-key MTTD correlation, `snapshot create/revert`, `stop`, `destroy`, `cleanup`) all passed.
-- **Windows Media Note:** Live Windows Server 2022 VM boot and AD promotion E2E remain external/pending user-supplied Windows Server 2022 evaluation ISO and `virtio-win.iso` media (verified up through `meteor image build win2022 --dry-run`, `OEMDRV` `autounattend.xml` ISO generation, WinRM HTTPS/NTLM provisioning tests, and `x86_64-pc-windows-gnu` cross-compilation/clippy).
+- **Verification Baseline:** `make check` (`gofmt`, `go vet`, `golangci-lint` with `0 issues`, `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `schemas/*.json`), `make build-agents` (`x86_64-unknown-linux-musl` + `x86_64-pc-windows-gnu`), Windows `cargo clippy --target x86_64-pc-windows-gnu --all-targets -- -D warnings`, uncached `CGO_ENABLED=0 go test -count=1 ./...` (all 13 Go test packages), `go test -race -count=1 ./...`, `25/25` Rust tests, `make proto` zero-diff check, schema parity checks, and isolated live multi-VM KVM/QEMU E2E (`init`, `doctor`, `image import`, `validate`, `apply`, `load` with TLS 1.3 mTLS C2 + TLS 1.3 Wazuh webhook 100% 4-key MTTD correlation, `snapshot create/revert`, `stop`, `destroy`, `cleanup`) all passed.
+- **Windows Media Note:** Live Windows Server 2022 VM boot and AD promotion E2E remain external/pending user-supplied Windows Server 2022 evaluation ISO and `virtio-win.iso` media (verified up through `meteor image build win2022 --dry-run`, `OEMDRV` `autounattend.xml` + `unattend.xml` (`sysprep`) ISO generation, WinRM HTTPS/NTLM and Kerberos wire tests, and `x86_64-pc-windows-gnu` cross-compilation/clippy).
 
 ---
 
@@ -67,7 +67,7 @@ Running real KVM/QEMU guests against host `virtqemud` / `virtnetworkd` / `virtnw
 
 ---
 
-## 4. Verification Summary
+## 4. Verification Summary (2026-12-03 Baseline)
 
 - **Live Multi-VM KVM/QEMU E2E (Ubuntu 24.04 Cloud Guests on Isolated `/tmp/meteor-live-e2e`):**
   - Executed with temporary scoped UFW rule on `mbr-abc81046` (removed immediately afterward; zero persistent host firewall or `~/.meteor` changes).
@@ -102,4 +102,4 @@ A full Phase 1-5 re-audit against `ROADMAP.md` and `docs/adr/0001-initial-archit
    - Upgraded Bubble Tea v2 TUI (`internal/tui/model.go`) with queued-vs-running task tracking, per-task `P`/`R`/`x` controls, accurate `+` prioritize targeting, `[C2:OFFLINE]` disconnect handling, and direct headless adapter tests (`internal/adapters/tui/tui_test.go`).
    - Hardened `TestThreeNodeWazuhLabEndToEnd` to validate unmodified `templates/three-node-wazuh-lab/topology.yaml` and `scenario.yaml` (executing `linux-system-info-discovery` on real `meteor-bot`), exercise real staging + PKI + TLS 1.3 mTLS + TLS 1.3 Bearer webhook + live `ControlStream` `Pause -> Prioritize -> Resume` + run-scoped 4-key MTTD + Bubble Tea v2 TUI rendering.
 4. **Toolchain, Makefile & Gate Alignment:**
-   - Aligned local `mise` `go@1.27.5` binaries (`golangci-lint`, `protoc-gen-go`, `protoc-gen-go-grpc`), added `make stage-artifacts`, aligned `.no-mistakes.yaml` on `agy -p`, and verified full `make check`, `make build-agents`, `make proto` zero-diff, `go test -race -count=1 ./...`, Hexagonal boundary, and `CGO_ENABLED=0` checks.
+   - Aligned local `mise` `go@1.27.5` binaries (`golangci-lint`, `protoc-gen-go`, `protoc-gen-go-grpc`), added `make stage-artifacts`, aligned `.no-mistakes.yaml` on `agy -p`, and verified full `make check` (`25/25` Rust tests, all 13 Go test packages, `golangci-lint` `0 issues`), `make build-agents`, `make proto` zero-diff, `go test -race -count=1 ./...`, Hexagonal boundary, and `CGO_ENABLED=0` checks.
