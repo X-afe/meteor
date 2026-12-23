@@ -1,0 +1,13 @@
+# Default owners for everything in this repository
+* @X-afe/maintainers
+
+# Core orchestrator, Rust agent, Web dashboard, proto, schemas, and CI
+/orchestrator/ @X-afe/maintainers
+/agent/ @X-afe/maintainers
+/web/ @X-afe/maintainers
+/proto/ @X-afe/maintainers
+/schemas/ @X-afe/maintainers
+/.github/ @X-afe/maintainers
+
+# Community topologies and attack scenarios
+/templates/ @X-afe/maintainers @X-afe/contributors
