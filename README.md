@@ -4,6 +4,24 @@
 
 ---
 
+## Architecture at a Glance
+
+```mermaid
+flowchart LR
+    CLI["CLI / Bubble Tea v2 TUI"] --> Core["METEOR Core (Go, CGO=0)"]
+    Web["React 19 Web Dashboard"] -- "REST + WS" --> API["API Server (RBAC)"]
+    API --> Core
+    Core --> HV["HypervisorPort (libvirt / Proxmox / VMware / OpenTofu)"]
+    Core --> Prov["ProvisionerPort (SSH / WinRM / HTTP Staging)"]
+    Core --> Tel["TelemetryPort (Wazuh / ELK / Custom JSONPath)"]
+    Core --> State["StatePort (SQLite / PostgreSQL)"]
+    Core -- "gRPC + mTLS" --> Bot["Rust meteor-bot"]
+    Bot --> Lab["Isolated Range VMs"]
+    FakeInet["Fake Internet (DNS/HTTP/HTTPS)"] -. "Air-gapped C2" .- Lab
+```
+
+---
+
 ## Tech Stack
 
 | Layer | Technology |
@@ -20,6 +38,22 @@
 
 ---
 
+## Documentation Index
+
+| Guide | What It Covers |
+| :--- | :--- |
+| [Getting Started](./docs/GETTING-STARTED.md) | Prerequisites, build, golden images, staging, and full `three-node-wazuh-lab` walkthrough |
+| [Architecture](./docs/ARCHITECTURE.md) | Monorepo map, Hexagonal ports, security/containment model, and Purple Team scoring |
+| [Deployment Guide](./docs/DEPLOYMENT.md) | `.meteor.yaml` configs (libvirt, Proxmox, VMware, OpenTofu), AD/Kerberos, Fake Internet, SIEM webhooks, PostgreSQL + Web Dashboard, API reference, and TUI keys |
+| [Authoring Guides](./docs/AUTHORING-GUIDES.md) | `topology.yaml` & `scenario.yaml` schemas, built-in roles, and community template catalog |
+| [Testing & Troubleshooting](./docs/TESTING-AND-TROUBLESHOOTING.md) | `make check`, CI invariants, local Web dev loop, `meteor doctor`, and common fixes |
+| [Contributing](./CONTRIBUTING.md) | Engineering rules, extension recipes, dual-licensing, and PR checklist |
+| [Roadmap](./docs/ROADMAP.md) | Completed v0.1 MVP and v0.2 platform expansion milestones |
+| [ADRs](./docs/adr/) | [ADR 0001](./docs/adr/0001-initial-architecture.md) and [ADR 0002](./docs/adr/0002-v02-platform-and-adapters.md) architecture decisions |
+| [Audit Drift Report](./docs/AUDIT-DRIFT-REPORT.md) | Architecture and implementation audit history |
+
+---
+
 ## Monorepo Layout
 
 ```text
@@ -30,7 +64,7 @@ meteor/
 ├── proto/          # Shared gRPC .proto definitions
 ├── schemas/        # JSON Schemas validating topology.yaml and scenario.yaml
 ├── templates/      # MIT-licensed community topologies and attack scenarios
-├── docs/           # Architecture Decision Records (ADRs), ROADMAP, and Audit reports
+├── docs/           # Guides, ADRs, ROADMAP, and Audit reports
 └── Makefile        # Unified lint, web, test, build, and check entrypoints
 ```
 
@@ -44,11 +78,10 @@ make build-agents     # Cross-compile static Linux musl and Windows PE meteor-bo
 make stage-artifacts  # Sync built meteor-bot binaries into ~/.meteor/cache/artifacts/
 make build-web        # Build production Web Dashboard SPA into web/dist/
 ./bin/meteor version
+./bin/meteor doctor
 ```
 
-Core CLI subcommands include `init`, `validate`, `image` (`import`, `list`, `build`, `seed-iso --range`), `artifact` (`put`, `list`, `sync`), `apply` (`--hypervisor libvirt|proxmox|vmware|opentofu`, `--ad-auth ntlm|kerberos`, `--krb5-conf`), `load` (`--tui`, `--fake-internet`), `stop`, `destroy`, `snapshot`, `doctor`, `cleanup`, `tui`, `serve` (`--state-dsn`, `--auth-required`, `--web-dir`), `fakeinet start`, and `purple` (`scorecard`, `triage`, `contain`).
-
-See [AGENTS.md](./AGENTS.md), [docs/ROADMAP.md](./docs/ROADMAP.md), [docs/AUDIT-DRIFT-REPORT.md](./docs/AUDIT-DRIFT-REPORT.md), [docs/adr/0001-initial-architecture.md](./docs/adr/0001-initial-architecture.md), and [docs/adr/0002-v02-platform-and-adapters.md](./docs/adr/0002-v02-platform-and-adapters.md) for engineering conventions and architectural decisions.
+Follow [docs/GETTING-STARTED.md](./docs/GETTING-STARTED.md) to import golden images and deploy your first 3-node lab.
 
 ---
 
