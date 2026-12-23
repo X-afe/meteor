@@ -2,7 +2,7 @@
 
 - **Audit Date:** 2026-12-20 (updated from initial 2026-12-03 baseline)
 - **Repository:** `/home/danny/allprojects/meteor` (`main`)
-- **Audited Against:** `AGENTS.md`, `docs/ROADMAP.md`, `docs/adr/0001-initial-architecture.md`, `docs/adr/0002-v02-platform-and-adapters.md`, `README.md`, `.no-mistakes.yaml`, `Makefile`, `.golangci.yml`, `.github/workflows/ci.yml`, `schemas/topology.schema.json`, `schemas/scenario.schema.json`, and original METEOR SRS / Architecture / Security / Risk specifications.
+- **Audited Against:** `AGENTS.md`, `docs/ROADMAP.md`, `docs/adr/0001-initial-architecture.md`, `docs/adr/0002-v02-platform-and-adapters.md`, `README.md`, `Makefile`, `.golangci.yml`, `.github/workflows/ci.yml`, `schemas/topology.schema.json`, `schemas/scenario.schema.json`, and original METEOR SRS / Architecture / Security / Risk specifications.
 
 ---
 
@@ -102,7 +102,7 @@ A full Phase 1-5 re-audit against `ROADMAP.md` and `docs/adr/0001-initial-archit
    - Upgraded Bubble Tea v2 TUI (`internal/tui/model.go`) with queued-vs-running task tracking, per-task `P`/`R`/`x` controls, accurate `+` prioritize targeting, `[C2:OFFLINE]` disconnect handling, and direct headless adapter tests (`internal/adapters/tui/tui_test.go`).
    - Hardened `TestThreeNodeWazuhLabEndToEnd` to validate unmodified `templates/three-node-wazuh-lab/topology.yaml` and `scenario.yaml` (executing `linux-system-info-discovery` on real `meteor-bot`), exercise real staging + PKI + TLS 1.3 mTLS + TLS 1.3 Bearer webhook + live `ControlStream` `Pause -> Prioritize -> Resume` + run-scoped 4-key MTTD + Bubble Tea v2 TUI rendering.
 4. **Toolchain, Makefile & Gate Alignment:**
-   - Aligned local `mise` `go@1.27.5` binaries (`golangci-lint`, `protoc-gen-go`, `protoc-gen-go-grpc`), added `make stage-artifacts`, aligned `.no-mistakes.yaml` on `agy -p`, and verified full `make check` (`25/25` Rust tests, all 13 Go test packages, `golangci-lint` `0 issues`), `make build-agents`, `make proto` zero-diff, `go test -race -count=1 ./...`, Hexagonal boundary, and `CGO_ENABLED=0` checks.
+   - Aligned local `mise` `go@1.27.5` binaries (`golangci-lint`, `protoc-gen-go`, `protoc-gen-go-grpc`), added `make stage-artifacts`, and verified full `make check` (`25/25` Rust tests, all 13 Go test packages, `golangci-lint` `0 issues`), `make build-agents`, `make proto` zero-diff, `go test -race -count=1 ./...`, Hexagonal boundary, and `CGO_ENABLED=0` checks.
 
 ---
 

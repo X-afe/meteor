@@ -18,7 +18,6 @@ tmp/
 .cache/
 
 # Agent / Gate Artifacts
-.no-mistakes/
 .worktrees/
 
 # Go & Rust Build Artifacts

@@ -16,7 +16,6 @@ This file is the **cross-tool source of truth**. Tool-specific bridges (`GEMINI.
 | `templates/` | MIT-licensed reference topologies and Atomic Red Team attack scenarios |
 | `docs/` | `ROADMAP.md`, `AUDIT-DRIFT-REPORT.md`, and Architecture Decision Records (`docs/adr/`) |
 | `.agents/` | Project-local agent rules and skills |
-| `.no-mistakes.yaml` | Quality, review, lint, and test gate configuration |
 | `Makefile` | Unified build, codegen, lint, test, and check entrypoints |
 
 ## Commands
