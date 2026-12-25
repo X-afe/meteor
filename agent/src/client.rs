@@ -160,7 +160,7 @@ async fn build_mtls_channel(
     }
     let client_key = PrivateKeyDer::from_pem_slice(&key_pem)?;
 
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(crypto_provider());
     let mut tls_cfg = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_root_certificates(roots)
@@ -187,6 +187,16 @@ async fn build_mtls_channel(
         .await?;
 
     Ok(channel)
+}
+
+/// Returns the `ring` provider used for all agent TLS.
+///
+/// rustls 0.23.48 deprecated it because `ring` has no post-quantum key exchange.
+/// It is kept deliberately: `aws-lc-rs` would bring a heavier native build to the
+/// musl and MinGW cross-compiled agents.
+#[allow(deprecated)]
+pub fn crypto_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
 }
 
 fn resolve_connect_target(uri: &Uri) -> Result<(String, u16), std::io::Error> {
