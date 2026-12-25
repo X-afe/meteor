@@ -25,7 +25,7 @@ jobs:
       - name: Install cross-compilation & image tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y musl-tools gcc-mingw-w64-x86-64 qemu-utils
+          sudo apt-get install -y musl-tools gcc-mingw-w64-x86-64 qemu-utils protobuf-compiler
       - name: Run golangci-lint
         uses: golangci/golangci-lint-action@v9
         with:
