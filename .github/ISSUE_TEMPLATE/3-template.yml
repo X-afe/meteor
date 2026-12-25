@@ -1,0 +1,91 @@
+name: Template
+description: Propose a lab topology or attack scenario, or fix an existing one.
+title: '[Template] '
+labels: ['type:template', 'area:templates', 'status:triage']
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Read the [authoring guide](https://github.com/X-afe/meteor/blob/main/docs/AUTHORING-GUIDES.md) first. Everything in `templates/` is MIT-licensed.
+        Templates are for isolated labs you own or are authorized to use.
+
+  - type: dropdown
+    id: request
+    attributes:
+      label: Request
+      options:
+        - 'New: topology'
+        - 'New: scenario'
+        - 'New: topology and scenario'
+        - 'Fix: does not validate or deploy'
+        - 'Fix: wrong technique, expected rule or detection'
+        - 'Change: improve an existing template'
+    validations:
+      required: true
+
+  - type: input
+    id: template
+    attributes:
+      label: Template
+      description: Folder in `templates/`, or the name you propose.
+      placeholder: 'three-node-wazuh-lab'
+    validations:
+      required: true
+
+  - type: textarea
+    id: goal
+    attributes:
+      label: Goal
+      description: What the lab teaches or tests, or what is wrong today.
+    validations:
+      required: true
+
+  - type: textarea
+    id: content
+    attributes:
+      label: Nodes, networks and techniques
+      description: Node roles and OS, segments, and MITRE ATT&CK technique IDs with their Atomic Red Team tests.
+      placeholder: |
+        - dc01: Windows Server 2022, domain controller
+        - siem01: Ubuntu, Wazuh
+        - T1087.002: Domain Account Discovery
+    validations:
+      required: true
+
+  - type: textarea
+    id: detections
+    attributes:
+      label: Expected detections
+      description: SIEM provider and the rule IDs that should fire.
+    validations:
+      required: false
+
+  - type: input
+    id: resources
+    attributes:
+      label: Resources
+      description: Total vCPU, RAM and disk.
+      placeholder: '8 vCPU, 16 GB RAM, 120 GB disk'
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: rules
+    attributes:
+      label: Template rules
+      options:
+        - label: The content is mine or MIT-compatible, and holds no license key, real credential or real target
+          required: true
+
+  - type: textarea
+    id: done
+    attributes:
+      label: Definition of Done
+      description: Keep this list; it is checked before closing.
+      value: |
+        - [ ] `meteor validate` passes on the topology and scenario
+        - [ ] `metadata.license` is `MIT`
+        - [ ] Deployed once end to end, or the PR says it was not
+        - [ ] Row added to the catalog in `docs/AUTHORING-GUIDES.md`
+    validations:
+      required: true

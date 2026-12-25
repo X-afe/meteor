@@ -1,0 +1,89 @@
+name: Spike
+description: A time-boxed investigation that answers one question.
+title: '[Spike] '
+labels: ['type:spike', 'status:triage']
+body:
+  - type: markdown
+    attributes:
+      value: |
+        A spike produces an answer, not code to merge. It ends in a decision or in new tasks.
+
+  - type: textarea
+    id: question
+    attributes:
+      label: Question
+      placeholder: |
+        Can nwfilter rules be replaced by nftables without losing per-VM isolation?
+    validations:
+      required: true
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Why now
+      description: What it blocks, and the related issue or ADR.
+    validations:
+      required: true
+
+  - type: textarea
+    id: approach
+    attributes:
+      label: Approach
+      description: Prototype, benchmark, reading docs, test on a real hypervisor...
+    validations:
+      required: true
+
+  - type: textarea
+    id: success
+    attributes:
+      label: Success criteria
+      description: Measurable when possible.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: timebox
+    attributes:
+      label: Time box
+      options:
+        - 'Half a day'
+        - '1 day'
+        - '2 days'
+        - '3 days or more (split it if possible)'
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      multiple: true
+      options:
+        - 'engine: orchestrator core, ports, config, JSON schemas, scoring'
+        - 'hypervisor: libvirt, Proxmox, VMware, OpenTofu adapters and images'
+        - 'provisioner: SSH, WinRM, HTTP staging, PKI'
+        - 'telemetry: SIEM webhooks and normalizers'
+        - 'c2: gRPC server and proto contract'
+        - 'fakeinet: fake Internet DNS and HTTP responder'
+        - 'api: REST and WebSocket server, auth, state stores'
+        - 'cli: meteor commands and TUI'
+        - 'agent: meteor-bot Rust agent'
+        - 'web: React dashboard'
+        - 'templates: community topologies and scenarios'
+        - 'docs: guides, roadmap, ADRs'
+        - 'ci: workflows, tooling, dependencies'
+    validations:
+      required: true
+
+  - type: textarea
+    id: done
+    attributes:
+      label: Definition of Done
+      description: Keep this list; it is checked before closing.
+      value: |
+        - [ ] Findings written in this issue (numbers, links, versions)
+        - [ ] Recommendation: go, no-go or follow-up
+        - [ ] ADR drafted or follow-up issues created
+        - [ ] Prototype deleted or kept on a branch, never merged as is
+    validations:
+      required: true

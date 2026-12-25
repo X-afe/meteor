@@ -1,0 +1,32 @@
+name: PR title
+
+# PRs are squash-merged, so the PR title becomes the commit message on main. This runs apart from CI
+# so that editing the title does not run the whole test suite again.
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+
+permissions: {}
+
+concurrency:
+  group: pr-title-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  # Not named "check": that is the CI job the "Protect main" ruleset requires.
+  pr-title:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Conventional Commits
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }} # never inline in the script (injection)
+        run: |
+          types='build|chore|ci|docs|feat|fix|perf|refactor|revert|style|test'
+          pattern="^($types)(\([a-z0-9.-]+(,[a-z0-9.-]+)*\))?!?: [^[:space:]].*$"
+          if [[ ! "$PR_TITLE" =~ $pattern ]]; then
+            echo "::error::The PR title must follow Conventional Commits: type(scope): subject"
+            echo "Allowed types: ${types//|/, }"
+            echo "Examples: feat(hypervisor): add Hyper-V adapter / fix(c2,agent): resume paused tasks"
+            exit 1
+          fi
