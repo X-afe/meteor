@@ -357,6 +357,73 @@ func TestRangeEngineApplyRollbackOnFailure(t *testing.T) {
 	}
 }
 
+func TestRangeEngineApplyRefusesExistingRange(t *testing.T) {
+	ctx := context.Background()
+	hv := newFakeHypervisor()
+	st := newFakeState()
+	assets := &fakeAssets{}
+	eng := NewRangeEngine(hv, st, assets)
+
+	live, err := eng.Apply(ctx, sampleTopology())
+	if err != nil {
+		t.Fatalf("first Apply failed: %v", err)
+	}
+	prepared := len(assets.prepared)
+
+	// A later step would fail and roll back: the live range must not be touched.
+	hv.failCreateVMNode = "target-win01"
+	sameID := sampleTopology()
+	sameID.Metadata.Name = "three-node LAB" // different name, same range ID
+	for _, topo := range []domain.Topology{sampleTopology(), sameID} {
+		_, err := eng.Apply(ctx, topo)
+		if !errors.Is(err, ErrRangeExists) {
+			t.Fatalf("Apply(%q): expected ErrRangeExists, got %v", topo.Metadata.Name, err)
+		}
+		if !strings.Contains(err.Error(), "Three Node Lab") {
+			t.Fatalf("expected error to name the existing topology, got %v", err)
+		}
+	}
+
+	if len(hv.destroyedVMs) != 0 || len(hv.destroyedNets) != 0 || len(assets.cleaned) != 0 {
+		t.Fatalf("live range was rolled back: vms=%v nets=%v assets=%v", hv.destroyedVMs, hv.destroyedNets, assets.cleaned)
+	}
+	if len(assets.prepared) != prepared {
+		t.Fatalf("live range disks were prepared again: %v", assets.prepared)
+	}
+	if got, err := st.GetRange(ctx, live.RangeID); err != nil || got.Status != "running" {
+		t.Fatalf("expected live range still running, got %+v err=%v", got, err)
+	}
+
+	// After an explicit destroy, the same topology can be applied again.
+	hv.failCreateVMNode = ""
+	if err := eng.Destroy(ctx, live.RangeID); err != nil {
+		t.Fatalf("Destroy failed: %v", err)
+	}
+	if _, err := eng.Apply(ctx, sampleTopology()); err != nil {
+		t.Fatalf("Apply after Destroy failed: %v", err)
+	}
+}
+
+type unreadableState struct{ *fakeState }
+
+func (unreadableState) GetRange(context.Context, string) (ports.RangeState, error) {
+	return ports.RangeState{}, errors.New("simulated state read error")
+}
+
+func TestRangeEngineApplyStopsWhenStateIsUnreadable(t *testing.T) {
+	hv := newFakeHypervisor()
+	assets := &fakeAssets{}
+	eng := NewRangeEngine(hv, unreadableState{newFakeState()}, assets)
+
+	_, err := eng.Apply(context.Background(), sampleTopology())
+	if err == nil || !strings.Contains(err.Error(), "simulated state read error") {
+		t.Fatalf("expected state read error, got %v", err)
+	}
+	if len(hv.networks) != 0 || len(assets.prepared) != 0 || len(assets.cleaned) != 0 {
+		t.Fatalf("Apply touched resources without knowing whether the range exists")
+	}
+}
+
 type fakeRangeProvisioner struct {
 	provisioned []string
 	fail        bool

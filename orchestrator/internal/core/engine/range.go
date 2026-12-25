@@ -48,6 +48,9 @@ type ReconcileReport struct {
 	OrphanNetworks  []string
 }
 
+// ErrRangeExists is returned by Apply when the topology name maps to a range that is already recorded.
+var ErrRangeExists = errors.New("engine: range already exists")
+
 // RangeEngine orchestrates cyber range deployments, stops, and teardowns across Hexagonal ports.
 type RangeEngine struct {
 	hv          ports.HypervisorPort
@@ -72,6 +75,8 @@ func (e *RangeEngine) SetProvisioner(p RangeProvisioner) {
 
 // Apply provisions isolated networks, per-node CoW overlays and seed ISOs, VMs, and state persistence.
 // If any step fails, Apply rolls back created VMs, networks, and generated range assets.
+// Apply refuses a range ID that is already recorded: its VMs, networks, and assets share the same
+// names, so a rollback would destroy the existing range.
 func (e *RangeEngine) Apply(ctx context.Context, topo domain.Topology) (ports.RangeState, error) {
 	if e.hv == nil || e.state == nil || e.assets == nil {
 		return ports.RangeState{}, fmt.Errorf("engine: RangeEngine requires non-nil hypervisor, state, and asset preparer")
@@ -80,6 +85,17 @@ func (e *RangeEngine) Apply(ctx context.Context, topo domain.Topology) (ports.Ra
 	rangeID := sanitizeRangeID(topo.Metadata.Name)
 	if rangeID == "" {
 		return ports.RangeState{}, fmt.Errorf("engine: topology metadata.name must produce a non-empty range ID")
+	}
+
+	existing, err := e.state.GetRange(ctx, rangeID)
+	if err == nil {
+		return ports.RangeState{}, fmt.Errorf(
+			"%w: %q (created from topology %q, status=%s): destroy it first, or change metadata.name",
+			ErrRangeExists, rangeID, existing.Name, existing.Status,
+		)
+	}
+	if !errors.Is(err, ports.ErrNotFound) {
+		return ports.RangeState{}, fmt.Errorf("engine: check existing range %q: %w", rangeID, err)
 	}
 
 	networksMap := make(map[string]domain.Network, len(topo.Networks))
