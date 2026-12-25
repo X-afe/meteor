@@ -23,7 +23,7 @@ fn startup_banner() -> String {
 
 #[tokio::main]
 async fn main() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = client::crypto_provider().install_default();
 
     tracing_subscriber::fmt()
         .with_env_filter(
