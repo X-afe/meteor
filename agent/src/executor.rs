@@ -6,8 +6,12 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
 
 use crate::art::RunExecutor;
+
+/// Time left to read the last output once the process tree is killed.
+const DRAIN_GRACE: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LogChunk {
@@ -24,6 +28,9 @@ pub struct ExecutionOutcome {
 
 /// Executes a resolved command asynchronously, streaming stdout/stderr lines and
 /// honoring both timeout and immediate process-tree abort cancellation.
+///
+/// The command is finished when its shell has exited and its output is closed. A background
+/// process that keeps the output open is therefore still covered by the timeout and the abort.
 pub async fn run_command(
     executor: RunExecutor,
     command: &str,
@@ -52,69 +59,60 @@ pub async fn run_command(
     #[cfg(windows)]
     let mut job_guard = assign_kill_on_close_job(&child);
 
-    let stdout_task = child
-        .stdout
-        .take()
-        .map(|s| tokio::spawn(pump_lines(s, "stdout", log_tx.clone())));
-    let stderr_task = child
-        .stderr
-        .take()
-        .map(|s| tokio::spawn(pump_lines(s, "stderr", log_tx)));
+    // `child.id()` is None once the shell is reaped, but its process group can outlive it.
+    let pid = child.id();
+    let mut pumps: Vec<JoinHandle<()>> = Vec::with_capacity(2);
+    if let Some(out) = child.stdout.take() {
+        pumps.push(tokio::spawn(pump_lines(out, "stdout", log_tx.clone())));
+    }
+    if let Some(err) = child.stderr.take() {
+        pumps.push(tokio::spawn(pump_lines(err, "stderr", log_tx)));
+    }
 
-    let outcome = match timeout {
-        Some(limit) => {
-            tokio::select! {
-                _ = &mut abort_rx => {
-                    #[cfg(windows)]
-                    kill_process_tree(&mut child, job_guard.as_mut()).await;
-                    #[cfg(not(windows))]
-                    kill_process_tree(&mut child).await;
-                    ExecutionOutcome {
-                        exit_code: -1,
-                        error_message: "aborted by C2 control action".to_string(),
-                        aborted: true,
-                    }
-                }
-                _ = tokio::time::sleep(limit) => {
-                    #[cfg(windows)]
-                    kill_process_tree(&mut child, job_guard.as_mut()).await;
-                    #[cfg(not(windows))]
-                    kill_process_tree(&mut child).await;
-                    ExecutionOutcome {
-                        exit_code: -1,
-                        error_message: format!("execution timed out after {}s", limit.as_secs()),
-                        aborted: false,
-                    }
-                }
-                status = child.wait() => status_to_outcome(status),
+    let deadline = async {
+        match timeout {
+            Some(limit) => {
+                tokio::time::sleep(limit).await;
+                limit
             }
-        }
-        None => {
-            tokio::select! {
-                _ = &mut abort_rx => {
-                    #[cfg(windows)]
-                    kill_process_tree(&mut child, job_guard.as_mut()).await;
-                    #[cfg(not(windows))]
-                    kill_process_tree(&mut child).await;
-                    ExecutionOutcome {
-                        exit_code: -1,
-                        error_message: "aborted by C2 control action".to_string(),
-                        aborted: true,
-                    }
-                }
-                status = child.wait() => status_to_outcome(status),
-            }
+            None => std::future::pending().await,
         }
     };
 
-    if let Some(t) = stdout_task {
-        let _ = t.await;
-    }
-    if let Some(t) = stderr_task {
-        let _ = t.await;
+    let interrupted = tokio::select! {
+        _ = &mut abort_rx => ExecutionOutcome {
+            exit_code: -1,
+            error_message: "aborted by C2 control action".to_string(),
+            aborted: true,
+        },
+        limit = deadline => ExecutionOutcome {
+            exit_code: -1,
+            error_message: format!("execution timed out after {}s", limit.as_secs()),
+            aborted: false,
+        },
+        status = async {
+            let status = child.wait().await;
+            for pump in &mut pumps {
+                let _ = pump.await;
+            }
+            status
+        } => return status_to_outcome(status),
+    };
+
+    #[cfg(windows)]
+    kill_process_tree(&mut child, pid, job_guard.as_mut()).await;
+    #[cfg(not(windows))]
+    kill_process_tree(&mut child, pid).await;
+
+    // A process that left the group survives the kill and can keep the output open: stop reading.
+    let grace = tokio::time::Instant::now() + DRAIN_GRACE;
+    for pump in &mut pumps {
+        if !pump.is_finished() && tokio::time::timeout_at(grace, &mut *pump).await.is_err() {
+            pump.abort();
+        }
     }
 
-    outcome
+    interrupted
 }
 
 #[cfg(windows)]
@@ -185,10 +183,14 @@ fn assign_kill_on_close_job(child: &Child) -> Option<WindowsJob> {
     }
 }
 
-async fn kill_process_tree(child: &mut Child, #[cfg(windows)] job: Option<&mut WindowsJob>) {
+async fn kill_process_tree(
+    child: &mut Child,
+    pid: Option<u32>,
+    #[cfg(windows)] job: Option<&mut WindowsJob>,
+) {
     #[cfg(unix)]
     {
-        if let Some(pid) = child.id()
+        if let Some(pid) = pid
             && let Ok(pgid) = i32::try_from(pid)
             && pgid > 0
         {
@@ -206,7 +208,7 @@ async fn kill_process_tree(child: &mut Child, #[cfg(windows)] job: Option<&mut W
     #[cfg(windows)]
     {
         let killed_by_job = job.map(WindowsJob::terminate).unwrap_or(false);
-        if !killed_by_job && let Some(pid) = child.id() {
+        if !killed_by_job && let Some(pid) = pid {
             let _ = Command::new("taskkill")
                 .args(["/F", "/T", "/PID", &pid.to_string()])
                 .stdout(Stdio::null())
@@ -262,12 +264,27 @@ async fn pump_lines<R>(reader: R, stream_name: &'static str, tx: mpsc::Sender<Lo
 where
     R: AsyncRead + Unpin,
 {
-    let mut lines = BufReader::new(reader).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
+    // Commands can print any bytes (OEM code pages, binary files): replace what is not UTF-8
+    // instead of stopping, which would lose the rest and close the pipe under the process.
+    let mut reader = BufReader::new(reader);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        match reader.read_until(b'\n', &mut line).await {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        if line.last() == Some(&b'\n') {
+            line.pop();
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
+        }
+        let chunk = String::from_utf8_lossy(&line).into_owned();
         if tx
             .send(LogChunk {
                 stream: stream_name,
-                chunk: line,
+                chunk,
             })
             .await
             .is_err()
@@ -394,6 +411,63 @@ mod tests {
         .await;
 
         assert_ne!(outcome.exit_code, 0);
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn keeps_output_after_non_utf8_bytes() {
+        let (tx, mut rx) = mpsc::channel(16);
+        let (_abort_tx, abort_rx) = oneshot::channel();
+        let outcome = run_command(
+            RunExecutor::Bash,
+            r"printf 'first\ncaf\351\r\nlast\n'",
+            Some(Duration::from_secs(5)),
+            tx,
+            abort_rx,
+        )
+        .await;
+
+        assert_eq!(outcome.exit_code, 0, "{}", outcome.error_message);
+        let mut chunks = Vec::new();
+        while let Ok(item) = rx.try_recv() {
+            chunks.push(item.chunk);
+        }
+        assert_eq!(chunks, ["first", "caf\u{fffd}", "last"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn timeout_covers_background_process_holding_output() {
+        let (tx, _rx) = mpsc::channel(8);
+        let (_abort_tx, abort_rx) = oneshot::channel();
+        let started = std::time::Instant::now();
+        let outcome = run_command(
+            RunExecutor::Bash,
+            "sleep 30 &",
+            Some(Duration::from_millis(500)),
+            tx,
+            abort_rx,
+        )
+        .await;
+
+        assert!(outcome.error_message.contains("timed out"));
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn abort_covers_background_process_holding_output() {
+        let (tx, _rx) = mpsc::channel(8);
+        let (abort_tx, abort_rx) = oneshot::channel();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let _ = abort_tx.send(());
+        });
+
+        let started = std::time::Instant::now();
+        let outcome = run_command(RunExecutor::Bash, "sleep 30 &", None, tx, abort_rx).await;
+
+        assert!(outcome.aborted);
         assert!(started.elapsed() < Duration::from_secs(2));
     }
 }
