@@ -7,7 +7,7 @@ body:
     id: priority
     attributes:
       label: Priority
-      description: Leave empty when it is not decided yet.
+      description: Leave empty when it is not decided yet. Maintainers apply the priority:* label during triage.
       options:
         - 'P0: required for the next release'
         - 'P1: should be in the next release'

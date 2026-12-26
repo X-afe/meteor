@@ -1,10 +1,12 @@
 name: Issue labels
 
-# Turns the Area, Priority and Severity answers of the issue forms into labels. An answer like
+# Turns the Area answer (and Severity on bug creation) of the issue forms into labels. An answer like
 # "agent: meteor-bot Rust agent" becomes "area:agent". Labels that do not exist are skipped: the list
-# lives in .github/labels.json.
-# - opened: every answer is applied.
-# - edited: only the answers that changed are applied, so labels set by hand survive other edits.
+# lives in .github/labels.json. Priority is strictly maintainer-assigned via labels.
+# - opened: area answers and severity (for type:bug with no severity:* label yet) are applied.
+#   If a maintainer already added priority:* before this run finishes, status:triage is removed.
+# - edited: only changed area answers are applied, so labels set by hand survive other edits;
+#   priority:* and severity:* are never added, overwritten, or removed from body edits.
 # - labeled: status:triage goes away once someone sets the priority (and a bug has a severity).
 #   Labels added by this workflow do not trigger it: a form answer alone does not count as triage.
 on:
@@ -19,55 +21,129 @@ jobs:
     if: >-
       github.event.action == 'opened' ||
       (github.event.action == 'edited' && github.event.changes.body)
+    concurrency:
+      group: issue-labels-label-${{ github.event.issue.number }}
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
-            const prefixes = { Area: 'area', Priority: 'priority', Severity: 'severity' };
+            const prefixes = { Area: 'area', Severity: 'severity' };
             const parse = (body) => {
-              const answers = { area: new Set(), priority: new Set(), severity: new Set() };
-              for (const section of (body ?? '').split(/^### /m).slice(1)) {
-                const [heading, ...lines] = section.split('\n');
-                const answer = lines.join('\n').trim();
-                const prefix = prefixes[heading.trim()];
-                if (!prefix) continue;
-                for (const [, token] of answer.matchAll(/(?:^|, )([A-Za-z0-9-]+):/g)) {
-                  answers[prefix].add(`${prefix}:${token}`);
+              const answers = { area: new Set(), severity: new Set() };
+              const lines = (body ?? '').replace(/\r\n?/g, '\n').split('\n');
+              let fence = null;
+              let currentPrefix = null;
+              let expectingAnswer = false;
+
+              for (const line of lines) {
+                if (fence) {
+                  const closeMatch = line.match(/^ {0,3}(`+|~+)[ \t]*$/);
+                  if (closeMatch && closeMatch[1][0] === fence.char && closeMatch[1].length >= fence.len) {
+                    fence = null;
+                  }
+                  continue;
+                }
+                const openMatch = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+                if (openMatch && (openMatch[1][0] === '~' || !openMatch[2].includes('`'))) {
+                  fence = { char: openMatch[1][0], len: openMatch[1].length };
+                  expectingAnswer = false;
+                  continue;
+                }
+                const headingMatch = line.match(/^ {0,3}(#{1,6})(?:[ \t]+(.*)|[ \t]*)$/);
+                if (headingMatch) {
+                  const heading = headingMatch[1] === '###' ? (headingMatch[2] ?? '').trim() : '';
+                  currentPrefix = Object.hasOwn(prefixes, heading) ? prefixes[heading] : null;
+                  expectingAnswer = currentPrefix !== null;
+                  continue;
+                }
+                if (!expectingAnswer) continue;
+                const trimmed = line.trim();
+                if (trimmed === '') continue;
+                expectingAnswer = false;
+                if (currentPrefix === 'severity') {
+                  const match = trimmed.match(/^([A-Za-z0-9-]+):/);
+                  if (match) answers.severity.add(`severity:${match[1]}`);
+                } else {
+                  for (const [, token] of trimmed.matchAll(/(?:^|, )([A-Za-z0-9-]+):/g)) {
+                    answers[currentPrefix].add(`${currentPrefix}:${token}`);
+                  }
                 }
               }
               return answers;
             };
+
             const issue_number = context.payload.issue.number;
+            const action = context.payload.action;
             const before = parse(context.payload.changes?.body?.from);
             const after = parse(context.payload.issue.body);
+
+            const removeLabelIfPresent = async (name) => {
+              try {
+                await github.rest.issues.removeLabel({ ...context.repo, issue_number, name });
+              } catch (error) {
+                if (error?.status !== 404) throw error;
+              }
+            };
 
             const existing = await github.paginate(github.rest.issues.listLabelsForRepo, {
               ...context.repo,
               per_page: 100,
             });
             const names = new Set(existing.map((label) => label.name));
-            const current = context.payload.issue.labels.map((label) => label.name);
+            const currentLabels = await github.paginate(github.rest.issues.listLabelsOnIssue, {
+              ...context.repo,
+              issue_number,
+              per_page: 100,
+            });
+            const current = currentLabels.map((label) => label.name);
             const add = [];
             const remove = [];
-            for (const prefix of Object.values(prefixes)) {
-              const wanted = [...after[prefix]].filter((name) => names.has(name));
-              const same =
-                after[prefix].size === before[prefix].size &&
-                [...after[prefix]].every((name) => before[prefix].has(name));
-              if (same) continue;
-              add.push(...wanted.filter((name) => !current.includes(name)));
-              // An issue has one priority and one severity, but can keep areas added by hand.
-              const replaced = (name) =>
-                prefix === 'area' ? before.area.has(name) : wanted.length > 0 && name.startsWith(`${prefix}:`);
-              remove.push(...current.filter((name) => replaced(name) && !after[prefix].has(name)));
+
+            const wantedAreas = [...after.area].filter((name) => names.has(name));
+            const sameAreas =
+              after.area.size === before.area.size &&
+              [...after.area].every((name) => before.area.has(name));
+            if (!sameAreas) {
+              add.push(...wantedAreas.filter((name) => !current.includes(name)));
+              remove.push(...current.filter((name) => before.area.has(name) && !after.area.has(name)));
             }
+
+            // Priority is strictly maintainer-assigned via labels. Severity is only applied
+            // when a bug is first opened and has no severity:* label yet.
+            const wantedSeverities = [...after.severity].filter((name) => names.has(name));
+            const addedSeverity =
+              action === 'opened' &&
+              current.includes('type:bug') &&
+              !current.some((name) => name.startsWith('severity:')) &&
+              wantedSeverities.length === 1;
+            if (addedSeverity) {
+              add.push(wantedSeverities[0]);
+            }
+
             if (add.length > 0) {
               await github.rest.issues.addLabels({ ...context.repo, issue_number, labels: add });
             }
             for (const name of remove) {
-              await github.rest.issues.removeLabel({ ...context.repo, issue_number, name });
+              await removeLabelIfPresent(name);
+            }
+
+            // Close the opened -> labeled race: GITHUB_TOKEN writes do not re-trigger triaged,
+            // so re-check after adding severity:* in case a maintainer already set priority:*.
+            if (addedSeverity) {
+              const latest = await github.paginate(github.rest.issues.listLabelsOnIssue, {
+                ...context.repo,
+                issue_number,
+                per_page: 100,
+              });
+              const latestNames = latest.map((label) => label.name);
+              const has = (prefix) => latestNames.some((name) => name.startsWith(prefix));
+              const triaged = has('priority:') && (has('severity:') || !latestNames.includes('type:bug'));
+              if (triaged && latestNames.includes('status:triage')) {
+                await removeLabelIfPresent('status:triage');
+              }
             }
 
   triaged:
@@ -82,7 +158,7 @@ jobs:
         with:
           script: |
             const issue_number = context.payload.issue.number;
-            const { data: labels } = await github.rest.issues.listLabelsOnIssue({
+            const labels = await github.paginate(github.rest.issues.listLabelsOnIssue, {
               ...context.repo,
               issue_number,
               per_page: 100,
@@ -91,5 +167,9 @@ jobs:
             const has = (prefix) => names.some((name) => name.startsWith(prefix));
             const triaged = has('priority:') && (has('severity:') || !names.includes('type:bug'));
             if (triaged && names.includes('status:triage')) {
-              await github.rest.issues.removeLabel({ ...context.repo, issue_number, name: 'status:triage' });
+              try {
+                await github.rest.issues.removeLabel({ ...context.repo, issue_number, name: 'status:triage' });
+              } catch (error) {
+                if (error?.status !== 404) throw error;
+              }
             }

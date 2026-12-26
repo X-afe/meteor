@@ -69,8 +69,8 @@ Run `make check && make build-agents` once to confirm a green baseline before ed
 ## 4. Issues, Labels, and PR Titles
 
 - Open issues with one of the forms (bug, feature, template, task, spike, decision, docs). Report security flaws [privately](https://github.com/X-afe/meteor/security/advisories/new), never in an issue.
-- The **Area**, **Priority**, and **Severity** answers become labels (`.github/workflows/issue-labels.yml`). A new issue keeps `status:triage` until a maintainer sets its `priority:*` label, plus `severity:*` for a bug.
-- PRs are squash-merged, so the PR title becomes the commit message. It must follow Conventional Commits: `type(scope): subject`, for example `fix(c2,agent): resume paused tasks`. Use the area names as scopes.
+- The **Area** answers (and **Severity** when a bug is first opened without a `severity:*` label) become labels (`.github/workflows/issue-labels.yml`). Body edits never add, overwrite, or remove `priority:*` or `severity:*` labels, and `priority:*` is strictly assigned by maintainers via labels. A new issue keeps `status:triage` until a maintainer sets its `priority:*` label, plus `severity:*` for a bug.
+- PRs are squash-merged, so the PR title becomes the commit message. It must follow Conventional Commits: `type(scope): subject`, for example `fix(c2,agent): resume paused tasks`, or GitHub's default `Revert "<title>"`. Use the area names as scopes.
 - Labels are listed in `.github/labels.json`. After changing that file, a maintainer applies it (this creates and updates labels, and deletes none):
 
 ```bash
