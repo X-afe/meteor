@@ -278,6 +278,91 @@ func (s *Server) handleListRanges(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+type setRangeOwnerRequest struct {
+	OwnerID  string `json:"owner_id"`
+	Username string `json:"username"`
+}
+
+func (s *Server) handleSetRangeOwner(w http.ResponseWriter, r *http.Request) {
+	rangeID := r.PathValue("id")
+
+	var req setRangeOwnerRequest
+	if err := decodeJSONBody(w, r, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	ownerID := strings.TrimSpace(req.OwnerID)
+	username := strings.TrimSpace(req.Username)
+	if ownerID == "" && username == "" {
+		writeJSONError(w, http.StatusBadRequest, "owner_id or username is required")
+		return
+	}
+
+	var (
+		targetUser *domain.UserRecord
+		err        error
+	)
+	if ownerID != "" {
+		targetUser, err = s.store.GetUserByID(r.Context(), ownerID)
+		if err != nil {
+			if errors.Is(err, ports.ErrNotFound) {
+				writeJSONError(w, http.StatusNotFound, fmt.Sprintf("user %q not found", ownerID))
+				return
+			}
+			writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("lookup user %q: %v", ownerID, err))
+			return
+		}
+		if username != "" && targetUser.Username != username {
+			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("owner_id %q does not match username %q", ownerID, username))
+			return
+		}
+	} else {
+		targetUser, err = s.store.GetUserByUsername(r.Context(), username)
+		if err != nil {
+			if errors.Is(err, ports.ErrNotFound) {
+				writeJSONError(w, http.StatusNotFound, fmt.Sprintf("user %q not found", username))
+				return
+			}
+			writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("lookup user %q: %v", username, err))
+			return
+		}
+	}
+
+	if targetUser.Disabled {
+		writeJSONError(w, http.StatusConflict, fmt.Sprintf("cannot assign disabled user %q as range owner", targetUser.Username))
+		return
+	}
+
+	updated, err := s.store.SetRangeOwner(r.Context(), rangeID, targetUser.ID)
+	if err != nil {
+		if errors.Is(err, ports.ErrNotFound) {
+			writeJSONError(w, http.StatusNotFound, fmt.Sprintf("range %q not found", rangeID))
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("update range owner: %v", err))
+		return
+	}
+
+	summary := summarizeRange(updated, false)
+	s.hub.Publish(EventFrame{
+		Type:    EventRangeUpdated,
+		RangeID: rangeID,
+		Payload: map[string]any{
+			"range": summary,
+		},
+	})
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"range": summary,
+		"owner": map[string]any{
+			"id":       targetUser.ID,
+			"username": targetUser.Username,
+			"role":     targetUser.Role,
+		},
+	})
+}
+
 func (s *Server) handleGetRange(w http.ResponseWriter, r *http.Request) {
 	user, _ := authUserFromContext(r.Context())
 	rangeID := r.PathValue("id")

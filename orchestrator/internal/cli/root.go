@@ -84,6 +84,7 @@ func NewRootCmd(version string) *cobra.Command {
 		newCleanupCmd(v),
 		newTUICmd(v),
 		newServeCmd(v),
+		newRangeCmd(v),
 		newFakeInetCmd(v),
 		newPurpleCmd(v),
 	)

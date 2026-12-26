@@ -203,6 +203,16 @@ func (s *fakeState) ListRangesByOwner(_ context.Context, ownerID string) ([]doma
 	return out, nil
 }
 
+func (s *fakeState) SetRangeOwner(_ context.Context, rangeID, ownerID string) (ports.RangeState, error) {
+	r, ok := s.ranges[rangeID]
+	if !ok {
+		return ports.RangeState{}, ports.ErrNotFound
+	}
+	r.OwnerID = strings.TrimSpace(ownerID)
+	s.ranges[rangeID] = r
+	return r, nil
+}
+
 func (s *fakeState) RecordTriage(_ context.Context, _, _, _, _ string, _ time.Time) (*domain.MTTDRecord, error) {
 	return nil, ports.ErrNotFound
 }
@@ -213,6 +223,10 @@ func (s *fakeState) RecordContainment(_ context.Context, _, _, _, _ string, _ ti
 
 func (s *fakeState) UpsertUser(_ context.Context, _ *domain.UserRecord) error {
 	return nil
+}
+
+func (s *fakeState) GetUserByID(_ context.Context, _ string) (*domain.UserRecord, error) {
+	return nil, ports.ErrNotFound
 }
 
 func (s *fakeState) GetUserByUsername(_ context.Context, _ string) (*domain.UserRecord, error) {
@@ -502,5 +516,38 @@ func TestRangeEngineApplyEnforceNWFilterByEgressPolicy(t *testing.T) {
 		if h.NodeID == "dual-homed-deny" && !spec.EnforceNWFilter {
 			t.Fatalf("expected EnforceNWFilter=true for node attached to deny-net")
 		}
+	}
+}
+
+func TestRangeEngineApplyPersistsOwnerID(t *testing.T) {
+	hv := newFakeHypervisor()
+	st := newFakeState()
+	assets := &fakeAssets{}
+	eng := NewRangeEngine(hv, st, assets)
+	eng.SetOwner("usr_alice")
+
+	topo := sampleTopology()
+	rs, err := eng.Apply(context.Background(), topo)
+	if err != nil {
+		t.Fatalf("Apply failed: %v", err)
+	}
+	if rs.OwnerID != "usr_alice" {
+		t.Fatalf("expected returned OwnerID=usr_alice, got %q", rs.OwnerID)
+	}
+
+	got, err := st.GetRange(context.Background(), rs.RangeID)
+	if err != nil {
+		t.Fatalf("GetRange: %v", err)
+	}
+	if got.OwnerID != "usr_alice" {
+		t.Fatalf("expected persisted OwnerID=usr_alice, got %q", got.OwnerID)
+	}
+
+	owned, err := st.ListRangesByOwner(context.Background(), "usr_alice")
+	if err != nil {
+		t.Fatalf("ListRangesByOwner: %v", err)
+	}
+	if len(owned) != 1 || owned[0].RangeID != rs.RangeID {
+		t.Fatalf("expected range %q in ListRangesByOwner, got %+v", rs.RangeID, owned)
 	}
 }

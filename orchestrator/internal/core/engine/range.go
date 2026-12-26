@@ -54,6 +54,7 @@ type RangeEngine struct {
 	state       ports.StatePort
 	assets      AssetPreparer
 	provisioner RangeProvisioner
+	ownerID     string
 }
 
 // NewRangeEngine constructs a RangeEngine wired to HypervisorPort, StatePort, and AssetPreparer.
@@ -68,6 +69,11 @@ func NewRangeEngine(hv ports.HypervisorPort, state ports.StatePort, assets Asset
 // SetProvisioner attaches an optional post-boot RangeProvisioner executed at the end of Apply.
 func (e *RangeEngine) SetProvisioner(p RangeProvisioner) {
 	e.provisioner = p
+}
+
+// SetOwner configures the owner user ID persisted on ranges created by Apply.
+func (e *RangeEngine) SetOwner(ownerID string) {
+	e.ownerID = strings.TrimSpace(ownerID)
 }
 
 // Apply provisions isolated networks, per-node CoW overlays and seed ISOs, VMs, and state persistence.
@@ -169,6 +175,7 @@ func (e *RangeEngine) Apply(ctx context.Context, topo domain.Topology) (ports.Ra
 		RangeID:  rangeID,
 		Name:     topo.Metadata.Name,
 		Status:   "provisioning",
+		OwnerID:  e.ownerID,
 		Topology: topo,
 		Handles:  createdHandles,
 	}
