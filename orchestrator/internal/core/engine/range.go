@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 
 	"github.com/X-afe/meteor/orchestrator/internal/core/domain"
 	"github.com/X-afe/meteor/orchestrator/internal/core/ports"
@@ -48,21 +49,47 @@ type ReconcileReport struct {
 	OrphanNetworks  []string
 }
 
+// ErrRangeExists is returned by Apply when the topology name maps to a range that is already recorded.
+var ErrRangeExists = errors.New("engine: range already exists")
+
 // RangeEngine orchestrates cyber range deployments, stops, and teardowns across Hexagonal ports.
 type RangeEngine struct {
 	hv          ports.HypervisorPort
 	state       ports.StatePort
 	assets      AssetPreparer
 	provisioner RangeProvisioner
+
+	mu       sync.Mutex
+	inFlight map[string]struct{}
 }
 
 // NewRangeEngine constructs a RangeEngine wired to HypervisorPort, StatePort, and AssetPreparer.
 func NewRangeEngine(hv ports.HypervisorPort, state ports.StatePort, assets AssetPreparer) *RangeEngine {
 	return &RangeEngine{
-		hv:     hv,
-		state:  state,
-		assets: assets,
+		hv:       hv,
+		state:    state,
+		assets:   assets,
+		inFlight: make(map[string]struct{}),
 	}
+}
+
+func (e *RangeEngine) reserveRange(rangeID string) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.inFlight == nil {
+		e.inFlight = make(map[string]struct{})
+	}
+	if _, exists := e.inFlight[rangeID]; exists {
+		return false
+	}
+	e.inFlight[rangeID] = struct{}{}
+	return true
+}
+
+func (e *RangeEngine) releaseRange(rangeID string) {
+	e.mu.Lock()
+	delete(e.inFlight, rangeID)
+	e.mu.Unlock()
 }
 
 // SetProvisioner attaches an optional post-boot RangeProvisioner executed at the end of Apply.
@@ -72,6 +99,8 @@ func (e *RangeEngine) SetProvisioner(p RangeProvisioner) {
 
 // Apply provisions isolated networks, per-node CoW overlays and seed ISOs, VMs, and state persistence.
 // If any step fails, Apply rolls back created VMs, networks, and generated range assets.
+// Apply refuses a range ID that is already recorded: its VMs, networks, and assets share the same
+// names, so a rollback would destroy the existing range.
 func (e *RangeEngine) Apply(ctx context.Context, topo domain.Topology) (ports.RangeState, error) {
 	if e.hv == nil || e.state == nil || e.assets == nil {
 		return ports.RangeState{}, fmt.Errorf("engine: RangeEngine requires non-nil hypervisor, state, and asset preparer")
@@ -80,6 +109,26 @@ func (e *RangeEngine) Apply(ctx context.Context, topo domain.Topology) (ports.Ra
 	rangeID := sanitizeRangeID(topo.Metadata.Name)
 	if rangeID == "" {
 		return ports.RangeState{}, fmt.Errorf("engine: topology metadata.name must produce a non-empty range ID")
+	}
+
+	// Reserve rangeID in-process until Apply completes (and either persists state or rolls back).
+	if !e.reserveRange(rangeID) {
+		return ports.RangeState{}, fmt.Errorf(
+			"%w: %q (apply already in progress): wait for it to finish, or change metadata.name",
+			ErrRangeExists, rangeID,
+		)
+	}
+	defer e.releaseRange(rangeID)
+
+	existing, err := e.state.GetRange(ctx, rangeID)
+	if err == nil {
+		return ports.RangeState{}, fmt.Errorf(
+			"%w: %q (created from topology %q, status=%s): destroy it first, or change metadata.name",
+			ErrRangeExists, rangeID, existing.Name, existing.Status,
+		)
+	}
+	if !errors.Is(err, ports.ErrNotFound) {
+		return ports.RangeState{}, fmt.Errorf("engine: check existing range %q: %w", rangeID, err)
 	}
 
 	networksMap := make(map[string]domain.Network, len(topo.Networks))
