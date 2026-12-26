@@ -162,6 +162,8 @@ Non-secret installers and `meteor-bot` binaries are SHA-256 verified and served 
 
 This creates isolated networks with fail-closed `nwfilter` egress rules, thin QCOW2 overlays, per-range ephemeral mTLS PKI, boots the VMs, provisions roles (`siem-wazuh`, `fake-internet`, `ad-dc`/`ad-member`, `meteor-bot`, `wazuh-agent`, `sysmon`), and tears down the ephemeral HTTP staging server immediately afterward.
 
+`apply` refuses a topology whose `metadata.name` maps to a range that already exists (`Lab A` and `lab-a` map to the same range ID). Run `meteor destroy --range <id>` first, or change the name.
+
 Useful `apply` flags:
 
 - `--hypervisor libvirt|proxmox|vmware|opentofu` (default: `libvirt`, env: `METEOR_HYPERVISOR`)

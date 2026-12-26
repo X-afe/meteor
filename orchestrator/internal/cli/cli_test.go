@@ -2075,3 +2075,73 @@ func TestLoadFakeInetDefaultHTTPSPortDoesNotCollideWithWebhook(t *testing.T) {
 		t.Fatalf("expected explicit --fake-internet-https-port 8444 to be preserved, got %d", got)
 	}
 }
+
+type stubSecretsState struct {
+	ports.StatePort
+	secrets domain.RangeSecrets
+	err     error
+}
+
+func (s stubSecretsState) GetRangeSecrets(_ context.Context, _ string) (domain.RangeSecrets, error) {
+	return s.secrets, s.err
+}
+
+func TestLoadRangePKIErrorMessages(t *testing.T) {
+	const rangeID = "lab-a"
+	destroyHint := "meteor destroy --range " + rangeID
+
+	t.Run("not found advises destroy with range flag", func(t *testing.T) {
+		store := stubSecretsState{err: errors.Join(ports.ErrNotFound, errors.New("secrets missing"))}
+		_, _, err := loadRangePKI(context.Background(), store, rangeID)
+		if !errors.Is(err, ports.ErrNotFound) {
+			t.Fatalf("expected wrapped ports.ErrNotFound, got %v", err)
+		}
+		if !strings.Contains(err.Error(), destroyHint) || !strings.Contains(err.Error(), "meteor apply") {
+			t.Fatalf("expected destroy+apply guidance with --range, got %v", err)
+		}
+	})
+
+	t.Run("non-not-found error does not advise destroy", func(t *testing.T) {
+		decryptErr := errors.New("state: decrypt ca_key_pem: cipher: message authentication failed")
+		store := stubSecretsState{err: decryptErr}
+		_, _, err := loadRangePKI(context.Background(), store, rangeID)
+		if !errors.Is(err, decryptErr) {
+			t.Fatalf("expected wrapped decrypt error, got %v", err)
+		}
+		if strings.Contains(err.Error(), "meteor destroy") || strings.Contains(err.Error(), "meteor apply") {
+			t.Fatalf("must not advise destroy/apply on non-not-found error, got %v", err)
+		}
+	})
+
+	t.Run("missing CA cert PEM advises destroy with range flag", func(t *testing.T) {
+		store := stubSecretsState{secrets: domain.RangeSecrets{CAKeyPEM: []byte("key")}}
+		_, _, err := loadRangePKI(context.Background(), store, rangeID)
+		if err == nil || !strings.Contains(err.Error(), destroyHint) || !strings.Contains(err.Error(), "meteor apply") {
+			t.Fatalf("expected missing cert error with destroy --range hint, got %v", err)
+		}
+	})
+
+	t.Run("missing CA key PEM advises destroy with range flag", func(t *testing.T) {
+		store := stubSecretsState{secrets: domain.RangeSecrets{CACertPEM: []byte("cert")}}
+		_, _, err := loadRangePKI(context.Background(), store, rangeID)
+		if err == nil || !strings.Contains(err.Error(), destroyHint) || !strings.Contains(err.Error(), "meteor apply") {
+			t.Fatalf("expected missing key error with destroy --range hint, got %v", err)
+		}
+	})
+}
+
+func TestFormatApplyError(t *testing.T) {
+	existsErr := errors.Join(engine.ErrRangeExists, errors.New(`"three-node-lab"`))
+	got := formatApplyError("three-node-lab", existsErr)
+	if !errors.Is(got, engine.ErrRangeExists) {
+		t.Fatalf("expected wrapped ErrRangeExists, got %v", got)
+	}
+	if !strings.Contains(got.Error(), "meteor destroy --range three-node-lab") {
+		t.Fatalf("expected exact destroy command with --range, got %v", got)
+	}
+
+	otherErr := errors.New("hypervisor unreachable")
+	if gotOther := formatApplyError("three-node-lab", otherErr); !errors.Is(gotOther, otherErr) || strings.Contains(gotOther.Error(), "meteor destroy") {
+		t.Fatalf("expected unrelated error unchanged, got %v", gotOther)
+	}
+}

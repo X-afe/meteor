@@ -85,7 +85,7 @@ type Server struct {
 	mu          sync.RWMutex
 	agents      map[string]*agentSession
 	waiters     map[string][]chan ports.AgentInfo
-	subscribers map[uint64]chan ports.AgentEvent
+	subscribers map[uint64]*eventQueue
 	nextSubID   uint64
 
 	grpcServer *grpc.Server
@@ -97,7 +97,7 @@ func NewServer() *Server {
 	return &Server{
 		agents:      make(map[string]*agentSession),
 		waiters:     make(map[string][]chan ports.AgentInfo),
-		subscribers: make(map[uint64]chan ports.AgentEvent),
+		subscribers: make(map[uint64]*eventQueue),
 	}
 }
 
@@ -510,43 +510,35 @@ func isSupportedProtoVersion(ver string) bool {
 	}
 }
 
-// SubscribeEvents registers a buffered subscriber for incoming AgentEvents and returns a cancel hook.
+// SubscribeEvents registers a subscriber for incoming AgentEvents and returns a cancel hook. The channel
+// closes after the cancel hook is called or ctx is done.
 func (s *Server) SubscribeEvents(ctx context.Context) (<-chan ports.AgentEvent, func()) {
-	ch := make(chan ports.AgentEvent, 256)
+	q := newEventQueue()
+	subCtx, cancel := context.WithCancel(ctx)
 
 	s.mu.Lock()
 	id := s.nextSubID
 	s.nextSubID++
-	s.subscribers[id] = ch
+	s.subscribers[id] = q
 	s.mu.Unlock()
 
-	var once sync.Once
-	cancel := func() {
-		once.Do(func() {
-			s.mu.Lock()
-			delete(s.subscribers, id)
-			close(ch)
-			s.mu.Unlock()
-		})
-	}
-
 	go func() {
-		<-ctx.Done()
+		q.run(subCtx)
 		cancel()
+		s.mu.Lock()
+		delete(s.subscribers, id)
+		s.mu.Unlock()
 	}()
 
-	return ch, cancel
+	return q.out, cancel
 }
 
 func (s *Server) publishEvent(evt ports.AgentEvent) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	for _, ch := range s.subscribers {
-		select {
-		case ch <- evt:
-		default:
-		}
+	for _, q := range s.subscribers {
+		q.push(evt)
 	}
 }
 

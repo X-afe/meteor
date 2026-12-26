@@ -1,0 +1,99 @@
+name: Feature
+description: A new capability or a change to an existing one.
+title: '[Feature] '
+labels: ['type:feature', 'status:triage']
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Scope lives in the [roadmap](https://github.com/X-afe/meteor/blob/main/docs/ROADMAP.md). A change to a port, the proto contract or the architecture also needs an ADR.
+        Maintainers set the priority during triage.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What you cannot do today, and why it matters. Not the solution.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposal
+      description: 'The behavior from the operator''s point of view: command, YAML, API or screen.'
+    validations:
+      required: true
+
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+      description: Given/When/Then scenarios.
+      placeholder: |
+        Given a topology with two isolated segments
+        When I run meteor apply with the Proxmox hypervisor
+        Then no traffic passes between the segments
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+    validations:
+      required: false
+
+  - type: textarea
+    id: non_goals
+    attributes:
+      label: Out of scope
+    validations:
+      required: false
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      multiple: true
+      options:
+        - 'engine: orchestrator core, ports, config, JSON schemas, scoring'
+        - 'hypervisor: libvirt, Proxmox, VMware, OpenTofu adapters and images'
+        - 'provisioner: SSH, WinRM, HTTP staging, PKI'
+        - 'telemetry: SIEM webhooks and normalizers'
+        - 'c2: gRPC server and proto contract'
+        - 'fakeinet: fake Internet DNS and HTTP responder'
+        - 'api: REST and WebSocket server, auth, state stores'
+        - 'cli: meteor commands and TUI'
+        - 'agent: meteor-bot Rust agent'
+        - 'web: React dashboard'
+        - 'templates: community topologies and scenarios'
+        - 'docs: guides, roadmap, ADRs'
+        - 'ci: workflows, tooling, dependencies'
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: constraints
+    attributes:
+      label: Project constraints
+      description: Tick what holds. Anything left unticked needs a decision first.
+      options:
+        - label: No `cgo` dependency (`CGO_ENABLED=0`)
+        - label: Core stays behind the ports, with no import of adapters, CLI or TUI
+        - label: Range networks stay default-deny for outbound traffic
+        - label: Secrets travel only over SSH or WinRM, never over HTTP staging
+        - label: Existing topologies, scenarios and agents keep working
+
+  - type: textarea
+    id: done
+    attributes:
+      label: Definition of Done
+      description: Keep this list; it is checked before closing.
+      value: |
+        - [ ] Acceptance criteria covered by tests
+        - [ ] `make check` passes
+        - [ ] JSON Schemas and Go validators updated together if the YAML changes
+        - [ ] `docs/` updated, and an ADR added if a port or the architecture changes
+    validations:
+      required: true

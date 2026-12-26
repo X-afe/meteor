@@ -1,0 +1,66 @@
+name: Task
+description: 'Planned work: roadmap item, refactoring, maintenance.'
+title: '[Task] '
+labels: ['type:task']
+body:
+  - type: dropdown
+    id: priority
+    attributes:
+      label: Priority
+      description: Leave empty when it is not decided yet. Maintainers apply the priority:* label during triage.
+      options:
+        - 'P0: required for the next release'
+        - 'P1: should be in the next release'
+        - 'P2: can wait for a later release'
+    validations:
+      required: false
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      multiple: true
+      options:
+        - 'engine: orchestrator core, ports, config, JSON schemas, scoring'
+        - 'hypervisor: libvirt, Proxmox, VMware, OpenTofu adapters and images'
+        - 'provisioner: SSH, WinRM, HTTP staging, PKI'
+        - 'telemetry: SIEM webhooks and normalizers'
+        - 'c2: gRPC server and proto contract'
+        - 'fakeinet: fake Internet DNS and HTTP responder'
+        - 'api: REST and WebSocket server, auth, state stores'
+        - 'cli: meteor commands and TUI'
+        - 'agent: meteor-bot Rust agent'
+        - 'web: React dashboard'
+        - 'templates: community topologies and scenarios'
+        - 'docs: guides, roadmap, ADRs'
+        - 'ci: workflows, tooling, dependencies'
+    validations:
+      required: true
+
+  - type: input
+    id: refs
+    attributes:
+      label: References
+      description: Roadmap item, ADR or related issues.
+      placeholder: 'ROADMAP v0.3, ADR 0002, #12'
+    validations:
+      required: false
+
+  - type: textarea
+    id: scope
+    attributes:
+      label: What to do
+    validations:
+      required: true
+
+  - type: textarea
+    id: done
+    attributes:
+      label: Done when
+      description: Task-specific checks first.
+      value: |
+        - [ ] ...
+        - [ ] `make check` passes
+        - [ ] `docs/` updated if behavior or a decision changes
+    validations:
+      required: true

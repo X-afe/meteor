@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security vulnerability
+    url: https://github.com/X-afe/meteor/security/advisories/new
+    about: Report it privately. Never open a public issue for a security flaw.
+  - name: Getting started
+    url: https://github.com/X-afe/meteor/blob/main/docs/GETTING-STARTED.md
+    about: Install, first range and first scenario.
+  - name: Testing and troubleshooting
+    url: https://github.com/X-afe/meteor/blob/main/docs/TESTING-AND-TROUBLESHOOTING.md
+    about: Known problems and how to diagnose them.
