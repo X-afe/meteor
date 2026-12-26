@@ -5,21 +5,37 @@ updates:
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 10
+    # Minor and patch updates come in one PR; each major update gets its own.
+    groups:
+      minor-and-patch:
+        update-types: ["minor", "patch"]
 
   - package-ecosystem: "cargo"
     directory: "/agent"
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 10
+    # Minor and patch updates come in one PR; each major update gets its own.
+    groups:
+      minor-and-patch:
+        update-types: ["minor", "patch"]
 
   - package-ecosystem: "bun"
     directory: "/web"
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 10
+    # Minor and patch updates come in one PR; each major update gets its own.
+    groups:
+      minor-and-patch:
+        update-types: ["minor", "patch"]
 
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 5
+    # Minor and patch updates come in one PR; each major update gets its own.
+    groups:
+      minor-and-patch:
+        update-types: ["minor", "patch"]
