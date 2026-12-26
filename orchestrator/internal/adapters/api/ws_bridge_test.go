@@ -265,3 +265,110 @@ func TestEventHubCachesRangeOwnerForUnfilteredNonAdmin(t *testing.T) {
 		t.Fatalf("expected bob to receive transferred range frame, got frame=%+v err=%v", f, err)
 	}
 }
+
+func TestCheckHubRangeAccessUnownedAndInvalidate(t *testing.T) {
+	store, err := state.OpenSQLite(":memory:")
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	ctx := context.Background()
+	alice := &domain.UserRecord{Username: "alice", Role: domain.RoleViewer}
+	bob := &domain.UserRecord{Username: "bob", Role: domain.RoleViewer}
+	if err := store.UpsertUser(ctx, alice); err != nil {
+		t.Fatalf("UpsertUser(alice): %v", err)
+	}
+	if err := store.UpsertUser(ctx, bob); err != nil {
+		t.Fatalf("UpsertUser(bob): %v", err)
+	}
+
+	if err := store.SaveRange(ctx, ports.RangeState{
+		RangeID: "unowned-range", Name: "unowned-range", Status: "running", OwnerID: "",
+	}); err != nil {
+		t.Fatalf("SaveRange(unowned): %v", err)
+	}
+	if err := store.SaveRange(ctx, ports.RangeState{
+		RangeID: "owned-range", Name: "owned-range", Status: "running", OwnerID: alice.ID,
+	}); err != nil {
+		t.Fatalf("SaveRange(owned): %v", err)
+	}
+
+	srv, err := NewServer(store, Config{ListenAddr: "127.0.0.1:0", AuthRequired: true})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutCtx)
+	}()
+
+	// Unowned range must deny a non-admin even if user.ID is empty (miss and cache hit).
+	emptyIDViewer := &domain.UserRecord{ID: "", Username: "anon", Role: domain.RoleViewer}
+	if srv.checkHubRangeAccess(ctx, emptyIDViewer, "unowned-range") {
+		t.Fatalf("expected unowned range to deny empty-ID viewer on cache miss")
+	}
+	if srv.checkHubRangeAccess(ctx, emptyIDViewer, "unowned-range") {
+		t.Fatalf("expected unowned range to deny empty-ID viewer on cache hit")
+	}
+
+	// Populate cache for owned-range, transfer in store, then invalidate explicitly without waiting for TTL.
+	if !srv.checkHubRangeAccess(ctx, alice, "owned-range") {
+		t.Fatalf("expected alice to access owned-range")
+	}
+	if srv.checkHubRangeAccess(ctx, bob, "owned-range") {
+		t.Fatalf("expected bob denied on alice's owned-range")
+	}
+	if err := store.SaveRange(ctx, ports.RangeState{
+		RangeID: "owned-range", Name: "owned-range", Status: "running", OwnerID: bob.ID,
+	}); err != nil {
+		t.Fatalf("SaveRange(transfer): %v", err)
+	}
+	// Still cached as alice until invalidated.
+	if !srv.checkHubRangeAccess(ctx, alice, "owned-range") {
+		t.Fatalf("expected cached alice ownership before invalidation")
+	}
+
+	srv.invalidateRangeAccessCache("owned-range")
+	if srv.checkHubRangeAccess(ctx, alice, "owned-range") {
+		t.Fatalf("expected alice denied immediately after cache invalidation")
+	}
+	if !srv.checkHubRangeAccess(ctx, bob, "owned-range") {
+		t.Fatalf("expected bob allowed immediately after cache invalidation")
+	}
+
+	// Verify cache cap prunes expired entries and resets cleanly when saturated with live entries.
+	now := time.Now()
+	srv.rangeAccessMu.Lock()
+	clear(srv.rangeAccessCache)
+	for i := 0; i < maxRangeAccessCacheEntries; i++ {
+		srv.rangeAccessCache[string(rune(i))] = cachedRangeOwner{
+			ownerID:   alice.ID,
+			exists:    true,
+			expiresAt: now.Add(-time.Second),
+		}
+	}
+	srv.setCachedRangeOwnerLocked(now, "fresh-after-expired", cachedRangeOwner{
+		ownerID:   alice.ID,
+		exists:    true,
+		expiresAt: now.Add(time.Minute),
+	})
+	gotAfterPrune := len(srv.rangeAccessCache)
+	for i := 0; i < maxRangeAccessCacheEntries; i++ {
+		srv.setCachedRangeOwnerLocked(now, "live-"+string(rune(i)), cachedRangeOwner{
+			ownerID:   alice.ID,
+			exists:    true,
+			expiresAt: now.Add(time.Minute),
+		})
+	}
+	gotAfterCap := len(srv.rangeAccessCache)
+	srv.rangeAccessMu.Unlock()
+
+	if gotAfterPrune != 1 {
+		t.Fatalf("expected expired entries pruned before insert, got len=%d", gotAfterPrune)
+	}
+	if gotAfterCap > maxRangeAccessCacheEntries {
+		t.Fatalf("expected cache bounded to <=%d entries, got %d", maxRangeAccessCacheEntries, gotAfterCap)
+	}
+}

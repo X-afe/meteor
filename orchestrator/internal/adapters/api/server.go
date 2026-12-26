@@ -20,7 +20,10 @@ import (
 	"github.com/X-afe/meteor/orchestrator/internal/core/ports"
 )
 
-const defaultRangeAccessCacheTTL = 5 * time.Second
+const (
+	defaultRangeAccessCacheTTL = 5 * time.Second
+	maxRangeAccessCacheEntries = 1024
+)
 
 type cachedRangeOwner struct {
 	ownerID   string
@@ -100,6 +103,26 @@ func (s *Server) setRangeAccessCacheTTL(ttl time.Duration) {
 	s.rangeAccessMu.Unlock()
 }
 
+func (s *Server) invalidateRangeAccessCache(rangeID string) {
+	s.rangeAccessMu.Lock()
+	delete(s.rangeAccessCache, rangeID)
+	s.rangeAccessMu.Unlock()
+}
+
+func (s *Server) setCachedRangeOwnerLocked(now time.Time, rangeID string, entry cachedRangeOwner) {
+	if _, exists := s.rangeAccessCache[rangeID]; !exists && len(s.rangeAccessCache) >= maxRangeAccessCacheEntries {
+		for k, v := range s.rangeAccessCache {
+			if !now.Before(v.expiresAt) {
+				delete(s.rangeAccessCache, k)
+			}
+		}
+		if len(s.rangeAccessCache) >= maxRangeAccessCacheEntries {
+			clear(s.rangeAccessCache)
+		}
+	}
+	s.rangeAccessCache[rangeID] = entry
+}
+
 func (s *Server) checkHubRangeAccess(ctx context.Context, user *domain.UserRecord, rangeID string) bool {
 	if !s.cfg.AuthRequired {
 		return true
@@ -117,30 +140,30 @@ func (s *Server) checkHubRangeAccess(ctx context.Context, user *domain.UserRecor
 	entry, ok := s.rangeAccessCache[rangeID]
 	s.rangeAccessMu.RUnlock()
 	if ok && now.Before(entry.expiresAt) {
-		return entry.exists && entry.ownerID == user.ID
+		return entry.exists && entry.ownerID != "" && entry.ownerID == user.ID
 	}
 
 	rs, err := s.store.GetRange(ctx, rangeID)
 	if err != nil {
 		if errors.Is(err, ports.ErrNotFound) {
 			s.rangeAccessMu.Lock()
-			s.rangeAccessCache[rangeID] = cachedRangeOwner{
+			s.setCachedRangeOwnerLocked(now, rangeID, cachedRangeOwner{
 				exists:    false,
 				expiresAt: now.Add(ttl),
-			}
+			})
 			s.rangeAccessMu.Unlock()
 		}
 		return false
 	}
 
 	s.rangeAccessMu.Lock()
-	s.rangeAccessCache[rangeID] = cachedRangeOwner{
+	s.setCachedRangeOwnerLocked(now, rangeID, cachedRangeOwner{
 		ownerID:   rs.OwnerID,
 		exists:    true,
 		expiresAt: now.Add(ttl),
-	}
+	})
 	s.rangeAccessMu.Unlock()
-	return rs.OwnerID == user.ID
+	return rs.OwnerID != "" && rs.OwnerID == user.ID
 }
 
 // Hub returns the server's WebSocket EventHub for publishing real-time range events.
