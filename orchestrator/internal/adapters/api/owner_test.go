@@ -197,3 +197,152 @@ func TestAPIAdminSetRangeOwnerAndNonAdminIsolation(t *testing.T) {
 		t.Fatalf("expected 403 for alice after transfer, got %d", rr.Code)
 	}
 }
+
+func TestAPIAdminSetRangeOwnerInvalidatesHubAccessCache(t *testing.T) {
+	store, err := state.OpenSQLite(":memory:")
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	ctx := context.Background()
+	if _, err := BootstrapAdmin(ctx, store, "admin", "adm-tok"); err != nil {
+		t.Fatalf("BootstrapAdmin: %v", err)
+	}
+
+	alice := &domain.UserRecord{Username: "alice", Role: domain.RoleViewer}
+	bob := &domain.UserRecord{Username: "bob", Role: domain.RoleViewer}
+	for _, u := range []*domain.UserRecord{alice, bob} {
+		if err := store.UpsertUser(ctx, u); err != nil {
+			t.Fatalf("UpsertUser(%s): %v", u.Username, err)
+		}
+	}
+
+	aliceTok, aliceHash, err := GenerateToken()
+	if err != nil {
+		t.Fatalf("GenerateToken(alice): %v", err)
+	}
+	bobTok, bobHash, err := GenerateToken()
+	if err != nil {
+		t.Fatalf("GenerateToken(bob): %v", err)
+	}
+	if err := store.CreateAPIToken(ctx, &domain.APITokenRecord{
+		UserID: alice.ID, Label: "alice", TokenHash: aliceHash, Role: domain.RoleViewer,
+	}); err != nil {
+		t.Fatalf("CreateAPIToken(alice): %v", err)
+	}
+	if err := store.CreateAPIToken(ctx, &domain.APITokenRecord{
+		UserID: bob.ID, Label: "bob", TokenHash: bobHash, Role: domain.RoleViewer,
+	}); err != nil {
+		t.Fatalf("CreateAPIToken(bob): %v", err)
+	}
+
+	if err := store.SaveRange(ctx, ports.RangeState{
+		RangeID: "shared-lab",
+		Name:    "Shared Lab",
+		Status:  "running",
+	}); err != nil {
+		t.Fatalf("SaveRange: %v", err)
+	}
+
+	srv, err := NewServer(store, Config{ListenAddr: "127.0.0.1:0", AuthRequired: true})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	if err := srv.Start(ctx); err != nil {
+		t.Fatalf("srv.Start: %v", err)
+	}
+	defer func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutCtx)
+	}()
+
+	wsURL := "ws://" + srv.Addr() + "/ws/events"
+	dialCtx, dialCancel := context.WithTimeout(ctx, 5*time.Second)
+	defer dialCancel()
+
+	aliceConn, _, err := websocket.Dial(dialCtx, wsURL+"?token="+aliceTok, nil)
+	if err != nil {
+		t.Fatalf("Dial(alice): %v", err)
+	}
+	defer func() { _ = aliceConn.CloseNow() }()
+
+	bobConn, _, err := websocket.Dial(dialCtx, wsURL+"?token="+bobTok, nil)
+	if err != nil {
+		t.Fatalf("Dial(bob): %v", err)
+	}
+	defer func() { _ = bobConn.CloseNow() }()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for srv.Hub().SubscriberCount() < 2 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if srv.Hub().SubscriberCount() < 2 {
+		t.Fatalf("expected 2 active WS subscribers, got %d", srv.Hub().SubscriberCount())
+	}
+
+	patchOwner := func(body string) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPatch, "/api/v1/ranges/shared-lab/owner", bytes.NewBufferString(body))
+		req.Header.Set("Authorization", "Bearer adm-tok")
+		req.Header.Set("Content-Type", "application/json")
+		rr := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rr, req)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("PATCH owner failed: status=%d body=%s", rr.Code, rr.Body.String())
+		}
+	}
+
+	// Assign to alice and publish a task_log frame to populate the default 5s owner cache.
+	patchOwner(`{"username":"alice"}`)
+	var f EventFrame
+	readCtx, readCancel := context.WithTimeout(ctx, 2*time.Second)
+	err = wsjson.Read(readCtx, aliceConn, &f)
+	readCancel()
+	if err != nil || f.Type != EventRangeUpdated || f.RangeID != "shared-lab" {
+		t.Fatalf("expected alice to receive initial range_updated, got frame=%+v err=%v", f, err)
+	}
+
+	srv.Hub().Publish(EventFrame{
+		Type:    EventTaskLog,
+		RangeID: "shared-lab",
+		Payload: map[string]any{"chunk": "before-transfer"},
+	})
+	readCtx, readCancel = context.WithTimeout(ctx, 2*time.Second)
+	err = wsjson.Read(readCtx, aliceConn, &f)
+	readCancel()
+	if err != nil || f.Type != EventTaskLog || f.Payload["chunk"] != "before-transfer" {
+		t.Fatalf("expected alice to receive before-transfer log, got frame=%+v err=%v", f, err)
+	}
+
+	// Transfer from alice to bob well within the default 5s TTL.
+	// Invalidation must immediately grant bob access to range_updated + subsequent logs and deny alice both.
+	patchOwner(`{"username":"bob"}`)
+	readCtx, readCancel = context.WithTimeout(ctx, 2*time.Second)
+	err = wsjson.Read(readCtx, bobConn, &f)
+	readCancel()
+	if err != nil || f.Type != EventRangeUpdated || f.RangeID != "shared-lab" {
+		t.Fatalf("expected bob to immediately receive range_updated after transfer, got frame=%+v err=%v", f, err)
+	}
+
+	srv.Hub().Publish(EventFrame{
+		Type:    EventTaskLog,
+		RangeID: "shared-lab",
+		Payload: map[string]any{"chunk": "after-transfer"},
+	})
+	readCtx, readCancel = context.WithTimeout(ctx, 2*time.Second)
+	err = wsjson.Read(readCtx, bobConn, &f)
+	readCancel()
+	if err != nil || f.Type != EventTaskLog || f.Payload["chunk"] != "after-transfer" {
+		t.Fatalf("expected bob to receive after-transfer log, got frame=%+v err=%v", f, err)
+	}
+
+	// Verify alice did not receive either the transfer range_updated or post-transfer task_log.
+	readCtx, readCancel = context.WithTimeout(ctx, 150*time.Millisecond)
+	err = wsjson.Read(readCtx, aliceConn, &f)
+	readCancel()
+	if err == nil {
+		t.Fatalf("expected alice to receive no post-transfer frames after cache invalidation, got %+v", f)
+	}
+}

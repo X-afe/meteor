@@ -344,6 +344,8 @@ func (s *Server) handleSetRangeOwner(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	s.invalidateRangeAccessCache(rangeID)
+
 	summary := summarizeRange(updated, false)
 	s.hub.Publish(EventFrame{
 		Type:    EventRangeUpdated,

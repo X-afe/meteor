@@ -282,12 +282,20 @@ func (s *Server) handleWSEvents(w http.ResponseWriter, r *http.Request) {
 
 // BridgeC2Events subscribes to an AgentC2Port event stream and forwards normalized frames to EventHub.
 func (s *Server) BridgeC2Events(ctx context.Context, rangeID string, c2Port ports.AgentC2Port) func() {
+	stop, _ := s.BridgeC2EventsWithDone(ctx, rangeID, c2Port)
+	return stop
+}
+
+// BridgeC2EventsWithDone subscribes to an AgentC2Port event stream, forwards normalized frames to EventHub,
+// and returns a stop function plus a channel closed when the bridge goroutine exits.
+func (s *Server) BridgeC2EventsWithDone(ctx context.Context, rangeID string, c2Port ports.AgentC2Port) (func(), <-chan struct{}) {
+	done := make(chan struct{})
 	if c2Port == nil || s.hub == nil {
-		return func() {}
+		close(done)
+		return func() {}, done
 	}
 	bridgeCtx, cancel := context.WithCancel(ctx)
 	events, unsub := c2Port.SubscribeEvents(bridgeCtx)
-	done := make(chan struct{})
 
 	go func() {
 		defer close(done)
@@ -310,20 +318,29 @@ func (s *Server) BridgeC2Events(ctx context.Context, rangeID string, c2Port port
 		}
 	}()
 
-	return func() {
+	stop := func() {
 		cancel()
 		<-done
 	}
+	return stop, done
 }
 
 // BridgeTelemetryAlerts subscribes to a TelemetryPort alert stream and forwards normalized alert frames to EventHub.
 func (s *Server) BridgeTelemetryAlerts(ctx context.Context, rangeID string, telPort ports.TelemetryPort) func() {
+	stop, _ := s.BridgeTelemetryAlertsWithDone(ctx, rangeID, telPort)
+	return stop
+}
+
+// BridgeTelemetryAlertsWithDone subscribes to a TelemetryPort alert stream, forwards normalized alert frames
+// to EventHub, and returns a stop function plus a channel closed when the bridge goroutine exits.
+func (s *Server) BridgeTelemetryAlertsWithDone(ctx context.Context, rangeID string, telPort ports.TelemetryPort) (func(), <-chan struct{}) {
+	done := make(chan struct{})
 	if telPort == nil || s.hub == nil {
-		return func() {}
+		close(done)
+		return func() {}, done
 	}
 	bridgeCtx, cancel := context.WithCancel(ctx)
 	alerts, unsub := telPort.SubscribeAlerts(bridgeCtx)
-	done := make(chan struct{})
 
 	go func() {
 		defer close(done)
@@ -356,10 +373,11 @@ func (s *Server) BridgeTelemetryAlerts(ctx context.Context, rangeID string, telP
 		}
 	}()
 
-	return func() {
+	stop := func() {
 		cancel()
 		<-done
 	}
+	return stop, done
 }
 
 func c2EventToFrame(rangeID string, ev ports.AgentEvent) EventFrame {
@@ -413,13 +431,20 @@ func c2EventToFrame(rangeID string, ev ports.AgentEvent) EventFrame {
 			},
 		}
 	default:
+		payload := map[string]any{
+			"agent_id": ev.AgentID,
+			"task_id":  ev.TaskID,
+		}
+		if ev.TargetHost != "" {
+			payload["target_host"] = ev.TargetHost
+		}
+		if ev.MitreTechniqueID != "" {
+			payload["mitre_technique_id"] = ev.MitreTechniqueID
+		}
 		return EventFrame{
 			Type:    EventType(ev.Kind),
 			RangeID: rangeID,
-			Payload: map[string]any{
-				"agent_id": ev.AgentID,
-				"task_id":  ev.TaskID,
-			},
+			Payload: payload,
 		}
 	}
 }
