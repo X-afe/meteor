@@ -1,0 +1,52 @@
+name: Docs
+description: Missing, wrong or unclear documentation.
+title: '[Docs] '
+labels: ['type:docs', 'area:docs', 'status:triage']
+body:
+  - type: dropdown
+    id: document
+    attributes:
+      label: Document
+      multiple: true
+      options:
+        - 'README'
+        - 'CONTRIBUTING'
+        - 'AGENTS.md'
+        - 'docs/GETTING-STARTED'
+        - 'docs/ARCHITECTURE'
+        - 'docs/DEPLOYMENT'
+        - 'docs/AUTHORING-GUIDES'
+        - 'docs/TESTING-AND-TROUBLESHOOTING'
+        - 'docs/ROADMAP'
+        - 'docs/AUDIT-DRIFT-REPORT'
+        - 'docs/adr'
+        - 'New document'
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: Quote the section and say what is missing, wrong, outdated or contradicts the code.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed change
+    validations:
+      required: false
+
+  - type: textarea
+    id: done
+    attributes:
+      label: Definition of Done
+      description: Keep this list; it is checked before closing.
+      value: |
+        - [ ] Docs match the code and the other documents
+        - [ ] Commands were run as written
+        - [ ] Links still valid
+    validations:
+      required: true

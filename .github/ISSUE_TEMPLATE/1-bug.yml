@@ -1,0 +1,146 @@
+name: Bug
+description: Something in the orchestrator, agent, dashboard, templates or tooling does not work as documented.
+title: '[Bug] '
+labels: ['type:bug', 'status:triage']
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Check [Testing and Troubleshooting](https://github.com/X-afe/meteor/blob/main/docs/TESTING-AND-TROUBLESHOOTING.md) first.
+        Never paste a secret: API token, private key, `--state-dsn` password or range credentials.
+        A security flaw (lab escape, isolation bypass, leaked credentials, auth bypass) is not a public issue: [report it privately](https://github.com/X-afe/meteor/security/advisories/new).
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Exact commands, and the smallest topology or scenario that shows the problem.
+      placeholder: |
+        1. meteor validate -t topology.yaml
+        2. meteor apply ...
+        3. ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: Quote the doc or ADR section when there is one.
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+    validations:
+      required: true
+
+  - type: dropdown
+    id: severity
+    attributes:
+      label: Severity
+      options:
+        - 'S0: blocker (data loss, host damaged, no range can be deployed or destroyed)'
+        - 'S1: major (a core flow is broken, no workaround)'
+        - 'S2: moderate (a workaround exists)'
+        - 'S3: minor (visual, wording, edge case)'
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      multiple: true
+      options:
+        - 'engine: orchestrator core, ports, config, JSON schemas, scoring'
+        - 'hypervisor: libvirt, Proxmox, VMware, OpenTofu adapters and images'
+        - 'provisioner: SSH, WinRM, HTTP staging, PKI'
+        - 'telemetry: SIEM webhooks and normalizers'
+        - 'c2: gRPC server and proto contract'
+        - 'fakeinet: fake Internet DNS and HTTP responder'
+        - 'api: REST and WebSocket server, auth, state stores'
+        - 'cli: meteor commands and TUI'
+        - 'agent: meteor-bot Rust agent'
+        - 'web: React dashboard'
+        - 'templates: community topologies and scenarios'
+        - 'docs: guides, roadmap, ADRs'
+        - 'ci: workflows, tooling, dependencies'
+    validations:
+      required: true
+
+  - type: dropdown
+    id: hypervisor
+    attributes:
+      label: Hypervisor
+      options:
+        - 'Not relevant'
+        - 'libvirt (KVM/QEMU)'
+        - 'Proxmox VE'
+        - 'VMware vSphere'
+        - 'OpenTofu (cloud)'
+    validations:
+      required: true
+
+  - type: dropdown
+    id: siem
+    attributes:
+      label: SIEM provider
+      options:
+        - 'Not relevant'
+        - 'wazuh'
+        - 'elk'
+        - 'custom'
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Version or commit
+      description: Output of `meteor version`, or the commit you built from.
+      placeholder: 'ed20515'
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: Host OS, guest OS, and browser for dashboard issues.
+      placeholder: 'Ubuntu 26.04 host, Windows Server 2022 guest'
+    validations:
+      required: false
+
+  - type: dropdown
+    id: regression
+    attributes:
+      label: Regression?
+      options:
+        - 'No, or not known'
+        - 'Yes, it worked before (say when in the logs field)'
+    validations:
+      required: true
+
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Logs or screenshots
+      description: Redact tokens, keys, credentials and public IP addresses.
+    validations:
+      required: false
+
+  - type: textarea
+    id: done
+    attributes:
+      label: Definition of Done
+      description: Keep this list; it is checked before closing.
+      value: |
+        - [ ] Root cause described in the PR
+        - [ ] Regression test added when practical
+        - [ ] `make check` passes
+        - [ ] Verified on the affected hypervisor or SIEM, or the PR says it was not
+    validations:
+      required: true

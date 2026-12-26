@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -368,6 +369,377 @@ func TestRangeEngineApplyRollbackOnFailure(t *testing.T) {
 	}
 	if len(st.ranges) != 0 {
 		t.Fatalf("expected no range persisted on failed Apply")
+	}
+}
+
+func TestRangeEngineApplyRefusesExistingRange(t *testing.T) {
+	ctx := context.Background()
+	hv := newFakeHypervisor()
+	st := newFakeState()
+	assets := &fakeAssets{}
+	eng := NewRangeEngine(hv, st, assets)
+
+	live, err := eng.Apply(ctx, sampleTopology())
+	if err != nil {
+		t.Fatalf("first Apply failed: %v", err)
+	}
+	prepared := len(assets.prepared)
+
+	// A later step would fail and roll back: the live range must not be touched.
+	hv.failCreateVMNode = "target-win01"
+	sameID := sampleTopology()
+	sameID.Metadata.Name = "three-node LAB" // different name, same range ID
+	for _, topo := range []domain.Topology{sampleTopology(), sameID} {
+		_, err := eng.Apply(ctx, topo)
+		if !errors.Is(err, ErrRangeExists) {
+			t.Fatalf("Apply(%q): expected ErrRangeExists, got %v", topo.Metadata.Name, err)
+		}
+		if !strings.Contains(err.Error(), "Three Node Lab") {
+			t.Fatalf("expected error to name the existing topology, got %v", err)
+		}
+	}
+
+	if len(hv.destroyedVMs) != 0 || len(hv.destroyedNets) != 0 || len(assets.cleaned) != 0 {
+		t.Fatalf("live range was rolled back: vms=%v nets=%v assets=%v", hv.destroyedVMs, hv.destroyedNets, assets.cleaned)
+	}
+	if len(assets.prepared) != prepared {
+		t.Fatalf("live range disks were prepared again: %v", assets.prepared)
+	}
+	if got, err := st.GetRange(ctx, live.RangeID); err != nil || got.Status != "running" {
+		t.Fatalf("expected live range still running, got %+v err=%v", got, err)
+	}
+
+	// After an explicit destroy, the same topology can be applied again.
+	hv.failCreateVMNode = ""
+	if err := eng.Destroy(ctx, live.RangeID); err != nil {
+		t.Fatalf("Destroy failed: %v", err)
+	}
+	if _, err := eng.Apply(ctx, sampleTopology()); err != nil {
+		t.Fatalf("Apply after Destroy failed: %v", err)
+	}
+}
+
+type unreadableState struct{ *fakeState }
+
+func (unreadableState) GetRange(context.Context, string) (ports.RangeState, error) {
+	return ports.RangeState{}, errors.New("simulated state read error")
+}
+
+func TestRangeEngineApplyStopsWhenStateIsUnreadable(t *testing.T) {
+	hv := newFakeHypervisor()
+	assets := &fakeAssets{}
+	eng := NewRangeEngine(hv, unreadableState{newFakeState()}, assets)
+
+	_, err := eng.Apply(context.Background(), sampleTopology())
+	if err == nil || !strings.Contains(err.Error(), "simulated state read error") {
+		t.Fatalf("expected state read error, got %v", err)
+	}
+	if len(hv.networks) != 0 || len(assets.prepared) != 0 || len(assets.cleaned) != 0 {
+		t.Fatalf("Apply touched resources without knowing whether the range exists")
+	}
+}
+
+type syncFakeHypervisor struct {
+	mu          sync.Mutex
+	inner       *fakeHypervisor
+	blockRange  string
+	enteredOnce sync.Once
+	entered     chan struct{}
+	release     chan struct{}
+}
+
+func (s *syncFakeHypervisor) CreateNetwork(ctx context.Context, rangeID string, net domain.Network) error {
+	if rangeID == s.blockRange {
+		s.enteredOnce.Do(func() { close(s.entered) })
+		<-s.release
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.inner.CreateNetwork(ctx, rangeID, net)
+}
+
+func (s *syncFakeHypervisor) DestroyNetwork(ctx context.Context, rangeID, networkName string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.inner.DestroyNetwork(ctx, rangeID, networkName)
+}
+
+func (s *syncFakeHypervisor) CreateVM(ctx context.Context, spec ports.VMSpec) (domain.VMHandle, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.inner.CreateVM(ctx, spec)
+}
+
+func (s *syncFakeHypervisor) StartVM(ctx context.Context, vmID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.inner.StartVM(ctx, vmID)
+}
+
+func (s *syncFakeHypervisor) StopVM(ctx context.Context, vmID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.inner.StopVM(ctx, vmID)
+}
+
+func (s *syncFakeHypervisor) DestroyVM(ctx context.Context, vmID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.inner.DestroyVM(ctx, vmID)
+}
+
+func (s *syncFakeHypervisor) SnapshotCreate(ctx context.Context, vmID, name string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.inner.SnapshotCreate(ctx, vmID, name)
+}
+
+func (s *syncFakeHypervisor) SnapshotRevert(ctx context.Context, vmID, name string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.inner.SnapshotRevert(ctx, vmID, name)
+}
+
+func (s *syncFakeHypervisor) GetMetrics(ctx context.Context, vmID string) (domain.VMMetrics, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.inner.GetMetrics(ctx, vmID)
+}
+
+type syncFakeState struct {
+	mu    sync.Mutex
+	inner *fakeState
+}
+
+func (s *syncFakeState) SaveRange(ctx context.Context, st ports.RangeState) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.inner.SaveRange(ctx, st)
+}
+
+func (s *syncFakeState) GetRange(ctx context.Context, rangeID string) (ports.RangeState, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.inner.GetRange(ctx, rangeID)
+}
+
+func (s *syncFakeState) ListRanges(ctx context.Context) ([]ports.RangeState, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.inner.ListRanges(ctx)
+}
+
+func (s *syncFakeState) ListRangesByOwner(ctx context.Context, ownerID string) ([]domain.RangeRecord, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.inner.ListRangesByOwner(ctx, ownerID)
+}
+
+func (s *syncFakeState) SetRangeOwner(ctx context.Context, rangeID, ownerID string) (ports.RangeState, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.inner.SetRangeOwner(ctx, rangeID, ownerID)
+}
+
+func (s *syncFakeState) DeleteRange(ctx context.Context, rangeID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.inner.DeleteRange(ctx, rangeID)
+}
+
+func (s *syncFakeState) SaveRangeSecrets(ctx context.Context, sec domain.RangeSecrets) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.inner.SaveRangeSecrets(ctx, sec)
+}
+
+func (s *syncFakeState) GetRangeSecrets(ctx context.Context, rangeID string) (domain.RangeSecrets, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.inner.GetRangeSecrets(ctx, rangeID)
+}
+
+func (s *syncFakeState) RecordExecutionLog(ctx context.Context, e domain.ExecutionLog) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.inner.RecordExecutionLog(ctx, e)
+}
+
+func (s *syncFakeState) ListExecutionLogs(ctx context.Context, rangeID string, limit int) ([]domain.ExecutionLog, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.inner.ListExecutionLogs(ctx, rangeID, limit)
+}
+
+func (s *syncFakeState) RecordAgentHeartbeat(ctx context.Context, hb domain.AgentHeartbeat) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.inner.RecordAgentHeartbeat(ctx, hb)
+}
+
+func (s *syncFakeState) ListAgentHeartbeats(ctx context.Context, rangeID string, limit int) ([]domain.AgentHeartbeat, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.inner.ListAgentHeartbeats(ctx, rangeID, limit)
+}
+
+func (s *syncFakeState) RecordMTTD(ctx context.Context, r domain.MTTDRecord) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.inner.RecordMTTD(ctx, r)
+}
+
+func (s *syncFakeState) ListMTTD(ctx context.Context, rangeID string) ([]domain.MTTDRecord, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.inner.ListMTTD(ctx, rangeID)
+}
+
+func (s *syncFakeState) RecordTriage(ctx context.Context, rangeID, taskID, analyst, notes string, triagedAt time.Time) (*domain.MTTDRecord, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.inner.RecordTriage(ctx, rangeID, taskID, analyst, notes, triagedAt)
+}
+
+func (s *syncFakeState) RecordContainment(ctx context.Context, rangeID, taskID, analyst, action string, containedAt time.Time) (*domain.MTTDRecord, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.inner.RecordContainment(ctx, rangeID, taskID, analyst, action, containedAt)
+}
+
+func (s *syncFakeState) UpsertUser(ctx context.Context, u *domain.UserRecord) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.inner.UpsertUser(ctx, u)
+}
+
+func (s *syncFakeState) GetUserByID(ctx context.Context, userID string) (*domain.UserRecord, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.inner.GetUserByID(ctx, userID)
+}
+
+func (s *syncFakeState) GetUserByUsername(ctx context.Context, username string) (*domain.UserRecord, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.inner.GetUserByUsername(ctx, username)
+}
+
+func (s *syncFakeState) CreateAPIToken(ctx context.Context, rec *domain.APITokenRecord) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.inner.CreateAPIToken(ctx, rec)
+}
+
+func (s *syncFakeState) ValidateAPIToken(ctx context.Context, tokenHash string) (*domain.UserRecord, *domain.APITokenRecord, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.inner.ValidateAPIToken(ctx, tokenHash)
+}
+
+type syncFakeAssets struct {
+	mu    sync.Mutex
+	inner *fakeAssets
+}
+
+func (s *syncFakeAssets) PrepareNodeAssets(ctx context.Context, rangeID string, node domain.Node, nets map[string]domain.Network) (NodeAssets, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.inner.PrepareNodeAssets(ctx, rangeID, node, nets)
+}
+
+func (s *syncFakeAssets) CleanupRangeAssets(rangeID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.inner.CleanupRangeAssets(rangeID)
+}
+
+func TestRangeEngineApplyConcurrentReservation(t *testing.T) {
+	ctx := context.Background()
+	rawHV := newFakeHypervisor()
+	rawState := newFakeState()
+	rawAssets := &fakeAssets{}
+	hv := &syncFakeHypervisor{
+		inner:      rawHV,
+		blockRange: "three-node-lab",
+		entered:    make(chan struct{}),
+		release:    make(chan struct{}),
+	}
+	st := &syncFakeState{inner: rawState}
+	assets := &syncFakeAssets{inner: rawAssets}
+	eng := NewRangeEngine(hv, st, assets)
+
+	winnerErr := make(chan error, 1)
+	go func() {
+		_, err := eng.Apply(ctx, sampleTopology())
+		winnerErr <- err
+	}()
+
+	select {
+	case <-hv.entered:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for winner Apply to enter CreateNetwork")
+	}
+
+	// While winner is still in CreateNetwork (before SaveRange), concurrent Applies
+	// mapping to the same rangeID must fail with ErrRangeExists without touching resources.
+	const contenders = 7
+	contenderErrs := make(chan error, contenders)
+	var wg sync.WaitGroup
+	for i := range contenders {
+		topo := sampleTopology()
+		if i%2 == 1 {
+			topo.Metadata.Name = "three-node LAB"
+		}
+		wg.Add(1)
+		go func(tp domain.Topology) {
+			defer wg.Done()
+			_, err := eng.Apply(ctx, tp)
+			contenderErrs <- err
+		}(topo)
+	}
+	wg.Wait()
+	close(contenderErrs)
+
+	for err := range contenderErrs {
+		if !errors.Is(err, ErrRangeExists) {
+			t.Fatalf("concurrent Apply: expected ErrRangeExists, got %v", err)
+		}
+		if !strings.Contains(err.Error(), "apply already in progress") {
+			t.Fatalf("concurrent Apply: expected in-progress message, got %v", err)
+		}
+	}
+
+	// An unrelated rangeID must not be blocked by three-node-lab's reservation.
+	other := sampleTopology()
+	other.Metadata.Name = "Other Lab"
+	if _, err := eng.Apply(ctx, other); err != nil {
+		t.Fatalf("unrelated Apply should not block: %v", err)
+	}
+
+	close(hv.release)
+	if err := <-winnerErr; err != nil {
+		t.Fatalf("winner Apply failed: %v", err)
+	}
+	if len(rawHV.destroyedVMs) != 0 || len(rawHV.destroyedNets) != 0 || len(rawAssets.cleaned) != 0 {
+		t.Fatalf("winner range was rolled back: vms=%v nets=%v assets=%v", rawHV.destroyedVMs, rawHV.destroyedNets, rawAssets.cleaned)
+	}
+
+	// After completion, state persistence keeps blocking duplicate applies.
+	if _, err := eng.Apply(ctx, sampleTopology()); !errors.Is(err, ErrRangeExists) {
+		t.Fatalf("post-Apply duplicate: expected ErrRangeExists, got %v", err)
+	}
+
+	// A failed Apply must release its in-process reservation so a retry succeeds.
+	failHV := newFakeHypervisor()
+	failHV.failCreateVMNode = "target-win01"
+	retryEng := NewRangeEngine(failHV, newFakeState(), &fakeAssets{})
+	if _, err := retryEng.Apply(ctx, sampleTopology()); err == nil {
+		t.Fatalf("expected simulated CreateVM failure")
+	}
+	failHV.failCreateVMNode = ""
+	if _, err := retryEng.Apply(ctx, sampleTopology()); err != nil {
+		t.Fatalf("retry after failed Apply should succeed: %v", err)
 	}
 }
 
