@@ -20,6 +20,14 @@ import (
 	"github.com/X-afe/meteor/orchestrator/internal/core/ports"
 )
 
+const defaultRangeAccessCacheTTL = 5 * time.Second
+
+type cachedRangeOwner struct {
+	ownerID   string
+	exists    bool
+	expiresAt time.Time
+}
+
 // Config controls the METEOR HTTP REST + WebSocket API server.
 type Config struct {
 	ListenAddr         string
@@ -40,6 +48,10 @@ type Server struct {
 
 	c2Mu      sync.RWMutex
 	c2Clients map[string]ports.AgentC2Port
+
+	rangeAccessMu       sync.RWMutex
+	rangeAccessCacheTTL time.Duration
+	rangeAccessCache    map[string]cachedRangeOwner
 
 	srvMu      sync.Mutex
 	httpServer *http.Server
@@ -69,17 +81,66 @@ func NewServer(store ports.StatePort, cfg Config) (*Server, error) {
 	}
 
 	s := &Server{
-		store:     store,
-		cfg:       cfg,
-		hub:       NewEventHub(),
-		c2Clients: make(map[string]ports.AgentC2Port),
+		store:               store,
+		cfg:                 cfg,
+		hub:                 NewEventHub(),
+		c2Clients:           make(map[string]ports.AgentC2Port),
+		rangeAccessCacheTTL: defaultRangeAccessCacheTTL,
+		rangeAccessCache:    make(map[string]cachedRangeOwner),
 	}
-	s.hub.setRangeAccessChecker(func(ctx context.Context, user *domain.UserRecord, rangeID string) bool {
-		_, _, err := s.authorizeRangeAccess(ctx, user, rangeID)
-		return err == nil
-	})
+	s.hub.setRangeAccessChecker(s.checkHubRangeAccess)
 	s.handler = s.buildHandler()
 	return s, nil
+}
+
+func (s *Server) setRangeAccessCacheTTL(ttl time.Duration) {
+	s.rangeAccessMu.Lock()
+	s.rangeAccessCacheTTL = ttl
+	s.rangeAccessCache = make(map[string]cachedRangeOwner)
+	s.rangeAccessMu.Unlock()
+}
+
+func (s *Server) checkHubRangeAccess(ctx context.Context, user *domain.UserRecord, rangeID string) bool {
+	if !s.cfg.AuthRequired {
+		return true
+	}
+	if user == nil {
+		return false
+	}
+	if user.Role == domain.RoleAdmin {
+		return true
+	}
+
+	now := time.Now()
+	s.rangeAccessMu.RLock()
+	ttl := s.rangeAccessCacheTTL
+	entry, ok := s.rangeAccessCache[rangeID]
+	s.rangeAccessMu.RUnlock()
+	if ok && now.Before(entry.expiresAt) {
+		return entry.exists && entry.ownerID == user.ID
+	}
+
+	rs, err := s.store.GetRange(ctx, rangeID)
+	if err != nil {
+		if errors.Is(err, ports.ErrNotFound) {
+			s.rangeAccessMu.Lock()
+			s.rangeAccessCache[rangeID] = cachedRangeOwner{
+				exists:    false,
+				expiresAt: now.Add(ttl),
+			}
+			s.rangeAccessMu.Unlock()
+		}
+		return false
+	}
+
+	s.rangeAccessMu.Lock()
+	s.rangeAccessCache[rangeID] = cachedRangeOwner{
+		ownerID:   rs.OwnerID,
+		exists:    true,
+		expiresAt: now.Add(ttl),
+	}
+	s.rangeAccessMu.Unlock()
+	return rs.OwnerID == user.ID
 }
 
 // Hub returns the server's WebSocket EventHub for publishing real-time range events.

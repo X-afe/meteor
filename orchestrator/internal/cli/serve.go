@@ -117,6 +117,11 @@ func newServeCmd(v *viper.Viper) *cobra.Command {
 				return err
 			}
 
+			bridgeMgr := startServeIPCBridge(sigCtx, homeDir, srv, func(format string, args ...any) {
+				logVerbose(cmd, v, format, args...)
+			})
+			defer bridgeMgr.Stop()
+
 			scheme := "http"
 			if tlsCert != "" {
 				scheme = "https"
@@ -132,6 +137,7 @@ func newServeCmd(v *viper.Viper) *cobra.Command {
 
 			<-sigCtx.Done()
 
+			bridgeMgr.Stop()
 			shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			return srv.Shutdown(shutdownCtx)

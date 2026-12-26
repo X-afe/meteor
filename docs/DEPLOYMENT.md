@@ -268,6 +268,8 @@ Every `serve` flag can also be set under `serve.*` in `.meteor.yaml`.
 | `POST /api/v1/ranges/{id}/c2/control` | `operator` | Send live C2 control command (pause/resume/prioritize/abort/kill) |
 | `GET /ws/events` | `viewer` (when auth enabled) | RFC 6455 WebSocket stream of live range, C2, alert, and purple events |
 
+When `meteor serve` and `meteor load` run on the same host with the same `--home-dir`, `meteor serve` automatically discovers `<home-dir>/run/<range-id>.sock`, attaches the live C2 client, and bridges both C2 agent events and normalized SIEM alerts onto `/ws/events`. Cross-host deployments require sharing state over PostgreSQL and do not yet stream live IPC events across hosts.
+
 ---
 
 ## 7. Bubble Tea v2 TUI Keybindings
