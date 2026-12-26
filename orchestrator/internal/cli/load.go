@@ -732,10 +732,13 @@ func ipcSocketPath(homeDir, rangeID string) string {
 func loadRangePKI(ctx context.Context, store ports.StatePort, rangeID string) (*pki.RangePKI, domain.RangeSecrets, error) {
 	secrets, err := store.GetRangeSecrets(ctx, rangeID)
 	if err != nil {
-		return nil, domain.RangeSecrets{}, fmt.Errorf("load range PKI secrets for %q (run `meteor destroy`, then `meteor apply`): %w", rangeID, err)
+		if errors.Is(err, ports.ErrNotFound) {
+			return nil, domain.RangeSecrets{}, fmt.Errorf("load range PKI secrets for %q (run `meteor destroy --range %s`, then `meteor apply`): %w", rangeID, rangeID, err)
+		}
+		return nil, domain.RangeSecrets{}, fmt.Errorf("load range PKI secrets for %q: %w", rangeID, err)
 	}
 	if len(secrets.CACertPEM) == 0 || len(secrets.CAKeyPEM) == 0 {
-		return nil, domain.RangeSecrets{}, fmt.Errorf("persisted CA certificate/key missing for range %q (run `meteor destroy`, then `meteor apply`)", rangeID)
+		return nil, domain.RangeSecrets{}, fmt.Errorf("persisted CA certificate/key missing for range %q (run `meteor destroy --range %s`, then `meteor apply`)", rangeID, rangeID)
 	}
 	loaded, err := pki.LoadRangePKI(rangeID, 24*time.Hour, secrets.CACertPEM, secrets.CAKeyPEM)
 	if err != nil {

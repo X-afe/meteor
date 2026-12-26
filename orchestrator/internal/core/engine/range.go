@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 
 	"github.com/X-afe/meteor/orchestrator/internal/core/domain"
 	"github.com/X-afe/meteor/orchestrator/internal/core/ports"
@@ -57,15 +58,38 @@ type RangeEngine struct {
 	state       ports.StatePort
 	assets      AssetPreparer
 	provisioner RangeProvisioner
+
+	mu       sync.Mutex
+	inFlight map[string]struct{}
 }
 
 // NewRangeEngine constructs a RangeEngine wired to HypervisorPort, StatePort, and AssetPreparer.
 func NewRangeEngine(hv ports.HypervisorPort, state ports.StatePort, assets AssetPreparer) *RangeEngine {
 	return &RangeEngine{
-		hv:     hv,
-		state:  state,
-		assets: assets,
+		hv:       hv,
+		state:    state,
+		assets:   assets,
+		inFlight: make(map[string]struct{}),
 	}
+}
+
+func (e *RangeEngine) reserveRange(rangeID string) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.inFlight == nil {
+		e.inFlight = make(map[string]struct{})
+	}
+	if _, exists := e.inFlight[rangeID]; exists {
+		return false
+	}
+	e.inFlight[rangeID] = struct{}{}
+	return true
+}
+
+func (e *RangeEngine) releaseRange(rangeID string) {
+	e.mu.Lock()
+	delete(e.inFlight, rangeID)
+	e.mu.Unlock()
 }
 
 // SetProvisioner attaches an optional post-boot RangeProvisioner executed at the end of Apply.
@@ -86,6 +110,15 @@ func (e *RangeEngine) Apply(ctx context.Context, topo domain.Topology) (ports.Ra
 	if rangeID == "" {
 		return ports.RangeState{}, fmt.Errorf("engine: topology metadata.name must produce a non-empty range ID")
 	}
+
+	// Reserve rangeID in-process until Apply completes (and either persists state or rolls back).
+	if !e.reserveRange(rangeID) {
+		return ports.RangeState{}, fmt.Errorf(
+			"%w: %q (apply already in progress): wait for it to finish, or change metadata.name",
+			ErrRangeExists, rangeID,
+		)
+	}
+	defer e.releaseRange(rangeID)
 
 	existing, err := e.state.GetRange(ctx, rangeID)
 	if err == nil {

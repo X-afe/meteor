@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -603,7 +604,7 @@ func newApplyCmd(v *viper.Viper) *cobra.Command {
 
 			rs, err := eng.Apply(cmd.Context(), topo)
 			if err != nil {
-				return err
+				return formatApplyError(sanitizeRangeIDForCLI(topo.Metadata.Name), err)
 			}
 
 			_, err = fmt.Fprintf(
@@ -630,6 +631,13 @@ func newApplyCmd(v *viper.Viper) *cobra.Command {
 	cmd.Flags().DurationVar(&provisionTimeout, "provision-timeout", 3*time.Minute, "Maximum time to wait for each VM SSH/WinRM endpoint")
 
 	return cmd
+}
+
+func formatApplyError(rangeID string, err error) error {
+	if errors.Is(err, engine.ErrRangeExists) {
+		return fmt.Errorf("%w; run `meteor destroy --range %s` first", err, rangeID)
+	}
+	return err
 }
 
 func parseADAuthKind(raw string) (ports.AuthKind, error) {
