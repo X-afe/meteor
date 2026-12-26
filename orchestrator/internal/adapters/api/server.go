@@ -303,10 +303,11 @@ func (s *Server) buildHandler() http.Handler {
 	mux.HandleFunc("GET /api/v1/ranges/{id}/mttd", s.requireRole(domain.RoleViewer, s.handleGetMTTD))
 	mux.HandleFunc("GET /api/v1/ranges/{id}/logs", s.requireRole(domain.RoleViewer, s.handleGetLogs))
 
-	// Purple Team scoring mutations and live C2 control (operator+, owner-scoped for non-admins).
+	// Purple Team scoring mutations, live C2 control, and admin ownership management.
 	mux.HandleFunc("POST /api/v1/ranges/{id}/triage", s.requireRole(domain.RoleOperator, s.handleRecordTriage))
 	mux.HandleFunc("POST /api/v1/ranges/{id}/contain", s.requireRole(domain.RoleOperator, s.handleRecordContain))
 	mux.HandleFunc("POST /api/v1/ranges/{id}/c2/control", s.requireRole(domain.RoleOperator, s.handleC2Control))
+	mux.HandleFunc("PATCH /api/v1/ranges/{id}/owner", s.requireRole(domain.RoleAdmin, s.handleSetRangeOwner))
 
 	// Real-time RFC 6455 WebSocket stream.
 	mux.HandleFunc("GET /ws/events", s.handleWSEvents)
@@ -348,7 +349,7 @@ func (s *Server) securityAndCORSMiddleware(next http.Handler) http.Handler {
 				w.Header().Set("Access-Control-Allow-Origin", origin)
 				w.Header().Set("Vary", "Origin")
 				w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
-				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PATCH, OPTIONS")
 				if r.Method == http.MethodOptions {
 					w.WriteHeader(http.StatusNoContent)
 					return

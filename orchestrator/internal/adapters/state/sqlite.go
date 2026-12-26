@@ -396,6 +396,48 @@ func (s *gormStore) ListRangesByOwner(ctx context.Context, ownerID string) ([]do
 	return out, nil
 }
 
+// SetRangeOwner updates owner_id on an existing persisted range without overwriting other fields.
+func (s *gormStore) SetRangeOwner(ctx context.Context, rangeID, ownerID string) (ports.RangeState, error) {
+	rangeID = strings.TrimSpace(rangeID)
+	if rangeID == "" {
+		return ports.RangeState{}, fmt.Errorf("state: rangeID must not be empty")
+	}
+	ownerID = strings.TrimSpace(ownerID)
+
+	var updated ports.RangeState
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var row rangeModel
+		if err := tx.First(&row, "range_id = ?", rangeID).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return fmt.Errorf("%w: range %q", ports.ErrNotFound, rangeID)
+			}
+			return fmt.Errorf("state: lookup range %q: %w", rangeID, err)
+		}
+		now := time.Now().UTC()
+		if err := tx.Model(&row).Updates(map[string]any{
+			"owner_id":   ownerID,
+			"updated_at": now,
+		}).Error; err != nil {
+			return fmt.Errorf("state: update owner for range %q: %w", rangeID, err)
+		}
+		row.OwnerID = ownerID
+		row.UpdatedAt = now
+		st, err := decodeRangeModel(row)
+		if err != nil {
+			return err
+		}
+		updated = st
+		return nil
+	})
+	if err != nil {
+		return ports.RangeState{}, err
+	}
+	if err := s.postWrite(); err != nil {
+		return ports.RangeState{}, err
+	}
+	return updated, nil
+}
+
 // DeleteRange removes a range record and its associated secrets, logs, heartbeats, and MTTD records in a transaction.
 func (s *gormStore) DeleteRange(ctx context.Context, rangeID string) error {
 	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
@@ -946,6 +988,24 @@ func (s *gormStore) UpsertUser(ctx context.Context, user *domain.UserRecord) err
 		return err
 	}
 	return s.postWrite()
+}
+
+// GetUserByID retrieves a persisted RBAC user by internal user ID.
+func (s *gormStore) GetUserByID(ctx context.Context, userID string) (*domain.UserRecord, error) {
+	userID = strings.TrimSpace(userID)
+	if userID == "" {
+		return nil, fmt.Errorf("state: userID must not be empty")
+	}
+	var row userModel
+	err := s.db.WithContext(ctx).Where("id = ?", userID).First(&row).Error
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, fmt.Errorf("%w: user %q", ports.ErrNotFound, userID)
+		}
+		return nil, fmt.Errorf("state: get user %q: %w", userID, err)
+	}
+	rec := decodeUserModel(row)
+	return &rec, nil
 }
 
 // GetUserByUsername retrieves a persisted RBAC user by username.

@@ -23,6 +23,7 @@ type StatePort interface {
 	GetRange(ctx context.Context, rangeID string) (RangeState, error)
 	ListRanges(ctx context.Context) ([]RangeState, error)
 	ListRangesByOwner(ctx context.Context, ownerID string) ([]domain.RangeRecord, error)
+	SetRangeOwner(ctx context.Context, rangeID, ownerID string) (RangeState, error)
 	DeleteRange(ctx context.Context, rangeID string) error
 	SaveRangeSecrets(ctx context.Context, secrets domain.RangeSecrets) error
 	GetRangeSecrets(ctx context.Context, rangeID string) (domain.RangeSecrets, error)
@@ -35,6 +36,7 @@ type StatePort interface {
 	RecordTriage(ctx context.Context, rangeID, taskID, analyst, notes string, triagedAt time.Time) (*domain.MTTDRecord, error)
 	RecordContainment(ctx context.Context, rangeID, taskID, analyst, action string, containedAt time.Time) (*domain.MTTDRecord, error)
 	UpsertUser(ctx context.Context, user *domain.UserRecord) error
+	GetUserByID(ctx context.Context, userID string) (*domain.UserRecord, error)
 	GetUserByUsername(ctx context.Context, username string) (*domain.UserRecord, error)
 	CreateAPIToken(ctx context.Context, rec *domain.APITokenRecord) error
 	ValidateAPIToken(ctx context.Context, tokenHash string) (*domain.UserRecord, *domain.APITokenRecord, error)

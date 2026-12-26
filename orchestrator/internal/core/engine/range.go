@@ -58,9 +58,9 @@ type RangeEngine struct {
 	state       ports.StatePort
 	assets      AssetPreparer
 	provisioner RangeProvisioner
-
-	mu       sync.Mutex
-	inFlight map[string]struct{}
+	mu          sync.Mutex
+	inFlight    map[string]struct{}
+	ownerID     string
 }
 
 // NewRangeEngine constructs a RangeEngine wired to HypervisorPort, StatePort, and AssetPreparer.
@@ -95,6 +95,13 @@ func (e *RangeEngine) releaseRange(rangeID string) {
 // SetProvisioner attaches an optional post-boot RangeProvisioner executed at the end of Apply.
 func (e *RangeEngine) SetProvisioner(p RangeProvisioner) {
 	e.provisioner = p
+}
+
+// SetOwner configures the owner user ID persisted on ranges created by Apply.
+func (e *RangeEngine) SetOwner(ownerID string) {
+	e.mu.Lock()
+	e.ownerID = strings.TrimSpace(ownerID)
+	e.mu.Unlock()
 }
 
 // Apply provisions isolated networks, per-node CoW overlays and seed ISOs, VMs, and state persistence.
@@ -214,10 +221,15 @@ func (e *RangeEngine) Apply(ctx context.Context, topo domain.Topology) (ports.Ra
 		}
 	}
 
+	e.mu.Lock()
+	ownerID := e.ownerID
+	e.mu.Unlock()
+
 	rs := ports.RangeState{
 		RangeID:  rangeID,
 		Name:     topo.Metadata.Name,
 		Status:   "provisioning",
+		OwnerID:  ownerID,
 		Topology: topo,
 		Handles:  createdHandles,
 	}

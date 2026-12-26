@@ -474,6 +474,7 @@ func newApplyCmd(v *viper.Viper) *cobra.Command {
 	var skipProvision bool
 	var webhookTLS bool
 	var provisionTimeout time.Duration
+	var owner string
 
 	cmd := &cobra.Command{
 		Use:   "apply",
@@ -509,6 +510,13 @@ func newApplyCmd(v *viper.Viper) *cobra.Command {
 				resolvedKrbConf = expandHome(resolvedKrbConf)
 			}
 
+			resolvedOwner := strings.TrimSpace(owner)
+			if !cmd.Flags().Changed("owner") {
+				if cfgOwner := strings.TrimSpace(v.GetString("apply.owner")); cfgOwner != "" {
+					resolvedOwner = cfgOwner
+				}
+			}
+
 			topo, err := config.LoadTopology(path)
 			if err != nil {
 				return err
@@ -535,6 +543,15 @@ func newApplyCmd(v *viper.Viper) *cobra.Command {
 			}
 			defer closeStore()
 
+			var ownerUserID string
+			if resolvedOwner != "" {
+				ownerUser, err := resolveRangeOwnerID(cmd.Context(), store, resolvedOwner)
+				if err != nil {
+					return err
+				}
+				ownerUserID = ownerUser.ID
+			}
+
 			baseAllowPorts := baseHostAllowPorts(topo)
 			hvCfg := buildHypervisorConfig(v, homeDir, baseAllowPorts)
 			hv, err := hypervisor.NewHypervisor(cmd.Context(), hvCfg)
@@ -552,6 +569,7 @@ func newApplyCmd(v *viper.Viper) *cobra.Command {
 				sshPubKey:     resolvedPubKey,
 				adminPassword: resolvedPass,
 			})
+			eng.SetOwner(ownerUserID)
 			if report, recErr := eng.Reconcile(cmd.Context()); recErr != nil {
 				logWarn(cmd, "startup reconcile failed: %v", recErr)
 			} else if len(report.OrphanDomains) > 0 || len(report.OrphanNetworks) > 0 || len(report.MissingDomains) > 0 || len(report.MissingNetworks) > 0 {
@@ -629,6 +647,7 @@ func newApplyCmd(v *viper.Viper) *cobra.Command {
 	cmd.Flags().BoolVar(&skipProvision, "skip-provision", false, "Skip waiting for SSH/WinRM provisioning after starting VMs")
 	cmd.Flags().BoolVar(&webhookTLS, "webhook-tls", false, "Configure SIEM webhook integration URLs to use HTTPS/TLS 1.3 regardless of port")
 	cmd.Flags().DurationVar(&provisionTimeout, "provision-timeout", 3*time.Minute, "Maximum time to wait for each VM SSH/WinRM endpoint")
+	cmd.Flags().StringVar(&owner, "owner", "", "Optional RBAC username or user ID owning the deployed range")
 
 	return cmd
 }

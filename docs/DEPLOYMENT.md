@@ -249,7 +249,7 @@ Every `serve` flag can also be set under `serve.*` in `.meteor.yaml`.
 | :--- | :--- |
 | `viewer` | Read health, own identity, ranges (owner-scoped for non-admins), topology, MTTD scorecard, logs, and `/ws/events` |
 | `operator` | All `viewer` permissions plus triage, containment, and C2 control actions |
-| `admin` | All `operator` permissions plus cross-owner range visibility and API token creation (`POST /api/v1/auth/tokens`) |
+| `admin` | All `operator` permissions plus cross-owner range visibility, API token creation (`POST /api/v1/auth/tokens`), and range owner assignment (`PATCH /api/v1/ranges/{id}/owner`) |
 
 ### REST and WebSocket API Reference
 
@@ -266,7 +266,10 @@ Every `serve` flag can also be set under `serve.*` in `.meteor.yaml`.
 | `POST /api/v1/ranges/{id}/triage` | `operator` | Record analyst triage milestone (`MTTT`) |
 | `POST /api/v1/ranges/{id}/contain` | `operator` | Record containment milestone (`MTTC`) |
 | `POST /api/v1/ranges/{id}/c2/control` | `operator` | Send live C2 control command (pause/resume/prioritize/abort/kill) |
+| `PATCH /api/v1/ranges/{id}/owner` | `admin` | Assign or transfer range ownership by `username` or `owner_id` |
 | `GET /ws/events` | `viewer` (when auth enabled) | RFC 6455 WebSocket stream of live range, C2, alert, and purple events |
+
+To assign a range owner from the CLI (by username or user ID), pass `--owner <user>` to `meteor apply` or update an existing range with `meteor range set-owner --range <range-id> --owner <user>`.
 
 When `meteor serve` and `meteor load` run on the same host with the same `--home-dir`, `meteor serve` automatically discovers `<home-dir>/run/<range-id>.sock`, attaches the live C2 client, and bridges both C2 agent events and normalized SIEM alerts onto `/ws/events`. Cross-host deployments require sharing state over PostgreSQL and do not yet stream live IPC events across hosts.
 
