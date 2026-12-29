@@ -63,7 +63,7 @@ func NewRootCmd(version string) *cobra.Command {
 	}
 
 	pf := rootCmd.PersistentFlags()
-	pf.String("config", "", "Explicit path to a .meteor.yaml config file (env METEOR_CONFIG; overrides <home-dir>/.meteor.yaml)")
+	pf.String("config", "", "Explicit path to a .meteor.yaml config file (env METEOR_CONFIG; replaces <home-dir>/.meteor.yaml)")
 	pf.String("home-dir", defaultHome, "METEOR home directory for golden images and artifact cache")
 	pf.String("state-db", ".meteor.db", "Path to the local SQLite state database")
 	pf.String("state-dsn", "", "State store DSN (postgres://... or SQLite path; overrides --state-db; env METEOR_STATE_DSN)")

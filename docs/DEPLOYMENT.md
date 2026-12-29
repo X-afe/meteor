@@ -10,14 +10,14 @@ Viper resolves settings in the following order (highest precedence first):
 
 1. CLI flags (e.g., `--hypervisor proxmox`, `--state-dsn ...`)
 2. Environment variables with prefix `METEOR_` (`-` and `.` become `_`, e.g., `METEOR_HYPERVISOR`, `METEOR_STATE_DSN`, `METEOR_STATE_KEY_FILE`)
-3. Explicit config file passed via `--config <path>` or `METEOR_CONFIG`
-4. `.meteor.yaml` in `--home-dir` (defaults to `~/.meteor/.meteor.yaml`; METEOR never auto-loads `.meteor.yaml` from the current working directory)
+3. Explicit config file passed via `--config <path>` or `METEOR_CONFIG` (replaces `<home-dir>/.meteor.yaml` completely when set, rather than merging or falling back to it for unset keys)
+4. `.meteor.yaml` in `--home-dir` (defaults to `~/.meteor/.meteor.yaml` when `--config` / `METEOR_CONFIG` is unset; METEOR never auto-loads `.meteor.yaml` from the current working directory)
 
 ### Global Flags
 
 | Flag | Default | Env Variable | Description |
 | :--- | :--- | :--- | :--- |
-| `--config` | *(empty)* | `METEOR_CONFIG` | Explicit path to a `.meteor.yaml` config file (overrides `<home-dir>/.meteor.yaml`) |
+| `--config` | *(empty)* | `METEOR_CONFIG` | Explicit path to a `.meteor.yaml` config file (replaces `<home-dir>/.meteor.yaml` without merging) |
 | `--home-dir` | `~/.meteor` | `METEOR_HOME_DIR` | Golden images, artifact cache, and Unix IPC sockets |
 | `--state-db` | `.meteor.db` | `METEOR_STATE_DB` | Local SQLite database path |
 | `--state-dsn` | *(empty)* | `METEOR_STATE_DSN` | `postgres://...` or SQLite path (overrides `--state-db`) |
@@ -176,7 +176,7 @@ METEOR includes an INetSim-compatible pure-Go Fake Internet responder (`RFC 1035
 
 Optional flags:
 
-- `--config <yaml-or-json>`: Custom DNS records and HTTP routes
+- `--fakeinet-config <yaml-or-json>`: Custom DNS records and HTTP routes
 - `--sinkhole-ipv6 <ip>`: Catch-all IPv6 address for unmatched `AAAA` queries
 - `--allow-wildcard`: Explicitly permit binding to `0.0.0.0` or `::` (refused by default)
 - Set any port flag to `-1` to disable that protocol listener

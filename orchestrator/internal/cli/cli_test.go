@@ -1363,6 +1363,127 @@ func TestCLIExplicitConfigFlagAndEnv(t *testing.T) {
 	if envErr != nil || !strings.Contains(envOut, "cfg-lab") {
 		t.Fatalf("expected METEOR_CONFIG to load state-db with cfg-lab, out=%q err=%v", envOut, envErr)
 	}
+	t.Setenv("METEOR_CONFIG", "")
+
+	// Explicit --config replaces (does not merge with or fall back to) <home-dir>/.meteor.yaml.
+	homeDBPath := filepath.Join(tmp, "home.db")
+	homeStore, err := state.OpenSQLite(homeDBPath)
+	if err != nil {
+		t.Fatalf("OpenSQLite(home): %v", err)
+	}
+	if err := homeStore.SaveRange(context.Background(), ports.RangeState{
+		RangeID: "home-only-lab",
+		Name:    "home-only-lab",
+		Status:  "running",
+	}); err != nil {
+		t.Fatalf("SaveRange(home): %v", err)
+	}
+	_ = homeStore.Close()
+
+	homeWithCfg := t.TempDir()
+	if err := os.WriteFile(filepath.Join(homeWithCfg, ".meteor.yaml"), []byte("state-db: "+homeDBPath+"\n"), 0o600); err != nil {
+		t.Fatalf("write home .meteor.yaml: %v", err)
+	}
+	// Baseline: without --config, <home-dir>/.meteor.yaml is loaded.
+	homeOut, homeErr := executeCLI(t, "status", "--home-dir", homeWithCfg)
+	if homeErr != nil || !strings.Contains(homeOut, "home-only-lab") {
+		t.Fatalf("expected baseline <home-dir>/.meteor.yaml to load home-only-lab, out=%q err=%v", homeOut, homeErr)
+	}
+	// With an explicit --config that leaves state-db unset, <home-dir>/.meteor.yaml must NOT be merged.
+	emptyWorkDir := t.TempDir()
+	t.Chdir(emptyWorkDir)
+	noDBCfg := filepath.Join(tmp, "no-db.yaml")
+	if err := os.WriteFile(noDBCfg, []byte("verbose: false\n"), 0o600); err != nil {
+		t.Fatalf("write no-db.yaml: %v", err)
+	}
+	noMergeOut, noMergeErr := executeCLI(t, "status", "--home-dir", homeWithCfg, "--config", noDBCfg)
+	if noMergeErr != nil {
+		t.Fatalf("expected status with --config without state-db to succeed, got err=%v", noMergeErr)
+	}
+	if strings.Contains(noMergeOut, "home-only-lab") {
+		t.Fatalf("explicit --config must replace <home-dir>/.meteor.yaml without merging unset keys, out=%q", noMergeOut)
+	}
+
+	// When HOME is unset and defaultHomeDir() falls back to relative ".meteor",
+	// ./.meteor/.meteor.yaml in cwd must be ignored.
+	t.Setenv("HOME", "")
+	t.Setenv("METEOR_HOME_DIR", "")
+	t.Setenv("METEOR_CONFIG", "")
+	relCwd := t.TempDir()
+	relMeteorDir := filepath.Join(relCwd, ".meteor")
+	if err := os.MkdirAll(relMeteorDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll(.meteor): %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(relMeteorDir, ".meteor.yaml"), []byte("state-db: "+homeDBPath+"\n"), 0o600); err != nil {
+		t.Fatalf("write ./.meteor/.meteor.yaml: %v", err)
+	}
+	t.Chdir(relCwd)
+	relOut, relErr := executeCLI(t, "status")
+	if relErr != nil {
+		t.Fatalf("status with unset HOME should succeed, got err=%v", relErr)
+	}
+	if strings.Contains(relOut, "home-only-lab") {
+		t.Fatalf("relative ./.meteor/.meteor.yaml must be ignored when HOME is unset, out=%q", relOut)
+	}
+	if err := os.WriteFile(filepath.Join(relMeteorDir, ".meteor.yaml"), []byte("state-db: [unterminated\n"), 0o600); err != nil {
+		t.Fatalf("write malformed ./.meteor/.meteor.yaml: %v", err)
+	}
+	if _, err := executeCLI(t, "version"); err != nil {
+		t.Fatalf("malformed relative ./.meteor/.meteor.yaml must be ignored when HOME is unset, got err=%v", err)
+	}
+}
+
+func TestCLIFakeInetDoesNotShadowGlobalConfigFlag(t *testing.T) {
+	tmp := t.TempDir()
+	cleanHome := t.TempDir()
+
+	// 1. meteor fakeinet start --help must list --config in Global Flags and --fakeinet-config in Flags.
+	helpOut, err := executeCLI(t, "fakeinet", "start", "--help")
+	if err != nil {
+		t.Fatalf("fakeinet start --help failed: %v", err)
+	}
+	if !strings.Contains(helpOut, "--fakeinet-config") {
+		t.Fatalf("expected --fakeinet-config in fakeinet start --help, got:\n%s", helpOut)
+	}
+	globalIdx := strings.Index(helpOut, "Global Flags:")
+	if globalIdx == -1 || !strings.Contains(helpOut[globalIdx:], "--config") {
+		t.Fatalf("expected --config under Global Flags in fakeinet start --help, got:\n%s", helpOut)
+	}
+
+	// 2. meteor --config <missing> fakeinet start must fail in PersistentPreRunE, not fakeinet.LoadConfigFile.
+	missingMeteorCfg := filepath.Join(tmp, "missing-meteor.yaml")
+	if _, err := executeCLI(t, "--home-dir", cleanHome, "--config", missingMeteorCfg, "fakeinet", "start"); err == nil || !strings.Contains(err.Error(), "load meteor config") {
+		t.Fatalf("expected root PersistentPreRunE load meteor config error, got: %v", err)
+	}
+
+	// 3. Valid --config + missing --fakeinet-config passes root PersistentPreRunE and fails in fakeinet.
+	validMeteorCfg := filepath.Join(tmp, "meteor.yaml")
+	if err := os.WriteFile(validMeteorCfg, []byte("verbose: true\n"), 0o600); err != nil {
+		t.Fatalf("write meteor.yaml: %v", err)
+	}
+	missingFakeInetCfg := filepath.Join(tmp, "missing-fakeinet.yaml")
+	if _, err := executeCLI(t, "--home-dir", cleanHome, "--config", validMeteorCfg, "fakeinet", "start", "--fakeinet-config", missingFakeInetCfg); err == nil || !strings.Contains(err.Error(), "fakeinet: read config") {
+		t.Fatalf("expected fakeinet: read config error, got: %v", err)
+	}
+
+	// 4. Both --config and --fakeinet-config work together cleanly.
+	validFakeInetCfg := filepath.Join(tmp, "fakeinet.yaml")
+	if err := os.WriteFile(validFakeInetCfg, []byte("bind_ip: 127.0.0.1\n"), 0o600); err != nil {
+		t.Fatalf("write fakeinet.yaml: %v", err)
+	}
+	out, err := executeCLIUntilOutput(t, "METEOR FakeInternet listening:", 5*time.Second,
+		"--home-dir", cleanHome,
+		"--config", validMeteorCfg,
+		"fakeinet", "start",
+		"--fakeinet-config", validFakeInetCfg,
+		"--bind", "127.0.0.1",
+		"--dns-port", "0",
+		"--http-port", "0",
+		"--https-port", "0",
+	)
+	if err != nil {
+		t.Fatalf("fakeinet start with both --config and --fakeinet-config failed: %v\n%s", err, out)
+	}
 }
 
 func TestApplyProvisionerFailsClosedOnCorruptArtifactCache(t *testing.T) {
