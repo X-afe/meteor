@@ -7,11 +7,15 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"mime"
 	"net"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -35,6 +39,7 @@ type cachedRangeOwner struct {
 type Config struct {
 	ListenAddr         string
 	AuthRequired       bool
+	AllowedHosts       []string
 	CORSAllowedOrigins []string
 	WebDir             string
 	TLSCertFile        string
@@ -56,10 +61,12 @@ type Server struct {
 	rangeAccessCacheTTL time.Duration
 	rangeAccessCache    map[string]cachedRangeOwner
 
-	srvMu      sync.Mutex
-	httpServer *http.Server
-	listener   net.Listener
-	handler    http.Handler
+	srvMu        sync.Mutex
+	httpServer   *http.Server
+	listener     net.Listener
+	handler      http.Handler
+	allowedHosts map[string]struct{}
+	enforceHosts bool
 }
 
 // NewServer constructs a configured METEOR API Server backed by store.
@@ -82,6 +89,10 @@ func NewServer(store ports.StatePort, cfg Config) (*Server, error) {
 			return nil, fmt.Errorf("api: web-dir %q is not a directory", cfg.WebDir)
 		}
 	}
+	allowedHosts, enforceHosts, err := buildAllowedHosts(cfg)
+	if err != nil {
+		return nil, err
+	}
 
 	s := &Server{
 		store:               store,
@@ -90,6 +101,8 @@ func NewServer(store ports.StatePort, cfg Config) (*Server, error) {
 		c2Clients:           make(map[string]ports.AgentC2Port),
 		rangeAccessCacheTTL: defaultRangeAccessCacheTTL,
 		rangeAccessCache:    make(map[string]cachedRangeOwner),
+		allowedHosts:        allowedHosts,
+		enforceHosts:        enforceHosts,
 	}
 	s.hub.setRangeAccessChecker(s.checkHubRangeAccess)
 	s.handler = s.buildHandler()
@@ -327,6 +340,205 @@ func (s *Server) buildHandler() http.Handler {
 	return s.securityAndCORSMiddleware(mux)
 }
 
+func parseHostHeader(raw string) (hostname string, port string, ok bool) {
+	if raw == "" {
+		return "", "", false
+	}
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if c <= 0x20 || c >= 0x7f || c == '/' || c == '\\' || c == '@' || c == '?' || c == '#' || c == '*' {
+			return "", "", false
+		}
+	}
+	host := raw
+	bracketed := false
+	if strings.HasPrefix(raw, "[") {
+		bracketed = true
+		if strings.HasSuffix(raw, "]") {
+			host = raw[1 : len(raw)-1]
+		} else {
+			h, p, err := net.SplitHostPort(raw)
+			if err != nil || p == "" {
+				return "", "", false
+			}
+			host = h
+			port = p
+		}
+	} else if strings.Contains(raw, ":") {
+		h, p, err := net.SplitHostPort(raw)
+		if err != nil || p == "" {
+			return "", "", false
+		}
+		host = h
+		port = p
+	}
+	if host == "" {
+		return "", "", false
+	}
+	if port != "" {
+		if port[0] == '0' {
+			return "", "", false
+		}
+		for i := 0; i < len(port); i++ {
+			if port[i] < '0' || port[i] > '9' {
+				return "", "", false
+			}
+		}
+		pNum, err := strconv.Atoi(port)
+		if err != nil || pNum < 1 || pNum > 65535 {
+			return "", "", false
+		}
+	}
+	if bracketed {
+		addr, err := netip.ParseAddr(host)
+		if err != nil || !addr.Is6() || addr.Zone() != "" {
+			return "", "", false
+		}
+		return addr.Unmap().String(), port, true
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		if addr.Is6() || addr.Zone() != "" {
+			return "", "", false
+		}
+		return addr.Unmap().String(), port, true
+	}
+	if !isValidDNSName(host) {
+		return "", "", false
+	}
+	return strings.ToLower(host), port, true
+}
+
+func isValidDNSName(host string) bool {
+	if len(host) == 0 || len(host) > 253 {
+		return false
+	}
+	labelLen := 0
+	for i := 0; i < len(host); i++ {
+		c := host[i]
+		if c == '.' {
+			if labelLen == 0 || host[i-1] == '-' {
+				return false
+			}
+			labelLen = 0
+			continue
+		}
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		if !isAlphaNum && c != '-' {
+			return false
+		}
+		if labelLen == 0 && c == '-' {
+			return false
+		}
+		labelLen++
+		if labelLen > 63 {
+			return false
+		}
+	}
+	return labelLen > 0 && host[len(host)-1] != '-'
+}
+
+func buildAllowedHosts(cfg Config) (allowed map[string]struct{}, enforce bool, err error) {
+	allowed = make(map[string]struct{})
+	for _, raw := range cfg.AllowedHosts {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" || strings.Contains(trimmed, "*") {
+			return nil, false, fmt.Errorf("api: invalid allowed host %q", raw)
+		}
+		if addr, parseErr := netip.ParseAddr(trimmed); parseErr == nil {
+			if addr.Zone() != "" {
+				return nil, false, fmt.Errorf("api: invalid allowed host %q", raw)
+			}
+			allowed[addr.Unmap().String()] = struct{}{}
+			continue
+		}
+		h, _, ok := parseHostHeader(trimmed)
+		if !ok {
+			return nil, false, fmt.Errorf("api: invalid allowed host %q", raw)
+		}
+		allowed[h] = struct{}{}
+	}
+
+	listenHost := strings.TrimSpace(cfg.ListenAddr)
+	if h, _, splitErr := net.SplitHostPort(listenHost); splitErr == nil {
+		listenHost = h
+	}
+	listenHost = strings.Trim(listenHost, "[]")
+
+	addLoopback := func() {
+		allowed["localhost"] = struct{}{}
+		allowed["127.0.0.1"] = struct{}{}
+		allowed["::1"] = struct{}{}
+	}
+
+	if listenHost == "" {
+		if !cfg.AuthRequired {
+			addLoopback()
+			return allowed, true, nil
+		}
+		return allowed, len(allowed) > 0, nil
+	}
+
+	if addr, parseErr := netip.ParseAddr(listenHost); parseErr == nil {
+		unmapped := addr.Unmap()
+		if unmapped.IsUnspecified() {
+			if !cfg.AuthRequired {
+				addLoopback()
+				return allowed, true, nil
+			}
+			return allowed, len(allowed) > 0, nil
+		}
+		if unmapped.IsLoopback() {
+			addLoopback()
+		}
+		allowed[unmapped.String()] = struct{}{}
+		return allowed, true, nil
+	}
+
+	lower := strings.ToLower(listenHost)
+	if lower == "localhost" {
+		addLoopback()
+		return allowed, true, nil
+	}
+	allowed[lower] = struct{}{}
+	return allowed, true, nil
+}
+
+func (s *Server) isSameOrigin(origin string, r *http.Request) bool {
+	u, err := url.Parse(origin)
+	if err != nil || u.User != nil || u.Host == "" || u.RawQuery != "" || u.Fragment != "" {
+		return false
+	}
+	if u.Path != "" && u.Path != "/" {
+		return false
+	}
+	expectedScheme := "http"
+	if r.TLS != nil || s.cfg.TLSCertFile != "" {
+		expectedScheme = "https"
+	}
+	if !strings.EqualFold(u.Scheme, expectedScheme) {
+		return false
+	}
+	oHost, oPort, ok := parseHostHeader(u.Host)
+	if !ok {
+		return false
+	}
+	rHost, rPort, ok := parseHostHeader(r.Host)
+	if !ok {
+		return false
+	}
+	defaultPort := "80"
+	if expectedScheme == "https" {
+		defaultPort = "443"
+	}
+	if oPort == "" {
+		oPort = defaultPort
+	}
+	if rPort == "" {
+		rPort = defaultPort
+	}
+	return oHost == rHost && oPort == rPort
+}
+
 func (s *Server) securityAndCORSMiddleware(next http.Handler) http.Handler {
 	allowed := make(map[string]struct{}, len(s.cfg.CORSAllowedOrigins))
 	for _, origin := range s.cfg.CORSAllowedOrigins {
@@ -337,15 +549,31 @@ func (s *Server) securityAndCORSMiddleware(next http.Handler) http.Handler {
 		}
 		allowed[norm] = struct{}{}
 	}
+	allowedHosts, enforceHosts := s.allowedHosts, s.enforceHosts
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Referrer-Policy", "no-referrer")
 
+		host, _, ok := parseHostHeader(r.Host)
+		if !ok {
+			writeJSONError(w, http.StatusForbidden, "invalid host header")
+			return
+		}
+		if enforceHosts {
+			if _, hostOK := allowedHosts[host]; !hostOK {
+				writeJSONError(w, http.StatusForbidden, "host not allowed")
+				return
+			}
+		}
+
+		isMutating := r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions
 		origin := strings.TrimRight(strings.TrimSpace(r.Header.Get("Origin")), "/")
+		originAllowed := false
 		if origin != "" {
 			if _, ok := allowed[origin]; ok {
+				originAllowed = true
 				w.Header().Set("Access-Control-Allow-Origin", origin)
 				w.Header().Set("Vary", "Origin")
 				w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
@@ -354,8 +582,27 @@ func (s *Server) securityAndCORSMiddleware(next http.Handler) http.Handler {
 					w.WriteHeader(http.StatusNoContent)
 					return
 				}
-			} else if r.Method == http.MethodOptions {
+			} else if s.isSameOrigin(origin, r) {
+				originAllowed = true
+				if r.Method == http.MethodOptions {
+					w.WriteHeader(http.StatusNoContent)
+					return
+				}
+			} else if r.Method == http.MethodOptions || isMutating {
 				writeJSONError(w, http.StatusForbidden, "origin not allowed")
+				return
+			}
+		}
+
+		if isMutating && !originAllowed && strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") {
+			writeJSONError(w, http.StatusForbidden, "cross-site request not allowed")
+			return
+		}
+
+		if isMutating && strings.HasPrefix(r.URL.Path, "/api/") {
+			mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+			if err != nil || !strings.EqualFold(mediaType, "application/json") {
+				writeJSONError(w, http.StatusUnsupportedMediaType, "Content-Type must be application/json")
 				return
 			}
 		}

@@ -151,6 +151,7 @@ Core also uses core-local composition interfaces (`AssetPreparer`, `RangeProvisi
    - mTLS certificates, private keys, and credentials travel strictly over encrypted SSH (`0600` SFTP) and WinRM (NTLM or Kerberos).
 4. **Loopback-by-Default Listeners**:
    - `meteor serve` refuses non-loopback binds unless `--auth-required=true` is explicitly set.
+   - `meteor serve` validates the `Host` header against the listen address (and loopback aliases when bound to loopback, plus optional `--allowed-hosts`), rejects disallowed cross-origin or `Sec-Fetch-Site: cross-site` mutating requests, and requires `Content-Type: application/json` for mutating `/api/` routes.
    - `meteor fakeinet start` refuses wildcard binds (`0.0.0.0`, `::`, `::ffff:0.0.0.0`) unless `--allow-wildcard` is explicitly passed.
 5. **State Encryption and RBAC**:
    - Sensitive fields persisted in SQLite or PostgreSQL are encrypted with AES-256-GCM (optional external 32-byte key via `--state-key-file` / `METEOR_STATE_KEY_FILE`).

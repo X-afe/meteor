@@ -173,6 +173,7 @@ func doJSONReq(t *testing.T, handler http.Handler, method, target, token string,
 		reader = bytes.NewReader(raw)
 	}
 	req := httptest.NewRequest(method, target, reader)
+	req.Host = "127.0.0.1:8080"
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
@@ -488,6 +489,7 @@ func TestAPIServerRBACOwnerIsolationPurpleScoringAndC2(t *testing.T) {
 
 	// 9. Strict CORS allowlist rejects disallowed origin and wildcard.
 	okPreflight := httptest.NewRequest(http.MethodOptions, "/api/v1/ranges", nil)
+	okPreflight.Host = "127.0.0.1:8080"
 	okPreflight.Header.Set("Origin", "https://console.meteor.local")
 	okRec := httptest.NewRecorder()
 	h.ServeHTTP(okRec, okPreflight)
@@ -496,6 +498,7 @@ func TestAPIServerRBACOwnerIsolationPurpleScoringAndC2(t *testing.T) {
 	}
 
 	badPreflight := httptest.NewRequest(http.MethodOptions, "/api/v1/ranges", nil)
+	badPreflight.Host = "127.0.0.1:8080"
 	badPreflight.Header.Set("Origin", "https://evil.example")
 	badRec := httptest.NewRecorder()
 	h.ServeHTTP(badRec, badPreflight)
@@ -784,6 +787,7 @@ func TestSecurityHardeningTokenRolesWildcardOriginsWSEmptyRangeAndShutdown(t *te
 		}
 	}
 	wildReq := httptest.NewRequest(http.MethodOptions, "/api/v1/ranges", nil)
+	wildReq.Host = "127.0.0.1:8080"
 	wildReq.Header.Set("Origin", "https://sub.example.com")
 	wildRec := httptest.NewRecorder()
 	h.ServeHTTP(wildRec, wildReq)
