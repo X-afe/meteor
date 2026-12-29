@@ -7,11 +7,15 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"mime"
 	"net"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -35,6 +39,7 @@ type cachedRangeOwner struct {
 type Config struct {
 	ListenAddr         string
 	AuthRequired       bool
+	AllowedHosts       []string
 	CORSAllowedOrigins []string
 	WebDir             string
 	TLSCertFile        string
@@ -327,6 +332,146 @@ func (s *Server) buildHandler() http.Handler {
 	return s.securityAndCORSMiddleware(mux)
 }
 
+func parseHostHeader(raw string) (hostname string, port string, ok bool) {
+	if raw == "" {
+		return "", "", false
+	}
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if c <= 0x20 || c >= 0x7f || c == '/' || c == '\\' || c == '@' || c == '?' || c == '#' {
+			return "", "", false
+		}
+	}
+	host := raw
+	if strings.HasPrefix(raw, "[") {
+		h, p, err := net.SplitHostPort(raw)
+		if err == nil {
+			host = h
+			port = p
+		} else if strings.HasSuffix(raw, "]") {
+			host = raw[1 : len(raw)-1]
+		} else {
+			return "", "", false
+		}
+	} else if strings.Contains(raw, ":") {
+		h, p, err := net.SplitHostPort(raw)
+		if err != nil {
+			return "", "", false
+		}
+		host = h
+		port = p
+	}
+	if host == "" {
+		return "", "", false
+	}
+	if port != "" {
+		pNum, err := strconv.Atoi(port)
+		if err != nil || pNum < 1 || pNum > 65535 {
+			return "", "", false
+		}
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return addr.Unmap().String(), port, true
+	}
+	if strings.ContainsAny(host, ":[]") {
+		return "", "", false
+	}
+	return strings.ToLower(host), port, true
+}
+
+func buildAllowedHosts(cfg Config) (allowed map[string]struct{}, enforce bool) {
+	allowed = make(map[string]struct{})
+	for _, raw := range cfg.AllowedHosts {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" || strings.Contains(trimmed, "*") {
+			continue
+		}
+		if h, _, ok := parseHostHeader(trimmed); ok {
+			allowed[h] = struct{}{}
+		}
+	}
+
+	listenHost := strings.TrimSpace(cfg.ListenAddr)
+	if h, _, err := net.SplitHostPort(listenHost); err == nil {
+		listenHost = h
+	}
+	listenHost = strings.Trim(listenHost, "[]")
+
+	addLoopback := func() {
+		allowed["localhost"] = struct{}{}
+		allowed["127.0.0.1"] = struct{}{}
+		allowed["::1"] = struct{}{}
+	}
+
+	if listenHost == "" {
+		if !cfg.AuthRequired {
+			addLoopback()
+			return allowed, true
+		}
+		return allowed, len(allowed) > 0
+	}
+
+	if addr, err := netip.ParseAddr(listenHost); err == nil {
+		unmapped := addr.Unmap()
+		if unmapped.IsUnspecified() {
+			if !cfg.AuthRequired {
+				addLoopback()
+				return allowed, true
+			}
+			return allowed, len(allowed) > 0
+		}
+		if unmapped.IsLoopback() {
+			addLoopback()
+		}
+		allowed[unmapped.String()] = struct{}{}
+		return allowed, true
+	}
+
+	lower := strings.ToLower(listenHost)
+	if lower == "localhost" {
+		addLoopback()
+		return allowed, true
+	}
+	allowed[lower] = struct{}{}
+	return allowed, true
+}
+
+func (s *Server) isSameOrigin(origin string, r *http.Request) bool {
+	u, err := url.Parse(origin)
+	if err != nil || u.User != nil || u.Host == "" || u.RawQuery != "" || u.Fragment != "" {
+		return false
+	}
+	if u.Path != "" && u.Path != "/" {
+		return false
+	}
+	expectedScheme := "http"
+	if r.TLS != nil || s.cfg.TLSCertFile != "" {
+		expectedScheme = "https"
+	}
+	if !strings.EqualFold(u.Scheme, expectedScheme) {
+		return false
+	}
+	oHost, oPort, ok := parseHostHeader(u.Host)
+	if !ok {
+		return false
+	}
+	rHost, rPort, ok := parseHostHeader(r.Host)
+	if !ok {
+		return false
+	}
+	defaultPort := "80"
+	if expectedScheme == "https" {
+		defaultPort = "443"
+	}
+	if oPort == "" {
+		oPort = defaultPort
+	}
+	if rPort == "" {
+		rPort = defaultPort
+	}
+	return oHost == rHost && oPort == rPort
+}
+
 func (s *Server) securityAndCORSMiddleware(next http.Handler) http.Handler {
 	allowed := make(map[string]struct{}, len(s.cfg.CORSAllowedOrigins))
 	for _, origin := range s.cfg.CORSAllowedOrigins {
@@ -337,15 +482,31 @@ func (s *Server) securityAndCORSMiddleware(next http.Handler) http.Handler {
 		}
 		allowed[norm] = struct{}{}
 	}
+	allowedHosts, enforceHosts := buildAllowedHosts(s.cfg)
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Referrer-Policy", "no-referrer")
 
+		host, _, ok := parseHostHeader(r.Host)
+		if !ok {
+			writeJSONError(w, http.StatusForbidden, "invalid host header")
+			return
+		}
+		if enforceHosts {
+			if _, hostOK := allowedHosts[host]; !hostOK {
+				writeJSONError(w, http.StatusForbidden, "host not allowed")
+				return
+			}
+		}
+
+		isMutating := r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions
 		origin := strings.TrimRight(strings.TrimSpace(r.Header.Get("Origin")), "/")
+		originAllowed := false
 		if origin != "" {
 			if _, ok := allowed[origin]; ok {
+				originAllowed = true
 				w.Header().Set("Access-Control-Allow-Origin", origin)
 				w.Header().Set("Vary", "Origin")
 				w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
@@ -354,8 +515,27 @@ func (s *Server) securityAndCORSMiddleware(next http.Handler) http.Handler {
 					w.WriteHeader(http.StatusNoContent)
 					return
 				}
-			} else if r.Method == http.MethodOptions {
+			} else if s.isSameOrigin(origin, r) {
+				originAllowed = true
+				if r.Method == http.MethodOptions {
+					w.WriteHeader(http.StatusNoContent)
+					return
+				}
+			} else if r.Method == http.MethodOptions || isMutating {
 				writeJSONError(w, http.StatusForbidden, "origin not allowed")
+				return
+			}
+		}
+
+		if isMutating && !originAllowed && strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") {
+			writeJSONError(w, http.StatusForbidden, "cross-site request not allowed")
+			return
+		}
+
+		if isMutating && strings.HasPrefix(r.URL.Path, "/api/") {
+			mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+			if err != nil || !strings.EqualFold(mediaType, "application/json") {
+				writeJSONError(w, http.StatusUnsupportedMediaType, "Content-Type must be application/json")
 				return
 			}
 		}

@@ -91,6 +91,7 @@ func TestAPIAdminSetRangeOwnerAndNonAdminIsolation(t *testing.T) {
 	doReq := func(method, path, token, body string) *httptest.ResponseRecorder {
 		t.Helper()
 		req := httptest.NewRequest(method, path, bytes.NewBufferString(body))
+		req.Host = "127.0.0.1:8080"
 		if token != "" {
 			req.Header.Set("Authorization", "Bearer "+token)
 		}
@@ -104,6 +105,7 @@ func TestAPIAdminSetRangeOwnerAndNonAdminIsolation(t *testing.T) {
 
 	// Verify CORS preflight advertises PATCH.
 	preReq := httptest.NewRequest(http.MethodOptions, "/api/v1/ranges/shared-lab/owner", nil)
+	preReq.Host = "127.0.0.1:8080"
 	preReq.Header.Set("Origin", "https://dashboard.example")
 	preRR := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(preRR, preReq)
@@ -285,6 +287,7 @@ func TestAPIAdminSetRangeOwnerInvalidatesHubAccessCache(t *testing.T) {
 	patchOwner := func(body string) {
 		t.Helper()
 		req := httptest.NewRequest(http.MethodPatch, "/api/v1/ranges/shared-lab/owner", bytes.NewBufferString(body))
+		req.Host = "127.0.0.1:8080"
 		req.Header.Set("Authorization", "Bearer adm-tok")
 		req.Header.Set("Content-Type", "application/json")
 		rr := httptest.NewRecorder()

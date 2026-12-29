@@ -35,6 +35,7 @@ func newServeCmd(v *viper.Viper) *cobra.Command {
 		tlsCert             string
 		tlsKey              string
 		corsOrigins         []string
+		allowedHosts        []string
 	)
 
 	cmd := &cobra.Command{
@@ -67,6 +68,9 @@ func newServeCmd(v *viper.Viper) *cobra.Command {
 			if !cmd.Flags().Changed("cors-origins") && v.IsSet("serve.cors-origins") {
 				corsOrigins = v.GetStringSlice("serve.cors-origins")
 			}
+			if !cmd.Flags().Changed("allowed-hosts") && v.IsSet("serve.allowed-hosts") {
+				allowedHosts = v.GetStringSlice("serve.allowed-hosts")
+			}
 
 			if !authRequired && !isLoopbackListenAddr(listenAddr) {
 				return fmt.Errorf("serve: refusing to bind non-loopback address %q without --auth-required=true", listenAddr)
@@ -94,6 +98,7 @@ func newServeCmd(v *viper.Viper) *cobra.Command {
 			srv, err := api.NewServer(store, api.Config{
 				ListenAddr:         listenAddr,
 				AuthRequired:       authRequired,
+				AllowedHosts:       allowedHosts,
 				CORSAllowedOrigins: corsOrigins,
 				WebDir:             webDir,
 				TLSCertFile:        tlsCert,
@@ -153,6 +158,7 @@ func newServeCmd(v *viper.Viper) *cobra.Command {
 	flags.StringVar(&tlsCert, "tls-cert", "", "Optional TLS certificate PEM path (enforces TLS 1.3)")
 	flags.StringVar(&tlsKey, "tls-key", "", "Optional TLS private key PEM path (enforces TLS 1.3)")
 	flags.StringSliceVar(&corsOrigins, "cors-origins", nil, "Allowed CORS origins (empty enforces strict same-origin)")
+	flags.StringSliceVar(&allowedHosts, "allowed-hosts", nil, "Allowed Host header hostnames for DNS rebinding protection (in addition to listen address/loopback)")
 
 	_ = v.BindPFlag("serve.listen", flags.Lookup("listen"))
 	_ = v.BindPFlag("serve.auth-required", flags.Lookup("auth-required"))
@@ -162,6 +168,7 @@ func newServeCmd(v *viper.Viper) *cobra.Command {
 	_ = v.BindPFlag("serve.tls-cert", flags.Lookup("tls-cert"))
 	_ = v.BindPFlag("serve.tls-key", flags.Lookup("tls-key"))
 	_ = v.BindPFlag("serve.cors-origins", flags.Lookup("cors-origins"))
+	_ = v.BindPFlag("serve.allowed-hosts", flags.Lookup("allowed-hosts"))
 
 	return cmd
 }
