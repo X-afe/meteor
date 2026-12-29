@@ -34,13 +34,25 @@ func NewRootCmd(version string) *cobra.Command {
 		Long:          "METEOR deploys isolated cyber ranges across KVM/QEMU, Proxmox, VMware, and OpenTofu, runs modular attack chains, and computes automated Purple Team MTTD/MTTT/MTTC scorecards.",
 		SilenceUsage:  true,
 		SilenceErrors: true,
-		PersistentPreRunE: func(_ *cobra.Command, _ []string) error {
-			v.AddConfigPath(".")
-			if homeDir := expandHome(strings.TrimSpace(v.GetString("home-dir"))); homeDir != "" {
-				v.AddConfigPath(homeDir)
-			} else if defaultHome != "" {
-				v.AddConfigPath(defaultHome)
+		PersistentPreRunE: func(cmd *cobra.Command, _ []string) error {
+			if cfgPath := strings.TrimSpace(v.GetString("config")); cfgPath != "" {
+				resolved := expandHome(cfgPath)
+				v.SetConfigFile(resolved)
+				if err := v.ReadInConfig(); err != nil {
+					return fmt.Errorf("load meteor config %q: %w", cfgPath, err)
+				}
+				return nil
 			}
+			rawHome := strings.TrimSpace(v.GetString("home-dir"))
+			homeExplicit := rawHome != "" && (cmd.Flags().Changed("home-dir") || strings.TrimSpace(os.Getenv("METEOR_HOME_DIR")) != "")
+			homeDir := expandHome(rawHome)
+			if homeDir == "" {
+				homeDir = defaultHome
+			}
+			if homeDir == "" || (!filepath.IsAbs(homeDir) && !homeExplicit) {
+				return nil
+			}
+			v.AddConfigPath(homeDir)
 			if err := v.ReadInConfig(); err != nil {
 				var notFound viper.ConfigFileNotFoundError
 				if !errors.As(err, &notFound) {
@@ -52,6 +64,7 @@ func NewRootCmd(version string) *cobra.Command {
 	}
 
 	pf := rootCmd.PersistentFlags()
+	pf.String("config", "", "Explicit path to a .meteor.yaml config file (env METEOR_CONFIG; replaces <home-dir>/.meteor.yaml)")
 	pf.String("home-dir", defaultHome, "METEOR home directory for golden images and artifact cache")
 	pf.String("state-db", ".meteor.db", "Path to the local SQLite state database")
 	pf.String("state-dsn", "", "State store DSN (postgres://... or SQLite path; overrides --state-db; env METEOR_STATE_DSN)")
@@ -60,6 +73,8 @@ func NewRootCmd(version string) *cobra.Command {
 	pf.String("libvirt-socket", "", "Libvirt Unix socket path (empty auto-detects monolithic or modular sockets)")
 	pf.BoolP("verbose", "v", false, "Enable verbose diagnostic output")
 
+	_ = v.BindPFlag("config", pf.Lookup("config"))
+	_ = v.BindEnv("config", "METEOR_CONFIG")
 	_ = v.BindPFlag("home-dir", pf.Lookup("home-dir"))
 	_ = v.BindPFlag("state-db", pf.Lookup("state-db"))
 	_ = v.BindPFlag("state-dsn", pf.Lookup("state-dsn"))

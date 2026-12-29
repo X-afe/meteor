@@ -175,7 +175,7 @@ func newFakeInetStartCmd(v *viper.Viper) *cobra.Command {
 	cmd.Flags().StringVar(&sinkholeIP, "sinkhole-ip", "", "Catch-all IPv4 address for unmatched DNS A queries (defaults to --bind)")
 	cmd.Flags().StringVar(&sinkholeIPv6, "sinkhole-ipv6", "", "Optional catch-all IPv6 address for unmatched DNS AAAA queries")
 	cmd.Flags().StringVar(&logFile, "log-file", "", "Optional JSONL file path for persisting structured DNS/HTTP events")
-	cmd.Flags().StringVar(&configPath, "config", "", "Optional YAML or JSON configuration file for custom DNS records and HTTP routes")
+	cmd.Flags().StringVar(&configPath, "fakeinet-config", "", "Optional YAML or JSON configuration file for custom DNS records and HTTP routes")
 
 	return cmd
 }
