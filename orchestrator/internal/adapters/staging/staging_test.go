@@ -4,9 +4,18 @@ package staging
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/hex"
+	"errors"
 	"io"
+	"math/big"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -274,5 +283,137 @@ func TestArtifactCacheManifestIntegrityAndFailClosedServe(t *testing.T) {
 	_ = respCorrupt.Body.Close()
 	if respCorrupt.StatusCode != http.StatusInternalServerError {
 		t.Fatalf("expected HTTP 500 when manifest.json is corrupt, got %d", respCorrupt.StatusCode)
+	}
+}
+
+func TestCheckLocalBindIP(t *testing.T) {
+	orig := listLocalInterfaceAddrs
+	t.Cleanup(func() { listLocalInterfaceAddrs = orig })
+
+	listLocalInterfaceAddrs = func() ([]net.Addr, error) {
+		return []net.Addr{
+			&net.IPNet{IP: net.ParseIP("127.0.0.1"), Mask: net.CIDRMask(8, 32)},
+			&net.IPNet{IP: net.ParseIP("10.10.0.5"), Mask: net.CIDRMask(24, 32)},
+		}, nil
+	}
+
+	if err := CheckLocalBindIP("127.0.0.1"); err != nil {
+		t.Fatalf("expected loopback IP to pass, got: %v", err)
+	}
+	if err := CheckLocalBindIP("10.10.0.5"); err != nil {
+		t.Fatalf("expected assigned local IP to pass, got: %v", err)
+	}
+	if err := CheckLocalBindIP("192.0.2.99"); !errors.Is(err, ErrNonLocalBindIP) {
+		t.Fatalf("expected ErrNonLocalBindIP for non-local IP, got: %v", err)
+	}
+	if err := CheckLocalBindIP("0.0.0.0"); err == nil {
+		t.Fatalf("expected wildcard bind IP to be rejected")
+	}
+}
+
+func TestStartEphemeralServerWithOptionsTLSAndAdvertiseAddr(t *testing.T) {
+	homeDir := filepath.Join(t.TempDir(), "meteor-home")
+	cache := NewArtifactCache(homeDir)
+
+	srcFile := filepath.Join(t.TempDir(), "meteor-bot-linux-amd64")
+	payload := []byte("ELF-TLS-AGENT")
+	if err := os.WriteFile(srcFile, payload, 0o600); err != nil {
+		t.Fatalf("write source: %v", err)
+	}
+	art, err := cache.Put(context.Background(), "meteor-bot-linux-amd64", srcFile, "")
+	if err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+
+	// Build a self-signed TLS 1.3 cert valid for 127.0.0.1 and meteor.lab.internal.
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "meteor-staging"},
+		NotBefore:    time.Now().Add(-time.Minute),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+		DNSNames:     []string{"meteor.lab.internal"},
+		IsCA:         true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatalf("create cert: %v", err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatalf("parse cert: %v", err)
+	}
+	pool := x509.NewCertPool()
+	pool.AddCert(cert)
+
+	srv, err := StartEphemeralServerWithOptions(ServerOptions{
+		BindIP:        "127.0.0.1",
+		AdvertiseAddr: "meteor.lab.internal",
+		TLSConfig: &tls.Config{
+			Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}},
+		},
+	}, []Artifact{art})
+	if err != nil {
+		t.Fatalf("StartEphemeralServerWithOptions: %v", err)
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = srv.Close(ctx)
+	}()
+
+	if !srv.IsTLS() {
+		t.Fatalf("expected IsTLS() == true")
+	}
+	if srv.AdvertiseAddr() != "meteor.lab.internal" {
+		t.Fatalf("expected AdvertiseAddr() == meteor.lab.internal, got %q", srv.AdvertiseAddr())
+	}
+	if !strings.HasPrefix(srv.BaseURL(), "https://meteor.lab.internal:") {
+		t.Fatalf("expected BaseURL with https://meteor.lab.internal:, got %q", srv.BaseURL())
+	}
+
+	// Perform a real TLS 1.3 download against the bound loopback address.
+	_, port, err := net.SplitHostPort(srv.Addr())
+	if err != nil {
+		t.Fatalf("SplitHostPort: %v", err)
+	}
+	client := &http.Client{
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{
+				RootCAs:    pool,
+				MinVersion: tls.VersionTLS13,
+			},
+		},
+	}
+	req, _ := http.NewRequest(http.MethodGet, "https://127.0.0.1:"+port+"/artifacts/meteor-bot-linux-amd64", nil)
+	req.Header.Set("Authorization", "Bearer "+srv.Token())
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("HTTPS GET failed: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(body) != string(payload) {
+		t.Fatalf("unexpected HTTPS response: status=%d body=%q", resp.StatusCode, string(body))
+	}
+	if resp.Header.Get("X-Meteor-SHA256") != art.SHA256 {
+		t.Fatalf("X-Meteor-SHA256 = %q, want %q", resp.Header.Get("X-Meteor-SHA256"), art.SHA256)
+	}
+}
+
+func TestStartEphemeralServerWithOptionsRejectsInvalidAdvertiseAddr(t *testing.T) {
+	for _, bad := range []string{"10.10.0.5:50051", "user@orch.lab.internal", "[127.0.0.1]"} {
+		if _, err := StartEphemeralServerWithOptions(ServerOptions{
+			BindIP:        "127.0.0.1",
+			AdvertiseAddr: bad,
+		}, nil); err == nil {
+			t.Fatalf("expected advertise address %q to be rejected", bad)
+		}
 	}
 }

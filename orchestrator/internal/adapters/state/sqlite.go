@@ -50,18 +50,20 @@ type gormStore struct {
 }
 
 type rangeModel struct {
-	RangeID         string `gorm:"primaryKey;column:range_id"`
-	Name            string `gorm:"not null"`
-	Status          string `gorm:"not null"`
-	OwnerID         string `gorm:"index;column:owner_id"`
-	TopologyJSON    string `gorm:"type:text;not null"`
-	HandlesJSON     string `gorm:"type:text;not null"`
-	CreatedAt       time.Time
-	UpdatedAt       time.Time
-	MTTDRecords     []mttdRecordModel     `gorm:"foreignKey:RangeID;references:RangeID;constraint:OnDelete:CASCADE"`
-	RangeSecrets    *rangeSecretsModel    `gorm:"foreignKey:RangeID;references:RangeID;constraint:OnDelete:CASCADE"`
-	ExecutionLogs   []executionLogModel   `gorm:"foreignKey:RangeID;references:RangeID;constraint:OnDelete:CASCADE"`
-	AgentHeartbeats []agentHeartbeatModel `gorm:"foreignKey:RangeID;references:RangeID;constraint:OnDelete:CASCADE"`
+	RangeID          string `gorm:"primaryKey;column:range_id"`
+	Name             string `gorm:"not null"`
+	Status           string `gorm:"not null"`
+	OwnerID          string `gorm:"index;column:owner_id"`
+	OrchestratorAddr string `gorm:"column:orchestrator_addr"`
+	OrchestratorBind string `gorm:"column:orchestrator_bind"`
+	TopologyJSON     string `gorm:"type:text;not null"`
+	HandlesJSON      string `gorm:"type:text;not null"`
+	CreatedAt        time.Time
+	UpdatedAt        time.Time
+	MTTDRecords      []mttdRecordModel     `gorm:"foreignKey:RangeID;references:RangeID;constraint:OnDelete:CASCADE"`
+	RangeSecrets     *rangeSecretsModel    `gorm:"foreignKey:RangeID;references:RangeID;constraint:OnDelete:CASCADE"`
+	ExecutionLogs    []executionLogModel   `gorm:"foreignKey:RangeID;references:RangeID;constraint:OnDelete:CASCADE"`
+	AgentHeartbeats  []agentHeartbeatModel `gorm:"foreignKey:RangeID;references:RangeID;constraint:OnDelete:CASCADE"`
 }
 
 func (rangeModel) TableName() string {
@@ -313,12 +315,14 @@ func (s *gormStore) SaveRange(ctx context.Context, state ports.RangeState) error
 	}
 
 	row := rangeModel{
-		RangeID:      state.RangeID,
-		Name:         state.Name,
-		Status:       state.Status,
-		OwnerID:      strings.TrimSpace(state.OwnerID),
-		TopologyJSON: string(topoBytes),
-		HandlesJSON:  string(handlesBytes),
+		RangeID:          state.RangeID,
+		Name:             state.Name,
+		Status:           state.Status,
+		OwnerID:          strings.TrimSpace(state.OwnerID),
+		OrchestratorAddr: strings.TrimSpace(state.OrchestratorAddr),
+		OrchestratorBind: strings.TrimSpace(state.OrchestratorBind),
+		TopologyJSON:     string(topoBytes),
+		HandlesJSON:      string(handlesBytes),
 	}
 
 	err = s.db.WithContext(ctx).
@@ -328,6 +332,8 @@ func (s *gormStore) SaveRange(ctx context.Context, state ports.RangeState) error
 				"name",
 				"status",
 				"owner_id",
+				"orchestrator_addr",
+				"orchestrator_bind",
 				"topology_json",
 				"handles_json",
 				"updated_at",
@@ -1136,14 +1142,16 @@ func decodeRangeModel(row rangeModel) (ports.RangeState, error) {
 		return ports.RangeState{}, fmt.Errorf("state: unmarshal handles for range %q: %w", row.RangeID, err)
 	}
 	return ports.RangeState{
-		RangeID:   row.RangeID,
-		Name:      row.Name,
-		Status:    row.Status,
-		OwnerID:   row.OwnerID,
-		Topology:  topo,
-		Handles:   handles,
-		CreatedAt: row.CreatedAt.UTC(),
-		UpdatedAt: row.UpdatedAt.UTC(),
+		RangeID:          row.RangeID,
+		Name:             row.Name,
+		Status:           row.Status,
+		OwnerID:          row.OwnerID,
+		OrchestratorAddr: row.OrchestratorAddr,
+		OrchestratorBind: row.OrchestratorBind,
+		Topology:         topo,
+		Handles:          handles,
+		CreatedAt:        row.CreatedAt.UTC(),
+		UpdatedAt:        row.UpdatedAt.UTC(),
 	}, nil
 }
 

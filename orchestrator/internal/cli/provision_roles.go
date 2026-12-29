@@ -6,8 +6,10 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -207,11 +209,10 @@ func provisionADRole(
 	escapedScript := psSingleQuote(scriptName)
 	remotePath := `C:\ProgramData\meteor\` + scriptName
 	verifyCmd := psVerifySHA256Cmd(remotePath, expectedSHA, scriptName)
+	dlCmd := psStagingDownloadCmd(srv, url, remotePath)
 	cmd := fmt.Sprintf(
-		"powershell -NoProfile -Command \"New-Item -ItemType Directory -Force -Path 'C:\\ProgramData\\meteor' | Out-Null; Invoke-WebRequest -UseBasicParsing -Uri '%s' -Headers @{Authorization='Bearer %s'} -OutFile 'C:\\ProgramData\\meteor\\%s'; %s; %s& 'C:\\ProgramData\\meteor\\%s' %s; if ($LASTEXITCODE -eq 3010) { exit 3010 } elseif (-not $?) { if ($LASTEXITCODE) { exit $LASTEXITCODE }; exit 1 }\"",
-		psSingleQuote(url),
-		psSingleQuote(srv.Token()),
-		escapedScript,
+		"powershell -NoProfile -Command \"New-Item -ItemType Directory -Force -Path 'C:\\ProgramData\\meteor' | Out-Null; %s; %s; %s& 'C:\\ProgramData\\meteor\\%s' %s; if ($LASTEXITCODE -eq 3010) { exit 3010 } elseif (-not $?) { if ($LASTEXITCODE) { exit $LASTEXITCODE }; exit 1 }\"",
+		dlCmd,
 		verifyCmd,
 		pwSetup,
 		escapedScript,
@@ -273,9 +274,10 @@ func provisionWazuhManager(
 			return fmt.Errorf("wazuh-install.sh sha256 unavailable: %w", shaErr)
 		}
 		verifyCmd := shVerifySHA256Cmd("/opt/meteor/wazuh-install.sh", expectedSHA)
+		dlCmd := linuxStagingDownloadCmd(srv, url, "/opt/meteor/wazuh-install.sh")
 		installCmd := fmt.Sprintf(
-			"sudo mkdir -p /opt/meteor && sudo curl -fsSL -H %s %s -o /opt/meteor/wazuh-install.sh && %s && sudo chmod 0750 /opt/meteor/wazuh-install.sh && sudo bash /opt/meteor/wazuh-install.sh -a -i",
-			shQuote("Authorization: Bearer "+srv.Token()), shQuote(url), verifyCmd,
+			"sudo mkdir -p /opt/meteor && %s && %s && sudo chmod 0750 /opt/meteor/wazuh-install.sh && sudo bash /opt/meteor/wazuh-install.sh -a -i",
+			dlCmd, verifyCmd,
 		)
 		res, execErr := prov.Exec(ctx, target, installCmd)
 		if execErr != nil || res.ExitCode != 0 {
@@ -293,7 +295,7 @@ func provisionWazuhManager(
 	if resolveWebhookTLS(topo, forceWebhookTLS) {
 		scheme = "https"
 	}
-	webhookURL := fmt.Sprintf("%s://%s:%d/api/v1/webhooks/wazuh", scheme, mgmtBridgeIP, whPort)
+	webhookURL := fmt.Sprintf("%s://%s/api/v1/webhooks/wazuh", scheme, net.JoinHostPort(mgmtBridgeIP, strconv.Itoa(whPort)))
 
 	scriptContent := buildWazuhWebhookIntegrationScript(webhookURL, webhookToken)
 	tmpFile, err := os.CreateTemp("", "custom-meteor-webhook-*.py")
@@ -359,9 +361,10 @@ func provisionWazuhAgent(
 			return fmt.Errorf("wazuh-agent.msi sha256 unavailable: %w", err)
 		}
 		verifyCmd := psVerifySHA256Cmd(`C:\ProgramData\meteor\wazuh-agent.msi`, expectedSHA, "wazuh-agent.msi")
+		dlCmd := psStagingDownloadCmd(srv, url, `C:\ProgramData\meteor\wazuh-agent.msi`)
 		cmd := fmt.Sprintf(
-			"powershell -NoProfile -Command \"New-Item -ItemType Directory -Force -Path 'C:\\ProgramData\\meteor' | Out-Null; Invoke-WebRequest -UseBasicParsing -Uri '%s' -Headers @{Authorization='Bearer %s'} -OutFile 'C:\\ProgramData\\meteor\\wazuh-agent.msi'; %s; $p = Start-Process msiexec.exe -Wait -PassThru -ArgumentList '/i','C:\\ProgramData\\meteor\\wazuh-agent.msi','/qn',('WAZUH_MANAGER=' + '%s'),('WAZUH_AGENT_NAME=' + '%s'); if ($p.ExitCode -ne 0 -and $p.ExitCode -ne 3010) { exit $p.ExitCode }; Start-Service -Name WazuhSvc; if ($p.ExitCode -eq 3010) { exit 3010 }\"",
-			psSingleQuote(url), psSingleQuote(srv.Token()), verifyCmd, psSingleQuote(wazuhIP), psSingleQuote(target.NodeID),
+			"powershell -NoProfile -Command \"New-Item -ItemType Directory -Force -Path 'C:\\ProgramData\\meteor' | Out-Null; %s; %s; $p = Start-Process msiexec.exe -Wait -PassThru -ArgumentList '/i','C:\\ProgramData\\meteor\\wazuh-agent.msi','/qn',('WAZUH_MANAGER=' + '%s'),('WAZUH_AGENT_NAME=' + '%s'); if ($p.ExitCode -ne 0 -and $p.ExitCode -ne 3010) { exit $p.ExitCode }; Start-Service -Name WazuhSvc; if ($p.ExitCode -eq 3010) { exit 3010 }\"",
+			dlCmd, verifyCmd, psSingleQuote(wazuhIP), psSingleQuote(target.NodeID),
 		)
 		res, execErr := prov.Exec(ctx, target, cmd)
 		if execErr != nil || (res.ExitCode != 0 && res.ExitCode != 3010) {
@@ -389,9 +392,10 @@ func provisionWazuhAgent(
 		if strings.HasSuffix(pkg, ".rpm") {
 			installLine = "sudo rpm -Uvh /tmp/wazuh-agent.pkg"
 		}
+		dlCmd := linuxStagingDownloadCmd(srv, url, "/tmp/wazuh-agent.pkg")
 		cmd := fmt.Sprintf(
-			"sudo curl -fsSL -H %s %s -o /tmp/wazuh-agent.pkg && %s && sudo WAZUH_MANAGER=%s WAZUH_AGENT_NAME=%s %s && sudo systemctl enable --now wazuh-agent",
-			shQuote("Authorization: Bearer "+srv.Token()), shQuote(url), verifyCmd, shQuote(wazuhIP), shQuote(target.NodeID), strings.TrimPrefix(installLine, "sudo "),
+			"%s && %s && sudo WAZUH_MANAGER=%s WAZUH_AGENT_NAME=%s %s && sudo systemctl enable --now wazuh-agent",
+			dlCmd, verifyCmd, shQuote(wazuhIP), shQuote(target.NodeID), strings.TrimPrefix(installLine, "sudo "),
 		)
 		res, execErr := prov.Exec(ctx, target, cmd)
 		if execErr != nil || res.ExitCode != 0 {
@@ -455,15 +459,15 @@ func provisionFakeInternet(
 		bindIP = target.Host
 	}
 	verifyCmd := shVerifySHA256Cmd("/usr/local/bin/meteor", expectedSHA)
+	dlCmd := linuxStagingDownloadCmd(srv, url, "/usr/local/bin/meteor")
 	cmd := fmt.Sprintf(
 		"sudo mkdir -p /usr/local/bin /var/log/meteor && sudo chown \"$(id -u):$(id -g)\" /var/log/meteor && sudo chmod 0750 /var/log/meteor && "+
-			"sudo curl -fsSL -H %s %s -o /usr/local/bin/meteor && %s && sudo chmod 0755 /usr/local/bin/meteor && "+
+			"%s && %s && sudo chmod 0755 /usr/local/bin/meteor && "+
 			"if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then "+
 			"UNIT=$(printf '[Unit]\\nDescription=METEOR Fake Internet Responder\\nAfter=network-online.target\\n\\n[Service]\\nType=simple\\nUser=%%s\\nGroup=%%s\\nExecStart=/usr/local/bin/meteor fakeinet start --bind \"%%s\" --sinkhole-ip \"%%s\" --dns-port 5353 --http-port 8080 --https-port 8443 --log-file /var/log/meteor/fakeinet.jsonl\\nStandardOutput=append:/var/log/meteor/fakeinet.log\\nStandardError=append:/var/log/meteor/fakeinet.log\\nRestart=on-failure\\n\\n[Install]\\nWantedBy=multi-user.target\\n' \"$(id -un)\" \"$(id -gn)\" %s %s); "+
 			"printf '%%s' \"$UNIT\" | sudo tee /etc/systemd/system/meteor-fakeinet.service >/dev/null && sudo systemctl daemon-reload && sudo systemctl enable --now meteor-fakeinet.service && sleep 0.5 && (sudo systemctl is-active --quiet meteor-fakeinet.service || { sudo tail -n 20 /var/log/meteor/fakeinet.log >&2; exit 1; }); "+
 			"else nohup /usr/local/bin/meteor fakeinet start --bind %s --sinkhole-ip %s --dns-port 5353 --http-port 8080 --https-port 8443 --log-file /var/log/meteor/fakeinet.jsonl >/var/log/meteor/fakeinet.log 2>&1 </dev/null & pid=$!; sleep 0.5; kill -0 \"$pid\"; fi",
-		shQuote("Authorization: Bearer "+srv.Token()),
-		shQuote(url),
+		dlCmd,
 		verifyCmd,
 		shQuote(bindIP),
 		shQuote(bindIP),
@@ -503,14 +507,15 @@ func provisionSysmon(
 		}
 		verifyCfgCmd := psVerifySHA256Cmd(`C:\ProgramData\meteor\sysmonconfig.xml`, cfgSHA, "sysmonconfig.xml")
 		cfgSetup = fmt.Sprintf(
-			"Invoke-WebRequest -UseBasicParsing -Uri '%s' -Headers @{Authorization='Bearer %s'} -OutFile 'C:\\ProgramData\\meteor\\sysmonconfig.xml'; %s; ",
-			psSingleQuote(cfgURL), psSingleQuote(srv.Token()), verifyCfgCmd,
+			"%s; %s; ",
+			psStagingDownloadCmd(srv, cfgURL, `C:\ProgramData\meteor\sysmonconfig.xml`), verifyCfgCmd,
 		)
 		installFlag = "-accepteula -i C:\\ProgramData\\meteor\\sysmonconfig.xml"
 	}
+	dlCmd := psStagingDownloadCmd(srv, url, `C:\ProgramData\meteor\Sysmon64.exe`)
 	cmd := fmt.Sprintf(
-		"powershell -NoProfile -Command \"New-Item -ItemType Directory -Force -Path 'C:\\ProgramData\\meteor' | Out-Null; Invoke-WebRequest -UseBasicParsing -Uri '%s' -Headers @{Authorization='Bearer %s'} -OutFile 'C:\\ProgramData\\meteor\\Sysmon64.exe'; %s; %s& 'C:\\ProgramData\\meteor\\Sysmon64.exe' %s; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\"",
-		psSingleQuote(url), psSingleQuote(srv.Token()), verifyExeCmd, cfgSetup, installFlag,
+		"powershell -NoProfile -Command \"New-Item -ItemType Directory -Force -Path 'C:\\ProgramData\\meteor' | Out-Null; %s; %s; %s& 'C:\\ProgramData\\meteor\\Sysmon64.exe' %s; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\"",
+		dlCmd, verifyExeCmd, cfgSetup, installFlag,
 	)
 	res, execErr := prov.Exec(ctx, target, cmd)
 	if execErr != nil || res.ExitCode != 0 {
@@ -574,6 +579,34 @@ func shVerifySHA256Cmd(remotePath, expectedSHA string) string {
 		shQuote(want),
 		shQuote(remotePath),
 		shQuote(remotePath),
+	)
+}
+
+func linuxStagingDownloadCmd(srv *staging.EphemeralServer, url, remotePath string) string {
+	caFlag := ""
+	if srv.IsTLS() {
+		caFlag = " --cacert /etc/meteor/certs/ca.crt"
+	}
+	return fmt.Sprintf(
+		"sudo curl -fsSL%s -H %s %s -o %s",
+		caFlag,
+		shQuote("Authorization: Bearer "+srv.Token()),
+		shQuote(url),
+		shQuote(remotePath),
+	)
+}
+
+func psStagingDownloadCmd(srv *staging.EphemeralServer, url, outPath string) string {
+	tlsPrefix := ""
+	if srv.IsTLS() {
+		tlsPrefix = "Import-Certificate -FilePath 'C:\\ProgramData\\meteor\\certs\\ca.crt' -CertStoreLocation Cert:\\LocalMachine\\Root -ErrorAction Stop | Out-Null; try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls13 } catch { throw 'TLS 1.3 is required for HTTPS staging but is not supported by this Windows/.NET runtime' }; "
+	}
+	return fmt.Sprintf(
+		"%sInvoke-WebRequest -UseBasicParsing -Uri '%s' -Headers @{Authorization='Bearer %s'} -OutFile '%s'",
+		tlsPrefix,
+		psSingleQuote(url),
+		psSingleQuote(srv.Token()),
+		psSingleQuote(outPath),
 	)
 }
 

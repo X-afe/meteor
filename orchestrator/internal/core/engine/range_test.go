@@ -923,3 +923,28 @@ func TestRangeEngineApplyPersistsOwnerID(t *testing.T) {
 		t.Fatalf("expected range %q in ListRangesByOwner, got %+v", rs.RangeID, owned)
 	}
 }
+
+func TestRangeEnginePersistsOrchestratorAddress(t *testing.T) {
+	hv := newFakeHypervisor()
+	st := newFakeState()
+	assets := &fakeAssets{}
+	eng := NewRangeEngine(hv, st, assets)
+	eng.SetOrchestratorAddress("orch.lab.internal", "10.10.0.5")
+
+	topo := sampleTopology()
+	rs, err := eng.Apply(context.Background(), topo)
+	if err != nil {
+		t.Fatalf("Apply failed: %v", err)
+	}
+	if rs.OrchestratorAddr != "orch.lab.internal" || rs.OrchestratorBind != "10.10.0.5" {
+		t.Fatalf("unexpected returned orchestrator address: addr=%q bind=%q", rs.OrchestratorAddr, rs.OrchestratorBind)
+	}
+
+	got, err := st.GetRange(context.Background(), rs.RangeID)
+	if err != nil {
+		t.Fatalf("GetRange: %v", err)
+	}
+	if got.OrchestratorAddr != "orch.lab.internal" || got.OrchestratorBind != "10.10.0.5" {
+		t.Fatalf("unexpected persisted orchestrator address: addr=%q bind=%q", got.OrchestratorAddr, got.OrchestratorBind)
+	}
+}

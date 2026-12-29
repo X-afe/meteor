@@ -31,6 +31,14 @@ Viper resolves settings in the following order (highest precedence first):
 
 Select a backend with `--hypervisor <type>` or `hypervisor.type` in `.meteor.yaml`.
 
+For remote hypervisors (`proxmox`, `vmware`, `opentofu`) where the topology management bridge IP is not assigned to a local interface on the orchestrator host, pass `--orchestrator-addr` (reachable IP or hostname advertised to guests for staging, C2 `50051`, and SIEM webhooks) and, when using a hostname, `--orchestrator-bind` (local interface IP to bind). Ephemeral staging automatically upgrades to **TLS 1.3** using `RangePKI` whenever it leaves the local management bridge (or when `--staging-tls` is set). These values are persisted on the range record and reused by `meteor load`.
+
+```bash
+./bin/meteor apply -t topology.yaml \
+  --hypervisor proxmox \
+  --orchestrator-addr 10.10.0.5
+```
+
 ### Local KVM/QEMU (`libvirt`)
 
 Auto-detects monolithic or modular libvirt sockets when `socket_path` is omitted.

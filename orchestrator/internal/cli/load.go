@@ -91,12 +91,12 @@ func newLoadCmd(v *viper.Viper) *cobra.Command {
 				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Warning: range %q status is %q (run `meteor doctor` to inspect VM state)\n", rangeID, rs.Status)
 			}
 
-			mgmtIP := managementBridgeIP(rs.Topology)
+			defaultBindHost := resolveLoadBindHost(rs)
 			if !cmd.Flags().Changed("c2-listen") {
 				if v.IsSet("load.c2-listen") && strings.TrimSpace(v.GetString("load.c2-listen")) != "" {
 					c2Listen = v.GetString("load.c2-listen")
-				} else if mgmtIP != "" {
-					c2Listen = net.JoinHostPort(mgmtIP, "50051")
+				} else if defaultBindHost != "" {
+					c2Listen = net.JoinHostPort(defaultBindHost, "50051")
 				}
 			}
 			if !cmd.Flags().Changed("webhook-listen") {
@@ -104,14 +104,14 @@ func newLoadCmd(v *viper.Viper) *cobra.Command {
 					webhookListen = v.GetString("load.webhook-listen")
 				} else {
 					whHost := "127.0.0.1"
-					if mgmtIP != "" {
-						whHost = mgmtIP
+					if defaultBindHost != "" {
+						whHost = defaultBindHost
 					}
 					whPort := rs.Topology.Telemetry.WebhookPort
 					if whPort <= 0 {
 						whPort = 8443
 					}
-					webhookListen = fmt.Sprintf("%s:%d", whHost, whPort)
+					webhookListen = net.JoinHostPort(whHost, strconv.Itoa(whPort))
 				}
 			}
 
@@ -121,11 +121,8 @@ func newLoadCmd(v *viper.Viper) *cobra.Command {
 			}
 
 			c2Host, _, _ := net.SplitHostPort(c2Listen)
-			var c2IPs []net.IP
-			if parsed := net.ParseIP(c2Host); parsed != nil {
-				c2IPs = append(c2IPs, parsed)
-			}
-			srvCert, err := rangePKI.IssueServerCert("meteor-core", []string{"meteor-core", "localhost"}, c2IPs)
+			c2IPs, c2DNS := appendUniqueSANs(nil, []string{"meteor-core", "localhost"}, c2Host, rs.OrchestratorAddr)
+			srvCert, err := rangePKI.IssueServerCert("meteor-core", c2DNS, c2IPs)
 			if err != nil {
 				return err
 			}
@@ -173,11 +170,8 @@ func newLoadCmd(v *viper.Viper) *cobra.Command {
 			useWebhookTLS := resolveWebhookTLS(rs.Topology, webhookTLS)
 			if useWebhookTLS {
 				whHost, _, _ := net.SplitHostPort(webhookListen)
-				var whIPs []net.IP
-				if parsed := net.ParseIP(whHost); parsed != nil {
-					whIPs = append(whIPs, parsed)
-				}
-				whCert, err := rangePKI.IssueServerCert("meteor-webhook", []string{"meteor-webhook", "meteor-core", "localhost"}, whIPs)
+				whIPs, whDNS := appendUniqueSANs(nil, []string{"meteor-webhook", "meteor-core", "localhost"}, whHost, rs.OrchestratorAddr)
+				whCert, err := rangePKI.IssueServerCert("meteor-webhook", whDNS, whIPs)
 				if err != nil {
 					return err
 				}
@@ -237,8 +231,8 @@ func newLoadCmd(v *viper.Viper) *cobra.Command {
 			if enableFakeInet {
 				bind := strings.TrimSpace(fakeInetBind)
 				if bind == "" {
-					if mgmtIP != "" {
-						bind = mgmtIP
+					if defaultBindHost != "" {
+						bind = defaultBindHost
 					} else {
 						bind = "127.0.0.1"
 					}
@@ -407,6 +401,18 @@ func newLoadCmd(v *viper.Viper) *cobra.Command {
 	_ = v.BindPFlag("load.webhook-listen", cmd.Flags().Lookup("webhook-listen"))
 
 	return cmd
+}
+
+func resolveLoadBindHost(rs ports.RangeState) string {
+	if bind := strings.TrimSpace(rs.OrchestratorBind); bind != "" {
+		return bind
+	}
+	if adv := strings.TrimSpace(rs.OrchestratorAddr); adv != "" {
+		if parsed := net.ParseIP(adv); parsed != nil {
+			return parsed.String()
+		}
+	}
+	return managementBridgeIP(rs.Topology)
 }
 
 func resolveLoadFakeInetHTTPSPort(boundWebhookAddr, fakeInetBind string, configuredPort int, explicitFlag bool) int {
