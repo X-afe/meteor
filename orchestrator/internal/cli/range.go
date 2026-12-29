@@ -95,6 +95,59 @@ func newRangeSetOwnerCmd(v *viper.Viper) *cobra.Command {
 	return cmd
 }
 
+const caExpiringSoonThreshold = 2 * time.Hour
+
+type rangeCAHealth struct {
+	Status    string
+	ExpiresAt time.Time
+	Detail    string
+}
+
+func inspectRangeCAHealth(ctx context.Context, store ports.StatePort, rangeID string, now time.Time) rangeCAHealth {
+	sec, secErr := store.GetRangeSecrets(ctx, rangeID)
+	if secErr != nil {
+		if errors.Is(secErr, ports.ErrNotFound) {
+			return rangeCAHealth{Status: "missing", Detail: fmt.Sprintf("persisted CA secrets missing for range %q", rangeID)}
+		}
+		return rangeCAHealth{Status: "error", Detail: secErr.Error()}
+	}
+	exp, expErr := pki.ParseCACertExpiry(sec.CACertPEM)
+	if expErr != nil {
+		return rangeCAHealth{Status: "invalid", Detail: expErr.Error()}
+	}
+	if !now.Before(exp) {
+		return rangeCAHealth{Status: "expired", ExpiresAt: exp}
+	}
+	if exp.Sub(now) <= caExpiringSoonThreshold {
+		return rangeCAHealth{Status: "expiring", ExpiresAt: exp}
+	}
+	return rangeCAHealth{Status: "valid", ExpiresAt: exp}
+}
+
+func formatStatusCAText(h rangeCAHealth, now time.Time) string {
+	switch h.Status {
+	case "expired":
+		return fmt.Sprintf("EXPIRED at %s", h.ExpiresAt.Format(time.RFC3339))
+	case "expiring":
+		rem := h.ExpiresAt.Sub(now).Round(time.Second)
+		if rem < 0 {
+			rem = 0
+		}
+		return fmt.Sprintf("EXPIRING at %s (%s)", h.ExpiresAt.Format(time.RFC3339), rem)
+	case "valid":
+		rem := h.ExpiresAt.Sub(now).Round(time.Second)
+		if rem < 0 {
+			rem = 0
+		}
+		return fmt.Sprintf("valid until %s (%s)", h.ExpiresAt.Format(time.RFC3339), rem)
+	default:
+		if h.Detail != "" {
+			return fmt.Sprintf("%s: %s", h.Status, h.Detail)
+		}
+		return h.Status
+	}
+}
+
 type rangeStatusSummary struct {
 	RangeID     string `json:"range_id"`
 	Name        string `json:"name"`
@@ -136,26 +189,22 @@ func newStatusCmd(v *viper.Viper) *cobra.Command {
 
 			now := time.Now().UTC()
 			summaries := make([]rangeStatusSummary, 0, len(ranges))
+			caHealths := make([]rangeCAHealth, 0, len(ranges))
 			for _, r := range ranges {
+				health := inspectRangeCAHealth(cmd.Context(), store, r.RangeID, now)
 				s := rangeStatusSummary{
 					RangeID:  r.RangeID,
 					Name:     r.Name,
 					Status:   r.Status,
 					OwnerID:  r.OwnerID,
 					VMs:      len(r.Handles),
-					CAStatus: "unavailable",
+					CAStatus: health.Status,
 				}
-				if sec, secErr := store.GetRangeSecrets(cmd.Context(), r.RangeID); secErr == nil {
-					if exp, expErr := pki.ParseCACertExpiry(sec.CACertPEM); expErr == nil {
-						s.CAExpiresAt = exp.Format(time.RFC3339)
-						if now.Before(exp) {
-							s.CAStatus = "valid"
-						} else {
-							s.CAStatus = "expired"
-						}
-					}
+				if !health.ExpiresAt.IsZero() {
+					s.CAExpiresAt = health.ExpiresAt.Format(time.RFC3339)
 				}
 				summaries = append(summaries, s)
+				caHealths = append(caHealths, health)
 			}
 
 			out := cmd.OutOrStdout()
@@ -168,17 +217,8 @@ func newStatusCmd(v *viper.Viper) *cobra.Command {
 				_, err = fmt.Fprintln(out, "No ranges found.")
 				return err
 			}
-			for _, s := range summaries {
-				caText := "unavailable"
-				if s.CAExpiresAt != "" {
-					if exp, err := time.Parse(time.RFC3339, s.CAExpiresAt); err == nil {
-						if s.CAStatus == "expired" {
-							caText = fmt.Sprintf("EXPIRED at %s", s.CAExpiresAt)
-						} else {
-							caText = fmt.Sprintf("valid until %s (%s)", s.CAExpiresAt, exp.Sub(now).Round(time.Second))
-						}
-					}
-				}
+			for i, s := range summaries {
+				caText := formatStatusCAText(caHealths[i], now)
 				if _, err := fmt.Fprintf(out, "%s\tstatus=%s\tvms=%d\tca=%s\n", s.RangeID, s.Status, s.VMs, caText); err != nil {
 					return err
 				}

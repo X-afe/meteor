@@ -95,6 +95,26 @@ func TestCLIStatusAndExpiredDoctorCheck(t *testing.T) {
 	}
 
 	if err := store.SaveRange(ctx, ports.RangeState{
+		RangeID: "expiring-lab",
+		Name:    "expiring-lab",
+		Status:  "running",
+	}); err != nil {
+		t.Fatalf("SaveRange expiring: %v", err)
+	}
+	expiringPKI, err := pki.NewRangePKI("expiring-lab", 30*time.Minute)
+	if err != nil {
+		t.Fatalf("NewRangePKI expiring: %v", err)
+	}
+	xCert, xKey, _ := expiringPKI.ExportCA()
+	if err := store.SaveRangeSecrets(ctx, domain.RangeSecrets{
+		RangeID:   "expiring-lab",
+		CACertPEM: xCert,
+		CAKeyPEM:  xKey,
+	}); err != nil {
+		t.Fatalf("SaveRangeSecrets expiring: %v", err)
+	}
+
+	if err := store.SaveRange(ctx, ports.RangeState{
 		RangeID: "expired-lab",
 		Name:    "expired-lab",
 		Status:  "running",
@@ -117,15 +137,55 @@ func TestCLIStatusAndExpiredDoctorCheck(t *testing.T) {
 	if !strings.Contains(out, "valid-lab") || !strings.Contains(out, "valid until") {
 		t.Fatalf("expected valid-lab CA status in output:\n%s", out)
 	}
+	if !strings.Contains(out, "expiring-lab") || !strings.Contains(out, "EXPIRING at") {
+		t.Fatalf("expected expiring-lab CA status in output:\n%s", out)
+	}
 	if !strings.Contains(out, "expired-lab") || !strings.Contains(out, "EXPIRED at") {
 		t.Fatalf("expected expired-lab CA status in output:\n%s", out)
 	}
 
-	jsonOut, err := executeCLI(t, "status", "--home-dir", homeDir, "--state-db", dbPath, "--range", "expired-lab", "--json")
+	allJSON, err := executeCLI(t, "status", "--home-dir", homeDir, "--state-db", dbPath, "--json")
 	if err != nil {
 		t.Fatalf("status --json failed: %v", err)
 	}
-	if !strings.Contains(jsonOut, `"ca_status": "expired"`) {
-		t.Fatalf("expected expired ca_status in JSON output:\n%s", jsonOut)
+	for _, want := range []string{`"ca_status": "valid"`, `"ca_status": "expiring"`, `"ca_status": "expired"`} {
+		if !strings.Contains(allJSON, want) {
+			t.Fatalf("expected %s in JSON output:\n%s", want, allJSON)
+		}
+	}
+
+	doctorOut, doctorErr := executeCLI(t, "doctor", "--home-dir", homeDir, "--state-db", dbPath)
+	if doctorErr == nil {
+		t.Fatalf("expected doctor to fail when a range CA is expired:\n%s", doctorOut)
+	}
+	if !strings.Contains(doctorOut, "[PASS] pki:valid-lab") {
+		t.Fatalf("expected [PASS] for pki:valid-lab in doctor output:\n%s", doctorOut)
+	}
+	if !strings.Contains(doctorOut, "[WARN] pki:expiring-lab") {
+		t.Fatalf("expected [WARN] for pki:expiring-lab in doctor output:\n%s", doctorOut)
+	}
+	if !strings.Contains(doctorOut, "[FAIL] pki:expired-lab") || !strings.Contains(doctorOut, "CA expired at") || !strings.Contains(doctorOut, "meteor destroy --range expired-lab") {
+		t.Fatalf("expected [FAIL] with remediation for pki:expired-lab in doctor output:\n%s", doctorOut)
+	}
+}
+
+func TestApplyCertTTLBoundsAndStatusSubsecondPrecision(t *testing.T) {
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "meteor.db")
+	homeDir := filepath.Join(tmp, "meteor-home")
+	topoPath := filepath.Join(tmp, "topology.yaml")
+
+	for _, badTTL := range []string{"1m", "800h"} {
+		_, err := executeCLI(t, "apply", "-t", topoPath, "--cert-ttl", badTTL, "--home-dir", homeDir, "--state-db", dbPath)
+		if err == nil || !strings.Contains(err.Error(), "invalid --cert-ttl") {
+			t.Fatalf("expected invalid --cert-ttl error for %s, got: %v", badTTL, err)
+		}
+	}
+
+	now := time.Date(2026, 12, 29, 1, 0, 0, 900_000_000, time.UTC)
+	exp := now.Add(200 * time.Millisecond)
+	text := formatStatusCAText(rangeCAHealth{Status: "expiring", ExpiresAt: exp}, now)
+	if !strings.Contains(text, "EXPIRING at") || !strings.Contains(text, "(0s)") || strings.Contains(text, "(-") {
+		t.Fatalf("expected non-negative sub-second expiring text, got %q", text)
 	}
 }
