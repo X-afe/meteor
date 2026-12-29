@@ -23,6 +23,7 @@ import (
 
 	"github.com/X-afe/meteor/orchestrator/internal/adapters/hypervisor"
 	"github.com/X-afe/meteor/orchestrator/internal/adapters/images"
+	"github.com/X-afe/meteor/orchestrator/internal/adapters/pki"
 	"github.com/X-afe/meteor/orchestrator/internal/adapters/state"
 	"github.com/X-afe/meteor/orchestrator/internal/core/engine"
 	"github.com/X-afe/meteor/orchestrator/internal/core/ports"
@@ -154,14 +155,46 @@ func newDoctorCmd(v *viper.Viper) *cobra.Command {
 
 			if store != nil {
 				if latestRanges, listErr := store.ListRanges(cmd.Context()); listErr == nil {
+					now := time.Now().UTC()
 					for _, r := range latestRanges {
-						rangeSummaries = append(rangeSummaries, map[string]any{
+						summary := map[string]any{
 							"range_id": r.RangeID,
 							"name":     r.Name,
 							"status":   r.Status,
 							"vms":      len(r.Handles),
 							"networks": len(r.Topology.Networks),
-						})
+						}
+						sec, secErr := store.GetRangeSecrets(cmd.Context(), r.RangeID)
+						if secErr != nil {
+							if errors.Is(secErr, ports.ErrNotFound) {
+								summary["ca_status"] = "missing"
+								warnLine := fmt.Sprintf("[WARN] %-22s persisted CA secrets missing for range %q\n", "pki:"+r.RangeID, r.RangeID)
+								_, _ = fmt.Fprint(out, warnLine)
+								reportBuf.WriteString(warnLine)
+							} else {
+								summary["ca_status"] = "error"
+								checkLine("pki:"+r.RangeID, false, secErr.Error())
+							}
+						} else if exp, expErr := pki.ParseCACertExpiry(sec.CACertPEM); expErr != nil {
+							summary["ca_status"] = "invalid"
+							checkLine("pki:"+r.RangeID, false, expErr.Error())
+						} else {
+							summary["ca_expires_at"] = exp.Format(time.RFC3339)
+							rem := exp.Sub(now).Round(time.Second)
+							if !now.Before(exp) {
+								summary["ca_status"] = "expired"
+								checkLine("pki:"+r.RangeID, false, fmt.Sprintf("CA expired at %s (run `meteor destroy --range %s`, then `meteor apply --cert-ttl ...`)", exp.Format(time.RFC3339), r.RangeID))
+							} else if rem <= 2*time.Hour {
+								summary["ca_status"] = "expiring"
+								warnLine := fmt.Sprintf("[WARN] %-22s CA expires at %s (%s remaining)\n", "pki:"+r.RangeID, exp.Format(time.RFC3339), rem)
+								_, _ = fmt.Fprint(out, warnLine)
+								reportBuf.WriteString(warnLine)
+							} else {
+								summary["ca_status"] = "valid"
+								checkLine("pki:"+r.RangeID, true, fmt.Sprintf("CA valid until %s (%s remaining)", exp.Format(time.RFC3339), rem))
+							}
+						}
+						rangeSummaries = append(rangeSummaries, summary)
 					}
 				}
 			}

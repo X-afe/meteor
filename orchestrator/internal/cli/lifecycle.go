@@ -101,6 +101,7 @@ type applyProvisioner struct {
 	krbConfigPath   string
 	skipProvision   bool
 	webhookTLS      bool
+	certTTL         time.Duration
 	timeout         time.Duration
 	verboseLog      func(format string, args ...any)
 	warnLog         func(format string, args ...any)
@@ -109,9 +110,16 @@ type applyProvisioner struct {
 }
 
 func (p *applyProvisioner) ProvisionRange(ctx context.Context, rs ports.RangeState) error {
-	rangePKI, err := pki.NewRangePKI(rs.RangeID, 24*time.Hour)
+	certTTL := p.certTTL
+	if certTTL <= 0 {
+		certTTL = pki.DefaultPKITTL
+	}
+	rangePKI, err := pki.NewRangePKI(rs.RangeID, certTTL)
 	if err != nil {
 		return err
+	}
+	if p.verboseLog != nil {
+		p.verboseLog("range %q CA valid until %s (ttl=%s)", rs.RangeID, rangePKI.CANotAfter().Format(time.RFC3339), certTTL)
 	}
 	caCertPEM, caKeyPEM, err := rangePKI.ExportCA()
 	if err != nil {
@@ -473,6 +481,7 @@ func newApplyCmd(v *viper.Viper) *cobra.Command {
 	var krbConfigPath string
 	var skipProvision bool
 	var webhookTLS bool
+	var certTTL time.Duration
 	var provisionTimeout time.Duration
 	var owner string
 
@@ -515,6 +524,14 @@ func newApplyCmd(v *viper.Viper) *cobra.Command {
 				if cfgOwner := strings.TrimSpace(v.GetString("apply.owner")); cfgOwner != "" {
 					resolvedOwner = cfgOwner
 				}
+			}
+
+			resolvedCertTTL := certTTL
+			if !cmd.Flags().Changed("cert-ttl") && v.IsSet("apply.cert-ttl") {
+				resolvedCertTTL = v.GetDuration("apply.cert-ttl")
+			}
+			if err := pki.ValidatePKITTL(resolvedCertTTL); err != nil {
+				return fmt.Errorf("invalid --cert-ttl: %w", err)
 			}
 
 			topo, err := config.LoadTopology(path)
@@ -610,6 +627,7 @@ func newApplyCmd(v *viper.Viper) *cobra.Command {
 				krbConfigPath: resolvedKrbConf,
 				skipProvision: skipProvision,
 				webhookTLS:    webhookTLS,
+				certTTL:       resolvedCertTTL,
 				timeout:       provisionTimeout,
 				verboseLog: func(format string, args ...any) {
 					logVerbose(cmd, v, format, args...)
@@ -646,6 +664,7 @@ func newApplyCmd(v *viper.Viper) *cobra.Command {
 	cmd.Flags().StringVar(&krbConfigPath, "krb5-conf", "", "Optional krb5.conf path for Kerberos WinRM sessions (auto-generated from range ad-dc if omitted)")
 	cmd.Flags().BoolVar(&skipProvision, "skip-provision", false, "Skip waiting for SSH/WinRM provisioning after starting VMs")
 	cmd.Flags().BoolVar(&webhookTLS, "webhook-tls", false, "Configure SIEM webhook integration URLs to use HTTPS/TLS 1.3 regardless of port")
+	cmd.Flags().DurationVar(&certTTL, "cert-ttl", pki.DefaultPKITTL, "Lifetime for the ephemeral range Root CA and node certificates (5m..720h)")
 	cmd.Flags().DurationVar(&provisionTimeout, "provision-timeout", 3*time.Minute, "Maximum time to wait for each VM SSH/WinRM endpoint")
 	cmd.Flags().StringVar(&owner, "owner", "", "Optional RBAC username or user ID owning the deployed range")
 

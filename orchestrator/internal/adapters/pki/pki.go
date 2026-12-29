@@ -11,6 +11,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"math/big"
 	"net"
@@ -23,7 +24,39 @@ import (
 	"github.com/X-afe/meteor/orchestrator/internal/core/ports"
 )
 
-const defaultPKITTL = 24 * time.Hour
+const (
+	// DefaultPKITTL is the default lifetime for an ephemeral range Root CA and its leaf certificates.
+	DefaultPKITTL = 24 * time.Hour
+	// MinPKITTL is the minimum supported lifetime for a range Root CA.
+	MinPKITTL = 5 * time.Minute
+	// MaxPKITTL is the maximum supported lifetime for a range Root CA (30 days).
+	MaxPKITTL = 30 * 24 * time.Hour
+)
+
+// ErrCAExpired is returned when loading or signing with a range Root CA whose NotAfter has passed.
+var ErrCAExpired = errors.New("pki: range CA certificate has expired")
+
+// ValidatePKITTL verifies that ttl falls within [MinPKITTL, MaxPKITTL].
+func ValidatePKITTL(ttl time.Duration) error {
+	if ttl < MinPKITTL || ttl > MaxPKITTL {
+		return fmt.Errorf("pki: cert TTL %s must be between %s and %s", ttl, MinPKITTL, MaxPKITTL)
+	}
+	return nil
+}
+
+// ParseCACertExpiry parses a PEM-encoded CA certificate and returns its UTC NotAfter timestamp
+// without rejecting expired certificates (for status and doctor reporting).
+func ParseCACertExpiry(caCertPEM []byte) (time.Time, error) {
+	block, _ := pem.Decode(caCertPEM)
+	if block == nil {
+		return time.Time{}, fmt.Errorf("pki: invalid CA certificate PEM")
+	}
+	cert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("pki: parse CA certificate: %w", err)
+	}
+	return cert.NotAfter.UTC(), nil
+}
 
 // CertBundle holds PEM-encoded CA, leaf certificate, and private key material.
 type CertBundle struct {
@@ -41,6 +74,47 @@ type RangePKI struct {
 	caCert  *x509.Certificate
 	caKey   *ecdsa.PrivateKey
 	caPEM   []byte
+	nowFn   func() time.Time
+}
+
+func (p *RangePKI) now() time.Time {
+	if p != nil && p.nowFn != nil {
+		return p.nowFn().UTC()
+	}
+	return time.Now().UTC()
+}
+
+// CANotAfter returns the UTC expiration timestamp of the range Root CA.
+func (p *RangePKI) CANotAfter() time.Time {
+	if p == nil || p.caCert == nil {
+		return time.Time{}
+	}
+	return p.caCert.NotAfter.UTC()
+}
+
+// RemainingTTL returns the remaining lifetime of the range Root CA relative to now (or current UTC time if zero).
+func (p *RangePKI) RemainingTTL(now time.Time) time.Duration {
+	if p == nil || p.caCert == nil {
+		return 0
+	}
+	if now.IsZero() {
+		now = p.now()
+	}
+	return p.caCert.NotAfter.UTC().Sub(now.UTC())
+}
+
+// CheckCAValid returns a wrapped ErrCAExpired if the range Root CA has expired at now.
+func (p *RangePKI) CheckCAValid(now time.Time) error {
+	if p == nil || p.caCert == nil {
+		return fmt.Errorf("pki: range CA is uninitialized")
+	}
+	if now.IsZero() {
+		now = p.now()
+	}
+	if !now.UTC().Before(p.caCert.NotAfter.UTC()) {
+		return fmt.Errorf("%w: range %q expired_at=%s", ErrCAExpired, p.rangeID, p.caCert.NotAfter.UTC().Format(time.RFC3339))
+	}
+	return nil
 }
 
 // NewRangePKI creates an ephemeral ECDSA P-256 Root CA scoped to rangeID.
@@ -49,7 +123,10 @@ func NewRangePKI(rangeID string, ttl time.Duration) (*RangePKI, error) {
 		return nil, fmt.Errorf("pki: rangeID must not be empty")
 	}
 	if ttl <= 0 {
-		ttl = defaultPKITTL
+		ttl = DefaultPKITTL
+	}
+	if ttl > MaxPKITTL {
+		return nil, fmt.Errorf("pki: cert TTL %s exceeds maximum %s", ttl, MaxPKITTL)
 	}
 
 	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -93,6 +170,7 @@ func NewRangePKI(rangeID string, ttl time.Duration) (*RangePKI, error) {
 		caCert:  caCert,
 		caKey:   caKey,
 		caPEM:   caPEM,
+		nowFn:   func() time.Time { return time.Now().UTC() },
 	}, nil
 }
 
@@ -117,12 +195,10 @@ func (p *RangePKI) ExportCA() ([]byte, []byte, error) {
 }
 
 // LoadRangePKI reconstructs a RangePKI from persisted PEM-encoded CA certificate and private key material.
+// If ttl <= 0, the loaded instance inherits the remaining CA lifetime instead of a hardcoded 24h cap.
 func LoadRangePKI(rangeID string, ttl time.Duration, caCertPEM, caKeyPEM []byte) (*RangePKI, error) {
 	if strings.TrimSpace(rangeID) == "" {
 		return nil, fmt.Errorf("pki: rangeID must not be empty")
-	}
-	if ttl <= 0 {
-		ttl = defaultPKITTL
 	}
 	certBlock, _ := pem.Decode(caCertPEM)
 	if certBlock == nil {
@@ -140,12 +216,20 @@ func LoadRangePKI(rangeID string, ttl time.Duration, caCertPEM, caKeyPEM []byte)
 	if err != nil {
 		return nil, fmt.Errorf("pki: parse CA private key: %w", err)
 	}
+	now := time.Now().UTC()
+	if !now.Before(caCert.NotAfter.UTC()) {
+		return nil, fmt.Errorf("%w: range %q expired_at=%s", ErrCAExpired, rangeID, caCert.NotAfter.UTC().Format(time.RFC3339))
+	}
+	if ttl <= 0 {
+		ttl = caCert.NotAfter.UTC().Sub(now)
+	}
 	return &RangePKI{
 		rangeID: rangeID,
 		ttl:     ttl,
 		caCert:  caCert,
 		caKey:   caKey,
 		caPEM:   append([]byte(nil), caCertPEM...),
+		nowFn:   func() time.Time { return time.Now().UTC() },
 	}, nil
 }
 
@@ -169,6 +253,11 @@ func (p *RangePKI) issueLeaf(
 		return CertBundle{}, fmt.Errorf("pki: certificate commonName must not be empty")
 	}
 
+	now := p.now()
+	if err := p.CheckCAValid(now); err != nil {
+		return CertBundle{}, err
+	}
+
 	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return CertBundle{}, fmt.Errorf("pki: generate leaf key for %q: %w", commonName, err)
@@ -179,10 +268,13 @@ func (p *RangePKI) issueLeaf(
 		return CertBundle{}, err
 	}
 
-	now := time.Now().UTC()
+	notBefore := now.Add(-5 * time.Minute)
 	notAfter := now.Add(p.ttl)
 	if notAfter.After(p.caCert.NotAfter) {
 		notAfter = p.caCert.NotAfter
+	}
+	if !notAfter.After(notBefore) {
+		return CertBundle{}, fmt.Errorf("%w: range %q expired_at=%s", ErrCAExpired, p.rangeID, p.caCert.NotAfter.UTC().Format(time.RFC3339))
 	}
 
 	tmpl := &x509.Certificate{
@@ -191,7 +283,7 @@ func (p *RangePKI) issueLeaf(
 			CommonName:   commonName,
 			Organization: []string{"METEOR Range " + p.rangeID},
 		},
-		NotBefore:   now.Add(-5 * time.Minute),
+		NotBefore:   notBefore,
 		NotAfter:    notAfter,
 		KeyUsage:    x509.KeyUsageDigitalSignature,
 		ExtKeyUsage: eku,

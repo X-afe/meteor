@@ -139,6 +139,14 @@ For Active Directory labs such as `templates/ad-domain-lab/`:
   --ad-auth kerberos
 ```
 
+For multi-day labs, pass `--cert-ttl` (default `24h`, range `5m`..`720h` / 30 days) to `meteor apply`. Inspect range health and CA expiration anytime with:
+
+```bash
+./bin/meteor status
+./bin/meteor status --range <range-id> --json
+./bin/meteor doctor
+```
+
 ---
 
 ## 4. Air-Gapped C2 with Fake Internet
