@@ -145,7 +145,7 @@ func resolveOrchestratorEndpoint(mgmtBridgeIP, orchestratorAddr, orchestratorBin
 	}
 
 	if adv != "" {
-		if strings.ContainsAny(adv, " \t\r\n/?#") || strings.Contains(adv, "://") {
+		if strings.ContainsAny(adv, " \t\r\n/?#@") || strings.Contains(adv, "://") {
 			return orchestratorEndpoint{}, fmt.Errorf("invalid --orchestrator-addr %q: expected IP address or hostname without scheme or path", adv)
 		}
 		if advAddr, err := netip.ParseAddr(adv); err == nil {
@@ -156,8 +156,13 @@ func resolveOrchestratorEndpoint(mgmtBridgeIP, orchestratorAddr, orchestratorBin
 			if bind == "" {
 				bind = adv
 			}
-		} else if bind == "" {
-			return orchestratorEndpoint{}, fmt.Errorf("--orchestrator-addr %q is a hostname and requires --orchestrator-bind <local-ip>", adv)
+		} else {
+			if strings.ContainsAny(adv, ":[]") {
+				return orchestratorEndpoint{}, fmt.Errorf("invalid --orchestrator-addr %q: hostname must not include port or brackets", adv)
+			}
+			if bind == "" {
+				return orchestratorEndpoint{}, fmt.Errorf("--orchestrator-addr %q is a hostname and requires --orchestrator-bind <local-ip>", adv)
+			}
 		}
 	} else {
 		adv = bind
@@ -206,7 +211,7 @@ func appendUniqueSANs(ipAddrs []net.IP, dnsNames []string, hosts ...string) ([]n
 	return ipAddrs, dnsNames
 }
 
-func formatNonLocalBindError(rangeID, bindIP string, err error) error {
+func formatNonLocalBindError(rangeID string, err error) error {
 	return fmt.Errorf(
 		"provision range %q: %w; pass --orchestrator-addr <reachable-ip-or-host> (and --orchestrator-bind <local-ip> when using a hostname) for remote hypervisors",
 		rangeID,
@@ -253,7 +258,7 @@ func (p *applyProvisioner) ProvisionRange(ctx context.Context, rs ports.RangeSta
 	}
 	if err := staging.CheckLocalBindIP(ep.BindIP); err != nil {
 		if errors.Is(err, staging.ErrNonLocalBindIP) {
-			return formatNonLocalBindError(rs.RangeID, ep.BindIP, err)
+			return formatNonLocalBindError(rs.RangeID, err)
 		}
 		return fmt.Errorf("provision range %q: %w", rs.RangeID, err)
 	}
@@ -282,7 +287,7 @@ func (p *applyProvisioner) ProvisionRange(ctx context.Context, rs ports.RangeSta
 	srv, err := staging.StartEphemeralServerWithOptions(opts, artifacts)
 	if err != nil {
 		if errors.Is(err, staging.ErrNonLocalBindIP) {
-			return formatNonLocalBindError(rs.RangeID, ep.BindIP, err)
+			return formatNonLocalBindError(rs.RangeID, err)
 		}
 		return fmt.Errorf("start ephemeral staging on %s: %w", ep.BindIP, err)
 	}
@@ -683,10 +688,11 @@ func newApplyCmd(v *viper.Viper) *cobra.Command {
 			}
 
 			rangeID := sanitizeRangeIDForCLI(topo.Metadata.Name)
+			mgmtIP := managementBridgeIP(topo)
 			explicitOrchOverride := resolvedOrchAddr != "" || resolvedOrchBind != ""
 			var orchEP orchestratorEndpoint
 			if !skipProvision || explicitOrchOverride {
-				orchEP, err = resolveOrchestratorEndpoint(managementBridgeIP(topo), resolvedOrchAddr, resolvedOrchBind, resolvedStagingTLS)
+				orchEP, err = resolveOrchestratorEndpoint(mgmtIP, resolvedOrchAddr, resolvedOrchBind, resolvedStagingTLS)
 				if err != nil {
 					return err
 				}
@@ -709,10 +715,10 @@ func newApplyCmd(v *viper.Viper) *cobra.Command {
 
 			baseAllowPorts := baseHostAllowPorts(topo)
 			hvCfg := buildHypervisorConfig(v, homeDir, baseAllowPorts)
-			if !skipProvision && (explicitOrchOverride || !strings.EqualFold(hvCfg.Type, hypervisor.ProviderLibvirt)) {
+			if !skipProvision && (!strings.EqualFold(hvCfg.Type, hypervisor.ProviderLibvirt) || (explicitOrchOverride && orchEP.BindIP != mgmtIP)) {
 				if err := staging.CheckLocalBindIP(orchEP.BindIP); err != nil {
 					if errors.Is(err, staging.ErrNonLocalBindIP) {
-						return formatNonLocalBindError(rangeID, orchEP.BindIP, err)
+						return formatNonLocalBindError(rangeID, err)
 					}
 					return err
 				}

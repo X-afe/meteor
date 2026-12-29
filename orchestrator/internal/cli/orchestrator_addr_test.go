@@ -68,6 +68,24 @@ func TestResolveOrchestratorEndpoint(t *testing.T) {
 			t.Fatalf("expected wildcard bind to be rejected")
 		}
 	})
+
+	t.Run("invalid hostnames rejected", func(t *testing.T) {
+		for _, bad := range []string{"10.10.0.5:50051", "user@orch.lab.internal", "[::1]"} {
+			if _, err := resolveOrchestratorEndpoint("10.250.0.1", bad, "127.0.0.1", false); err == nil {
+				t.Fatalf("expected invalid --orchestrator-addr %q to be rejected", bad)
+			}
+		}
+	})
+
+	t.Run("valid IPv6 literal accepted", func(t *testing.T) {
+		ep, err := resolveOrchestratorEndpoint("10.250.0.1", "fd00::1", "", false)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if ep.AdvertiseAddr != "fd00::1" || ep.BindIP != "fd00::1" || !ep.UseTLS {
+			t.Fatalf("unexpected IPv6 endpoint: %+v", ep)
+		}
+	})
 }
 
 func TestApplyProvisionerNonLocalBindAndTLSStaging(t *testing.T) {
@@ -168,6 +186,9 @@ func TestApplyProvisionerNonLocalBindAndTLSStaging(t *testing.T) {
 		}
 		if c.nodeID == "win-target" &&
 			strings.Contains(c.cmd, "Import-Certificate") &&
+			strings.Contains(c.cmd, "-ErrorAction Stop") &&
+			strings.Contains(c.cmd, "TLS 1.3 is required") &&
+			!strings.Contains(c.cmd, "Tls12") &&
 			strings.Contains(c.cmd, "https://orch.lab.internal:") &&
 			strings.Contains(c.cmd, "https://orch.lab.internal:50051") {
 			sawWinTLS = true
@@ -200,5 +221,44 @@ func TestResolveLoadBindHost(t *testing.T) {
 	}
 	if got := resolveLoadBindHost(ports.RangeState{Topology: topo, OrchestratorAddr: "orch.lab.internal", OrchestratorBind: "127.0.0.1"}); got != "127.0.0.1" {
 		t.Fatalf("got %q, want 127.0.0.1", got)
+	}
+}
+
+func TestApplyCmdPreFlightRejectsNonLocalRemoteHypervisor(t *testing.T) {
+	tmp := t.TempDir()
+	homeDir := filepath.Join(tmp, "meteor-home")
+	dbPath := filepath.Join(tmp, "meteor.db")
+	topoPath := filepath.Join(tmp, "topology.yaml")
+	topoYAML := `apiVersion: meteor.x-afe.org/v1alpha1
+kind: Topology
+metadata:
+  name: remote-preflight
+  license: MIT
+networks:
+  - name: mgmt
+    cidr: 198.51.100.0/24
+    management: true
+    egress: deny
+nodes:
+  - id: node1
+    image: ubuntu-24.04-base
+    vcpu: 2
+    ram_mb: 2048
+    interfaces:
+      - network: mgmt
+        ip: 198.51.100.10
+    roles:
+      - meteor-bot
+telemetry:
+  provider: wazuh
+  webhook_port: 8443
+`
+	if err := os.WriteFile(topoPath, []byte(topoYAML), 0o600); err != nil {
+		t.Fatalf("write topology: %v", err)
+	}
+
+	_, err := executeCLI(t, "apply", "-t", topoPath, "--hypervisor", "proxmox", "--home-dir", homeDir, "--state-db", dbPath)
+	if !errors.Is(err, staging.ErrNonLocalBindIP) || !strings.Contains(err.Error(), "--orchestrator-addr") {
+		t.Fatalf("expected ErrNonLocalBindIP with --orchestrator-addr guidance, got: %v", err)
 	}
 }

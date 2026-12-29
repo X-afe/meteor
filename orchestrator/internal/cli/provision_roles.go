@@ -599,7 +599,7 @@ func linuxStagingDownloadCmd(srv *staging.EphemeralServer, url, remotePath strin
 func psStagingDownloadCmd(srv *staging.EphemeralServer, url, outPath string) string {
 	tlsPrefix := ""
 	if srv.IsTLS() {
-		tlsPrefix = "Import-Certificate -FilePath 'C:\\ProgramData\\meteor\\certs\\ca.crt' -CertStoreLocation Cert:\\LocalMachine\\Root | Out-Null; try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls13 } catch { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 }; "
+		tlsPrefix = "Import-Certificate -FilePath 'C:\\ProgramData\\meteor\\certs\\ca.crt' -CertStoreLocation Cert:\\LocalMachine\\Root -ErrorAction Stop | Out-Null; try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls13 } catch { throw 'TLS 1.3 is required for HTTPS staging but is not supported by this Windows/.NET runtime' }; "
 	}
 	return fmt.Sprintf(
 		"%sInvoke-WebRequest -UseBasicParsing -Uri '%s' -Headers @{Authorization='Bearer %s'} -OutFile '%s'",

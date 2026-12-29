@@ -112,7 +112,7 @@ func StartEphemeralServerWithOptions(opts ServerOptions, artifacts []Artifact) (
 	if advertiseHost == "" {
 		advertiseHost = addr.Unmap().String()
 	} else {
-		if strings.ContainsAny(advertiseHost, " \t\r\n/?#") || strings.Contains(advertiseHost, "://") {
+		if strings.ContainsAny(advertiseHost, " \t\r\n/?#@") || strings.Contains(advertiseHost, "://") {
 			return nil, fmt.Errorf("staging: invalid advertise address %q", opts.AdvertiseAddr)
 		}
 		if advIP, parseErr := netip.ParseAddr(advertiseHost); parseErr == nil {
@@ -120,6 +120,8 @@ func StartEphemeralServerWithOptions(opts ServerOptions, artifacts []Artifact) (
 				return nil, fmt.Errorf("staging: advertise IP %q must be a specific unicast or loopback address (wildcard forbidden)", opts.AdvertiseAddr)
 			}
 			advertiseHost = advIP.Unmap().String()
+		} else if strings.ContainsAny(advertiseHost, ":[]") {
+			return nil, fmt.Errorf("staging: invalid advertise hostname %q (must not include port or brackets)", opts.AdvertiseAddr)
 		}
 	}
 

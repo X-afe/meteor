@@ -406,3 +406,14 @@ func TestStartEphemeralServerWithOptionsTLSAndAdvertiseAddr(t *testing.T) {
 		t.Fatalf("X-Meteor-SHA256 = %q, want %q", resp.Header.Get("X-Meteor-SHA256"), art.SHA256)
 	}
 }
+
+func TestStartEphemeralServerWithOptionsRejectsInvalidAdvertiseAddr(t *testing.T) {
+	for _, bad := range []string{"10.10.0.5:50051", "user@orch.lab.internal", "[127.0.0.1]"} {
+		if _, err := StartEphemeralServerWithOptions(ServerOptions{
+			BindIP:        "127.0.0.1",
+			AdvertiseAddr: bad,
+		}, nil); err == nil {
+			t.Fatalf("expected advertise address %q to be rejected", bad)
+		}
+	}
+}
