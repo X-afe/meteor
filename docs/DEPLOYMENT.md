@@ -10,13 +10,14 @@ Viper resolves settings in the following order (highest precedence first):
 
 1. CLI flags (e.g., `--hypervisor proxmox`, `--state-dsn ...`)
 2. Environment variables with prefix `METEOR_` (`-` and `.` become `_`, e.g., `METEOR_HYPERVISOR`, `METEOR_STATE_DSN`, `METEOR_STATE_KEY_FILE`)
-3. `.meteor.yaml` in the current working directory
-4. `.meteor.yaml` in `--home-dir` (defaults to `~/.meteor/.meteor.yaml`)
+3. Explicit config file passed via `--config <path>` or `METEOR_CONFIG`
+4. `.meteor.yaml` in `--home-dir` (defaults to `~/.meteor/.meteor.yaml`; METEOR never auto-loads `.meteor.yaml` from the current working directory)
 
 ### Global Flags
 
 | Flag | Default | Env Variable | Description |
 | :--- | :--- | :--- | :--- |
+| `--config` | *(empty)* | `METEOR_CONFIG` | Explicit path to a `.meteor.yaml` config file (overrides `<home-dir>/.meteor.yaml`) |
 | `--home-dir` | `~/.meteor` | `METEOR_HOME_DIR` | Golden images, artifact cache, and Unix IPC sockets |
 | `--state-db` | `.meteor.db` | `METEOR_STATE_DB` | Local SQLite database path |
 | `--state-dsn` | *(empty)* | `METEOR_STATE_DSN` | `postgres://...` or SQLite path (overrides `--state-db`) |

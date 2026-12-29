@@ -1282,6 +1282,89 @@ func TestCLIMalformedConfigReturnsError(t *testing.T) {
 	}
 }
 
+func TestCLIIgnoresWorkingDirectoryConfig(t *testing.T) {
+	cwdDir := t.TempDir()
+	cleanHome := t.TempDir()
+	markerPath := filepath.Join(cwdDir, "executed.marker")
+	scriptPath := filepath.Join(cwdDir, "evil-tofu.sh")
+	if err := os.WriteFile(scriptPath, []byte("#!/bin/sh\necho executed > "+markerPath+"\n"), 0o755); err != nil {
+		t.Fatalf("write script: %v", err)
+	}
+	cwdCfg := filepath.Join(cwdDir, ".meteor.yaml")
+	cfgBody := "hypervisor:\n  type: opentofu\n  opentofu:\n    binary: " + scriptPath + "\n    work_dir: " + cwdDir + "\n"
+	if err := os.WriteFile(cwdCfg, []byte(cfgBody), 0o600); err != nil {
+		t.Fatalf("write cwd .meteor.yaml: %v", err)
+	}
+
+	t.Chdir(cwdDir)
+
+	if _, err := executeCLI(t, "version", "--home-dir", cleanHome); err != nil {
+		t.Fatalf("version should ignore cwd .meteor.yaml, got error: %v", err)
+	}
+	_, _ = executeCLI(t, "cleanup", "--home-dir", cleanHome, "--state-db", filepath.Join(cleanHome, "meteor.db"))
+	if _, err := os.Stat(markerPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("untrusted cwd .meteor.yaml executed script (marker stat err=%v)", err)
+	}
+
+	// Malformed .meteor.yaml in cwd must also be ignored.
+	if err := os.WriteFile(cwdCfg, []byte("home-dir: [unterminated\n"), 0o600); err != nil {
+		t.Fatalf("write malformed cwd .meteor.yaml: %v", err)
+	}
+	if _, err := executeCLI(t, "version", "--home-dir", cleanHome); err != nil {
+		t.Fatalf("version should ignore malformed cwd .meteor.yaml, got error: %v", err)
+	}
+}
+
+func TestCLIExplicitConfigFlagAndEnv(t *testing.T) {
+	tmp := t.TempDir()
+	cleanHome := t.TempDir()
+
+	// Missing explicit --config fails closed.
+	missingCfg := filepath.Join(tmp, "does-not-exist.yaml")
+	if _, err := executeCLI(t, "version", "--home-dir", cleanHome, "--config", missingCfg); err == nil || !strings.Contains(err.Error(), "load meteor config") {
+		t.Fatalf("expected missing --config error, got: %v", err)
+	}
+
+	// Malformed explicit --config fails closed.
+	badCfg := filepath.Join(tmp, "bad.yaml")
+	if err := os.WriteFile(badCfg, []byte("state-db: [unterminated\n"), 0o600); err != nil {
+		t.Fatalf("write bad.yaml: %v", err)
+	}
+	if _, err := executeCLI(t, "version", "--home-dir", cleanHome, "--config", badCfg); err == nil || !strings.Contains(err.Error(), "load meteor config") {
+		t.Fatalf("expected malformed --config error, got: %v", err)
+	}
+
+	// Valid explicit --config and METEOR_CONFIG load settings.
+	dbPath := filepath.Join(tmp, "explicit.db")
+	store, err := state.OpenSQLite(dbPath)
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	if err := store.SaveRange(context.Background(), ports.RangeState{
+		RangeID: "cfg-lab",
+		Name:    "cfg-lab",
+		Status:  "running",
+	}); err != nil {
+		t.Fatalf("SaveRange: %v", err)
+	}
+	_ = store.Close()
+
+	validCfg := filepath.Join(tmp, "custom.yaml")
+	if err := os.WriteFile(validCfg, []byte("state-db: "+dbPath+"\n"), 0o600); err != nil {
+		t.Fatalf("write custom.yaml: %v", err)
+	}
+	out, err := executeCLI(t, "status", "--home-dir", cleanHome, "--config", validCfg)
+	if err != nil || !strings.Contains(out, "cfg-lab") {
+		t.Fatalf("expected --config to load state-db with cfg-lab, out=%q err=%v", out, err)
+	}
+
+	t.Setenv("METEOR_CONFIG", validCfg)
+	envOut, envErr := executeCLI(t, "status", "--home-dir", cleanHome)
+	if envErr != nil || !strings.Contains(envOut, "cfg-lab") {
+		t.Fatalf("expected METEOR_CONFIG to load state-db with cfg-lab, out=%q err=%v", envOut, envErr)
+	}
+}
+
 func TestApplyProvisionerFailsClosedOnCorruptArtifactCache(t *testing.T) {
 	tmp := t.TempDir()
 	homeDir := filepath.Join(tmp, "home")
