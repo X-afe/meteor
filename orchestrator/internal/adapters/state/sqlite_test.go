@@ -308,12 +308,21 @@ func TestSQLiteStoreSecretsLogsAndFKConstraint(t *testing.T) {
 	}
 
 	if err := store.SaveRange(ctx, ports.RangeState{
-		RangeID:  "sec-lab",
-		Name:     "sec-lab",
-		Status:   "running",
-		Topology: sampleTopology("sec-lab"),
+		RangeID:          "sec-lab",
+		Name:             "sec-lab",
+		Status:           "running",
+		OrchestratorAddr: "orch.lab.internal",
+		OrchestratorBind: "10.10.0.5",
+		Topology:         sampleTopology("sec-lab"),
 	}); err != nil {
 		t.Fatalf("SaveRange: %v", err)
+	}
+	gotRange, err := store.GetRange(ctx, "sec-lab")
+	if err != nil {
+		t.Fatalf("GetRange: %v", err)
+	}
+	if gotRange.OrchestratorAddr != "orch.lab.internal" || gotRange.OrchestratorBind != "10.10.0.5" {
+		t.Fatalf("unexpected orchestrator address roundtrip: addr=%q bind=%q", gotRange.OrchestratorAddr, gotRange.OrchestratorBind)
 	}
 
 	sec := domain.RangeSecrets{

@@ -54,13 +54,15 @@ var ErrRangeExists = errors.New("engine: range already exists")
 
 // RangeEngine orchestrates cyber range deployments, stops, and teardowns across Hexagonal ports.
 type RangeEngine struct {
-	hv          ports.HypervisorPort
-	state       ports.StatePort
-	assets      AssetPreparer
-	provisioner RangeProvisioner
-	mu          sync.Mutex
-	inFlight    map[string]struct{}
-	ownerID     string
+	hv               ports.HypervisorPort
+	state            ports.StatePort
+	assets           AssetPreparer
+	provisioner      RangeProvisioner
+	mu               sync.Mutex
+	inFlight         map[string]struct{}
+	ownerID          string
+	orchestratorAddr string
+	orchestratorBind string
 }
 
 // NewRangeEngine constructs a RangeEngine wired to HypervisorPort, StatePort, and AssetPreparer.
@@ -101,6 +103,14 @@ func (e *RangeEngine) SetProvisioner(p RangeProvisioner) {
 func (e *RangeEngine) SetOwner(ownerID string) {
 	e.mu.Lock()
 	e.ownerID = strings.TrimSpace(ownerID)
+	e.mu.Unlock()
+}
+
+// SetOrchestratorAddress configures the advertised and bind orchestrator addresses persisted on ranges created by Apply.
+func (e *RangeEngine) SetOrchestratorAddress(advertiseAddr, bindIP string) {
+	e.mu.Lock()
+	e.orchestratorAddr = strings.TrimSpace(advertiseAddr)
+	e.orchestratorBind = strings.TrimSpace(bindIP)
 	e.mu.Unlock()
 }
 
@@ -223,15 +233,19 @@ func (e *RangeEngine) Apply(ctx context.Context, topo domain.Topology) (ports.Ra
 
 	e.mu.Lock()
 	ownerID := e.ownerID
+	orchAddr := e.orchestratorAddr
+	orchBind := e.orchestratorBind
 	e.mu.Unlock()
 
 	rs := ports.RangeState{
-		RangeID:  rangeID,
-		Name:     topo.Metadata.Name,
-		Status:   "provisioning",
-		OwnerID:  ownerID,
-		Topology: topo,
-		Handles:  createdHandles,
+		RangeID:          rangeID,
+		Name:             topo.Metadata.Name,
+		Status:           "provisioning",
+		OwnerID:          ownerID,
+		OrchestratorAddr: orchAddr,
+		OrchestratorBind: orchBind,
+		Topology:         topo,
+		Handles:          createdHandles,
 	}
 	if err := e.state.SaveRange(ctx, rs); err != nil {
 		return ports.RangeState{}, rollback(fmt.Errorf("engine: persist range state %q: %w", rangeID, err))

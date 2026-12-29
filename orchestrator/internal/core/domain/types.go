@@ -261,14 +261,16 @@ type APITokenRecord struct {
 
 // RangeRecord captures persisted metadata and ownership for a deployed simulation range.
 type RangeRecord struct {
-	RangeID   string     `json:"range_id"`
-	Name      string     `json:"name"`
-	Status    string     `json:"status"`
-	OwnerID   string     `json:"owner_id,omitempty"`
-	Topology  Topology   `json:"topology"`
-	Handles   []VMHandle `json:"handles"`
-	CreatedAt time.Time  `json:"created_at,omitempty"`
-	UpdatedAt time.Time  `json:"updated_at,omitempty"`
+	RangeID          string     `json:"range_id"`
+	Name             string     `json:"name"`
+	Status           string     `json:"status"`
+	OwnerID          string     `json:"owner_id,omitempty"`
+	OrchestratorAddr string     `json:"orchestrator_addr,omitempty"`
+	OrchestratorBind string     `json:"orchestrator_bind,omitempty"`
+	Topology         Topology   `json:"topology"`
+	Handles          []VMHandle `json:"handles"`
+	CreatedAt        time.Time  `json:"created_at,omitempty"`
+	UpdatedAt        time.Time  `json:"updated_at,omitempty"`
 }
 
 // ExecutionLog records a streamed stdout/stderr or lifecycle log line from a range attack step.

@@ -1,6 +1,6 @@
 # ADR 0001: Initial Architecture & v0.1 Scope Freeze
 
-- **Status**: Accepted (section 5 amended by [ADR 0004](./0004-range-pki-lifetime.md))
+- **Status**: Accepted (section 4 amended by [ADR 0003](./0003-remote-hypervisor-orchestrator-address.md); section 5 amended by [ADR 0004](./0004-range-pki-lifetime.md))
 - **Date**: 2026-12-02
 
 ## Context

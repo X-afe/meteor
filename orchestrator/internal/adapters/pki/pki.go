@@ -343,6 +343,20 @@ func (p *RangePKI) WebhookTLSConfig(serverBundle CertBundle) (*tls.Config, error
 	}, nil
 }
 
+// StagingTLSConfig constructs a strict TLS 1.3 server configuration for ephemeral artifact staging
+// (authenticating callers with a per-deploy bearer token rather than client certificates).
+func (p *RangePKI) StagingTLSConfig(serverBundle CertBundle) (*tls.Config, error) {
+	pair, err := tls.X509KeyPair(serverBundle.CertPEM, serverBundle.KeyPEM)
+	if err != nil {
+		return nil, fmt.Errorf("pki: load staging server keypair: %w", err)
+	}
+	return &tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		Certificates: []tls.Certificate{pair},
+		ClientAuth:   tls.NoClientCert,
+	}, nil
+}
+
 // ClientTLSConfig constructs a strict TLS 1.3 mTLS client configuration for a range node.
 func (p *RangePKI) ClientTLSConfig(nodeBundle CertBundle, serverName string) (*tls.Config, error) {
 	pair, err := tls.X509KeyPair(nodeBundle.CertPEM, nodeBundle.KeyPEM)

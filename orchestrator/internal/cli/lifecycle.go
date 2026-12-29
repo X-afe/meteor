@@ -92,21 +92,132 @@ func (p *imageAssetPreparer) CleanupRangeAssets(rangeID string) error {
 }
 
 type applyProvisioner struct {
-	store           ports.StatePort
-	homeDir         string
-	sshPrivPEM      []byte
-	sshPubKey       string
-	adminPassword   string
-	adAuthKind      ports.AuthKind
-	krbConfigPath   string
-	skipProvision   bool
-	webhookTLS      bool
-	certTTL         time.Duration
-	timeout         time.Duration
-	verboseLog      func(format string, args ...any)
-	warnLog         func(format string, args ...any)
-	provisionRouter ports.ProvisionerPort
-	onStagingReady  func(ctx context.Context, stagingPort int) func()
+	store            ports.StatePort
+	homeDir          string
+	sshPrivPEM       []byte
+	sshPubKey        string
+	adminPassword    string
+	adAuthKind       ports.AuthKind
+	krbConfigPath    string
+	skipProvision    bool
+	webhookTLS       bool
+	certTTL          time.Duration
+	orchestratorAddr string
+	orchestratorBind string
+	stagingTLS       bool
+	timeout          time.Duration
+	verboseLog       func(format string, args ...any)
+	warnLog          func(format string, args ...any)
+	provisionRouter  ports.ProvisionerPort
+	onStagingReady   func(ctx context.Context, stagingPort int) func()
+}
+
+type orchestratorEndpoint struct {
+	AdvertiseAddr string
+	BindIP        string
+	UseTLS        bool
+}
+
+func resolveOrchestratorEndpoint(mgmtBridgeIP, orchestratorAddr, orchestratorBind string, forceStagingTLS bool) (orchestratorEndpoint, error) {
+	mgmt := strings.TrimSpace(mgmtBridgeIP)
+	adv := strings.TrimSpace(orchestratorAddr)
+	bind := strings.TrimSpace(orchestratorBind)
+
+	if adv == "" && bind == "" {
+		if mgmt == "" {
+			return orchestratorEndpoint{}, fmt.Errorf("topology has no management network bridge IP (set --orchestrator-addr)")
+		}
+		return orchestratorEndpoint{
+			AdvertiseAddr: mgmt,
+			BindIP:        mgmt,
+			UseTLS:        forceStagingTLS,
+		}, nil
+	}
+
+	if bind != "" {
+		bindAddr, err := netip.ParseAddr(bind)
+		if err != nil {
+			return orchestratorEndpoint{}, fmt.Errorf("invalid --orchestrator-bind %q: %w", bind, err)
+		}
+		if bindAddr.IsUnspecified() || bindAddr.IsMulticast() {
+			return orchestratorEndpoint{}, fmt.Errorf("invalid --orchestrator-bind %q: wildcard or multicast addresses are forbidden", bind)
+		}
+		bind = bindAddr.Unmap().String()
+	}
+
+	if adv != "" {
+		if strings.ContainsAny(adv, " \t\r\n/?#@") || strings.Contains(adv, "://") {
+			return orchestratorEndpoint{}, fmt.Errorf("invalid --orchestrator-addr %q: expected IP address or hostname without scheme or path", adv)
+		}
+		if advAddr, err := netip.ParseAddr(adv); err == nil {
+			if advAddr.IsUnspecified() || advAddr.IsMulticast() {
+				return orchestratorEndpoint{}, fmt.Errorf("invalid --orchestrator-addr %q: wildcard or multicast addresses are forbidden", adv)
+			}
+			adv = advAddr.Unmap().String()
+			if bind == "" {
+				bind = adv
+			}
+		} else {
+			if strings.ContainsAny(adv, ":[]") {
+				return orchestratorEndpoint{}, fmt.Errorf("invalid --orchestrator-addr %q: hostname must not include port or brackets", adv)
+			}
+			if bind == "" {
+				return orchestratorEndpoint{}, fmt.Errorf("--orchestrator-addr %q is a hostname and requires --orchestrator-bind <local-ip>", adv)
+			}
+		}
+	} else {
+		adv = bind
+	}
+
+	useTLS := forceStagingTLS || mgmt == "" || bind != mgmt || adv != mgmt
+	return orchestratorEndpoint{
+		AdvertiseAddr: adv,
+		BindIP:        bind,
+		UseTLS:        useTLS,
+	}, nil
+}
+
+func appendUniqueSANs(ipAddrs []net.IP, dnsNames []string, hosts ...string) ([]net.IP, []string) {
+	seenIPs := make(map[string]struct{}, len(ipAddrs))
+	for _, ip := range ipAddrs {
+		if ip != nil {
+			seenIPs[ip.String()] = struct{}{}
+		}
+	}
+	seenDNS := make(map[string]struct{}, len(dnsNames))
+	for _, d := range dnsNames {
+		if d != "" {
+			seenDNS[strings.ToLower(d)] = struct{}{}
+		}
+	}
+	for _, raw := range hosts {
+		h := strings.TrimSpace(raw)
+		if h == "" {
+			continue
+		}
+		if parsed := net.ParseIP(h); parsed != nil {
+			key := parsed.String()
+			if _, ok := seenIPs[key]; !ok {
+				seenIPs[key] = struct{}{}
+				ipAddrs = append(ipAddrs, parsed)
+			}
+			continue
+		}
+		key := strings.ToLower(h)
+		if _, ok := seenDNS[key]; !ok {
+			seenDNS[key] = struct{}{}
+			dnsNames = append(dnsNames, h)
+		}
+	}
+	return ipAddrs, dnsNames
+}
+
+func formatNonLocalBindError(rangeID string, err error) error {
+	return fmt.Errorf(
+		"provision range %q: %w; pass --orchestrator-addr <reachable-ip-or-host> (and --orchestrator-bind <local-ip> when using a hostname) for remote hypervisors",
+		rangeID,
+		err,
+	)
 }
 
 func (p *applyProvisioner) ProvisionRange(ctx context.Context, rs ports.RangeState) error {
@@ -149,8 +260,15 @@ func (p *applyProvisioner) ProvisionRange(ctx context.Context, rs ports.RangeSta
 	}
 
 	mgmtBridgeIP := managementBridgeIP(rs.Topology)
-	if mgmtBridgeIP == "" {
-		return fmt.Errorf("provision range %q: topology has no management network bridge IP", rs.RangeID)
+	ep, err := resolveOrchestratorEndpoint(mgmtBridgeIP, p.orchestratorAddr, p.orchestratorBind, p.stagingTLS)
+	if err != nil {
+		return fmt.Errorf("provision range %q: %w", rs.RangeID, err)
+	}
+	if err := staging.CheckLocalBindIP(ep.BindIP); err != nil {
+		if errors.Is(err, staging.ErrNonLocalBindIP) {
+			return formatNonLocalBindError(rs.RangeID, err)
+		}
+		return fmt.Errorf("provision range %q: %w", rs.RangeID, err)
 	}
 
 	cache := staging.NewArtifactCache(p.homeDir)
@@ -158,9 +276,28 @@ func (p *applyProvisioner) ProvisionRange(ctx context.Context, rs ports.RangeSta
 	if err != nil {
 		return fmt.Errorf("list staging artifact cache %q: %w", cache.Dir(), err)
 	}
-	srv, err := staging.StartEphemeralServer(mgmtBridgeIP, artifacts)
+	opts := staging.ServerOptions{
+		BindIP:        ep.BindIP,
+		AdvertiseAddr: ep.AdvertiseAddr,
+	}
+	if ep.UseTLS {
+		ipSANs, dnsSANs := appendUniqueSANs(nil, []string{"meteor-staging"}, ep.AdvertiseAddr, ep.BindIP)
+		stgCert, certErr := rangePKI.IssueServerCert("meteor-staging", dnsSANs, ipSANs)
+		if certErr != nil {
+			return fmt.Errorf("issue staging TLS certificate for %q: %w", rs.RangeID, certErr)
+		}
+		stgTLS, tlsErr := rangePKI.StagingTLSConfig(stgCert)
+		if tlsErr != nil {
+			return fmt.Errorf("configure staging TLS for %q: %w", rs.RangeID, tlsErr)
+		}
+		opts.TLSConfig = stgTLS
+	}
+	srv, err := staging.StartEphemeralServerWithOptions(opts, artifacts)
 	if err != nil {
-		return fmt.Errorf("start ephemeral staging on %s: %w", mgmtBridgeIP, err)
+		if errors.Is(err, staging.ErrNonLocalBindIP) {
+			return formatNonLocalBindError(rs.RangeID, err)
+		}
+		return fmt.Errorf("start ephemeral staging on %s: %w", ep.BindIP, err)
 	}
 	defer func() {
 		shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -256,7 +393,7 @@ func (p *applyProvisioner) ProvisionRange(ctx context.Context, rs ports.RangeSta
 			return err
 		}
 
-		if err := provisionNodeRoles(ctx, router, target, node, rs.Topology, srv, mgmtBridgeIP, secrets.WebhookToken, p.webhookTLS, adAuthKind, waitTimeout, p.verboseLog, p.warnLog); err != nil {
+		if err := provisionNodeRoles(ctx, router, target, node, rs.Topology, srv, ep.AdvertiseAddr, secrets.WebhookToken, p.webhookTLS, adAuthKind, waitTimeout, p.verboseLog, p.warnLog); err != nil {
 			return err
 		}
 	}
@@ -281,9 +418,11 @@ func stageAndLaunchAgent(
 			return fmt.Errorf("meteor-bot-windows-amd64.exe sha256 unavailable: %w", err)
 		}
 		verifyCmd := psVerifySHA256Cmd(`C:\ProgramData\meteor\meteor-bot.exe`, expectedSHA, "meteor-bot-windows-amd64.exe")
+		dlCmd := psStagingDownloadCmd(srv, url, `C:\ProgramData\meteor\meteor-bot.exe`)
+		c2Endpoint := "https://" + net.JoinHostPort(mgmtBridgeIP, "50051")
 		cmd := fmt.Sprintf(
-			"powershell -NoProfile -Command \"New-Item -ItemType Directory -Force -Path 'C:\\ProgramData\\meteor' | Out-Null; Invoke-WebRequest -UseBasicParsing -Uri '%s' -Headers @{Authorization='Bearer %s'} -OutFile 'C:\\ProgramData\\meteor\\meteor-bot.exe'; %s; $p = Start-Process -FilePath 'C:\\ProgramData\\meteor\\meteor-bot.exe' -ArgumentList '--endpoint','https://%s:50051','--server-name','meteor-core','--ca-cert','C:\\ProgramData\\meteor\\certs\\ca.crt','--client-cert','C:\\ProgramData\\meteor\\certs\\node.crt','--client-key','C:\\ProgramData\\meteor\\certs\\node.key','--agent-id','%s' -RedirectStandardOutput 'C:\\ProgramData\\meteor\\meteor-bot.out.log' -RedirectStandardError 'C:\\ProgramData\\meteor\\meteor-bot.err.log' -WindowStyle Hidden -PassThru; Start-Sleep -Milliseconds 500; if (-not (Get-Process -Id $p.Id -ErrorAction SilentlyContinue)) { if (Test-Path 'C:\\ProgramData\\meteor\\meteor-bot.err.log') { Get-Content 'C:\\ProgramData\\meteor\\meteor-bot.err.log' -Tail 20 | Write-Error }; exit 1 }\"",
-			psSingleQuote(url), psSingleQuote(srv.Token()), verifyCmd, psSingleQuote(mgmtBridgeIP), psSingleQuote(target.NodeID),
+			"powershell -NoProfile -Command \"New-Item -ItemType Directory -Force -Path 'C:\\ProgramData\\meteor' | Out-Null; %s; %s; $p = Start-Process -FilePath 'C:\\ProgramData\\meteor\\meteor-bot.exe' -ArgumentList '--endpoint','%s','--server-name','meteor-core','--ca-cert','C:\\ProgramData\\meteor\\certs\\ca.crt','--client-cert','C:\\ProgramData\\meteor\\certs\\node.crt','--client-key','C:\\ProgramData\\meteor\\certs\\node.key','--agent-id','%s' -RedirectStandardOutput 'C:\\ProgramData\\meteor\\meteor-bot.out.log' -RedirectStandardError 'C:\\ProgramData\\meteor\\meteor-bot.err.log' -WindowStyle Hidden -PassThru; Start-Sleep -Milliseconds 500; if (-not (Get-Process -Id $p.Id -ErrorAction SilentlyContinue)) { if (Test-Path 'C:\\ProgramData\\meteor\\meteor-bot.err.log') { Get-Content 'C:\\ProgramData\\meteor\\meteor-bot.err.log' -Tail 20 | Write-Error }; exit 1 }\"",
+			dlCmd, verifyCmd, psSingleQuote(c2Endpoint), psSingleQuote(target.NodeID),
 		)
 		res, err := prov.Exec(ctx, target, cmd)
 		if err != nil || res.ExitCode != 0 {
@@ -301,17 +440,17 @@ func stageAndLaunchAgent(
 		return fmt.Errorf("meteor-bot-linux-amd64 sha256 unavailable: %w", err)
 	}
 	verifyCmd := shVerifySHA256Cmd("/usr/local/bin/meteor-bot", expectedSHA)
-	endpointURL := "https://" + mgmtBridgeIP + ":50051"
+	dlCmd := linuxStagingDownloadCmd(srv, url, "/usr/local/bin/meteor-bot")
+	endpointURL := "https://" + net.JoinHostPort(mgmtBridgeIP, "50051")
 	cmd := fmt.Sprintf(
 		"sudo mkdir -p /usr/local/bin /var/log/meteor && sudo chown \"$(id -u):$(id -g)\" /var/log/meteor && sudo chmod 0750 /var/log/meteor && "+
 			"if [ -f /etc/meteor/certs/node.key ]; then sudo chown \"$(id -u):$(id -g)\" /etc/meteor/certs/node.key && sudo chmod 0600 /etc/meteor/certs/node.key; fi && "+
-			"sudo curl -fsSL -H %s %s -o /usr/local/bin/meteor-bot && %s && sudo chmod 0755 /usr/local/bin/meteor-bot && "+
+			"%s && %s && sudo chmod 0755 /usr/local/bin/meteor-bot && "+
 			"if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then "+
 			"UNIT=$(printf '[Unit]\\nDescription=METEOR Attack Agent\\nAfter=network-online.target\\n\\n[Service]\\nType=simple\\nUser=%%s\\nGroup=%%s\\nExecStart=/usr/local/bin/meteor-bot --endpoint \"%%s\" --server-name meteor-core --ca-cert /etc/meteor/certs/ca.crt --client-cert /etc/meteor/certs/node.crt --client-key /etc/meteor/certs/node.key --agent-id \"%%s\"\\nStandardOutput=append:/var/log/meteor/meteor-bot.log\\nStandardError=append:/var/log/meteor/meteor-bot.log\\nRestart=on-failure\\n\\n[Install]\\nWantedBy=multi-user.target\\n' \"$(id -un)\" \"$(id -gn)\" %s %s); "+
 			"printf '%%s' \"$UNIT\" | sudo tee /etc/systemd/system/meteor-bot.service >/dev/null && sudo systemctl daemon-reload && sudo systemctl enable --now meteor-bot.service && sleep 0.5 && (sudo systemctl is-active --quiet meteor-bot.service || { sudo tail -n 20 /var/log/meteor/meteor-bot.log >&2; exit 1; }); "+
 			"else nohup /usr/local/bin/meteor-bot --endpoint %s --server-name meteor-core --ca-cert /etc/meteor/certs/ca.crt --client-cert /etc/meteor/certs/node.crt --client-key /etc/meteor/certs/node.key --agent-id %s >/var/log/meteor/meteor-bot.log 2>&1 </dev/null & pid=$!; sleep 0.5; kill -0 \"$pid\"; fi",
-		shQuote("Authorization: Bearer "+srv.Token()),
-		shQuote(url),
+		dlCmd,
 		verifyCmd,
 		shQuote(endpointURL),
 		shQuote(target.NodeID),
@@ -482,6 +621,9 @@ func newApplyCmd(v *viper.Viper) *cobra.Command {
 	var skipProvision bool
 	var webhookTLS bool
 	var certTTL time.Duration
+	var orchestratorAddr string
+	var orchestratorBind string
+	var stagingTLS bool
 	var provisionTimeout time.Duration
 	var owner string
 
@@ -534,9 +676,43 @@ func newApplyCmd(v *viper.Viper) *cobra.Command {
 				return fmt.Errorf("invalid --cert-ttl: %w", err)
 			}
 
+			resolvedOrchAddr := strings.TrimSpace(orchestratorAddr)
+			if !cmd.Flags().Changed("orchestrator-addr") {
+				if cfgAddr := strings.TrimSpace(v.GetString("apply.orchestrator-addr")); cfgAddr != "" {
+					resolvedOrchAddr = cfgAddr
+				} else if cfgAddr := strings.TrimSpace(v.GetString("orchestrator.addr")); cfgAddr != "" {
+					resolvedOrchAddr = cfgAddr
+				}
+			}
+
+			resolvedOrchBind := strings.TrimSpace(orchestratorBind)
+			if !cmd.Flags().Changed("orchestrator-bind") {
+				if cfgBind := strings.TrimSpace(v.GetString("apply.orchestrator-bind")); cfgBind != "" {
+					resolvedOrchBind = cfgBind
+				} else if cfgBind := strings.TrimSpace(v.GetString("orchestrator.bind")); cfgBind != "" {
+					resolvedOrchBind = cfgBind
+				}
+			}
+
+			resolvedStagingTLS := stagingTLS
+			if !cmd.Flags().Changed("staging-tls") && v.IsSet("apply.staging-tls") {
+				resolvedStagingTLS = v.GetBool("apply.staging-tls")
+			}
+
 			topo, err := config.LoadTopology(path)
 			if err != nil {
 				return err
+			}
+
+			rangeID := sanitizeRangeIDForCLI(topo.Metadata.Name)
+			mgmtIP := managementBridgeIP(topo)
+			explicitOrchOverride := resolvedOrchAddr != "" || resolvedOrchBind != ""
+			var orchEP orchestratorEndpoint
+			if !skipProvision || explicitOrchOverride {
+				orchEP, err = resolveOrchestratorEndpoint(mgmtIP, resolvedOrchAddr, resolvedOrchBind, resolvedStagingTLS)
+				if err != nil {
+					return err
+				}
 			}
 
 			sshPrivPEM, resolvedPubKey, err := resolveSSHKeypair(sshPubKey, sshPrivKeyPath, skipProvision)
@@ -554,6 +730,17 @@ func newApplyCmd(v *viper.Viper) *cobra.Command {
 
 			homeDir := expandHome(v.GetString("home-dir"))
 
+			baseAllowPorts := baseHostAllowPorts(topo)
+			hvCfg := buildHypervisorConfig(v, homeDir, baseAllowPorts)
+			if !skipProvision && (!strings.EqualFold(hvCfg.Type, hypervisor.ProviderLibvirt) || (explicitOrchOverride && orchEP.BindIP != mgmtIP)) {
+				if err := staging.CheckLocalBindIP(orchEP.BindIP); err != nil {
+					if errors.Is(err, staging.ErrNonLocalBindIP) {
+						return formatNonLocalBindError(rangeID, err)
+					}
+					return err
+				}
+			}
+
 			store, _, closeStore, err := openCLIStateStore(v, nil, nil)
 			if err != nil {
 				return err
@@ -569,8 +756,6 @@ func newApplyCmd(v *viper.Viper) *cobra.Command {
 				ownerUserID = ownerUser.ID
 			}
 
-			baseAllowPorts := baseHostAllowPorts(topo)
-			hvCfg := buildHypervisorConfig(v, homeDir, baseAllowPorts)
 			hv, err := hypervisor.NewHypervisor(cmd.Context(), hvCfg)
 			if err != nil {
 				return err
@@ -587,6 +772,9 @@ func newApplyCmd(v *viper.Viper) *cobra.Command {
 				adminPassword: resolvedPass,
 			})
 			eng.SetOwner(ownerUserID)
+			if explicitOrchOverride {
+				eng.SetOrchestratorAddress(orchEP.AdvertiseAddr, orchEP.BindIP)
+			}
 			if report, recErr := eng.Reconcile(cmd.Context()); recErr != nil {
 				logWarn(cmd, "startup reconcile failed: %v", recErr)
 			} else if len(report.OrphanDomains) > 0 || len(report.OrphanNetworks) > 0 || len(report.MissingDomains) > 0 || len(report.MissingNetworks) > 0 {
@@ -618,17 +806,20 @@ func newApplyCmd(v *viper.Viper) *cobra.Command {
 			}
 
 			eng.SetProvisioner(&applyProvisioner{
-				store:         store,
-				homeDir:       homeDir,
-				sshPrivPEM:    sshPrivPEM,
-				sshPubKey:     resolvedPubKey,
-				adminPassword: resolvedPass,
-				adAuthKind:    adAuthKind,
-				krbConfigPath: resolvedKrbConf,
-				skipProvision: skipProvision,
-				webhookTLS:    webhookTLS,
-				certTTL:       resolvedCertTTL,
-				timeout:       provisionTimeout,
+				store:            store,
+				homeDir:          homeDir,
+				sshPrivPEM:       sshPrivPEM,
+				sshPubKey:        resolvedPubKey,
+				adminPassword:    resolvedPass,
+				adAuthKind:       adAuthKind,
+				krbConfigPath:    resolvedKrbConf,
+				skipProvision:    skipProvision,
+				webhookTLS:       webhookTLS,
+				certTTL:          resolvedCertTTL,
+				orchestratorAddr: resolvedOrchAddr,
+				orchestratorBind: resolvedOrchBind,
+				stagingTLS:       resolvedStagingTLS,
+				timeout:          provisionTimeout,
 				verboseLog: func(format string, args ...any) {
 					logVerbose(cmd, v, format, args...)
 				},
@@ -665,6 +856,9 @@ func newApplyCmd(v *viper.Viper) *cobra.Command {
 	cmd.Flags().BoolVar(&skipProvision, "skip-provision", false, "Skip waiting for SSH/WinRM provisioning after starting VMs")
 	cmd.Flags().BoolVar(&webhookTLS, "webhook-tls", false, "Configure SIEM webhook integration URLs to use HTTPS/TLS 1.3 regardless of port")
 	cmd.Flags().DurationVar(&certTTL, "cert-ttl", pki.DefaultPKITTL, "Lifetime for the ephemeral range Root CA and node certificates (5m..720h)")
+	cmd.Flags().StringVar(&orchestratorAddr, "orchestrator-addr", "", "IP or hostname reachable by guests for staging, C2 (50051), and SIEM webhooks")
+	cmd.Flags().StringVar(&orchestratorBind, "orchestrator-bind", "", "Local interface IP to bind staging/control-plane listeners (defaults to --orchestrator-addr if IP, or management bridge IP)")
+	cmd.Flags().BoolVar(&stagingTLS, "staging-tls", false, "Force TLS 1.3 on ephemeral artifact staging even on a local management bridge")
 	cmd.Flags().DurationVar(&provisionTimeout, "provision-timeout", 3*time.Minute, "Maximum time to wait for each VM SSH/WinRM endpoint")
 	cmd.Flags().StringVar(&owner, "owner", "", "Optional RBAC username or user ID owning the deployed range")
 
