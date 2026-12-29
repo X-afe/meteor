@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"crypto/tls"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -20,25 +21,106 @@ import (
 	"time"
 )
 
-// EphemeralServer serves SHA-256 verified non-secret installers over HTTP bound strictly
-// to the management bridge IP, on a random high port, protected by a per-deploy bearer token.
-type EphemeralServer struct {
-	httpServer *http.Server
-	listener   net.Listener
-	token      string
-	bindIP     string
-	artifacts  map[string]Artifact
+// ErrNonLocalBindIP is returned when a requested staging bind IP is not assigned to any local interface.
+var ErrNonLocalBindIP = errors.New("staging: bind IP is not assigned to any local network interface")
+
+var listLocalInterfaceAddrs = net.InterfaceAddrs
+
+// ServerOptions configures an ephemeral staging server listener, advertised host, and optional TLS 1.3 config.
+type ServerOptions struct {
+	BindIP        string
+	AdvertiseAddr string
+	TLSConfig     *tls.Config
 }
 
-// StartEphemeralServer binds an ephemeral staging server to bindIP (rejecting unspecified
-// addresses such as 0.0.0.0 or ::) and serves only the registered non-secret artifacts.
-func StartEphemeralServer(bindIP string, artifacts []Artifact) (*EphemeralServer, error) {
+// EphemeralServer serves SHA-256 verified non-secret installers over HTTP or HTTPS (TLS 1.3)
+// bound strictly to a specific local unicast or loopback IP, on a random high port, protected
+// by a per-deploy bearer token.
+type EphemeralServer struct {
+	httpServer    *http.Server
+	listener      net.Listener
+	token         string
+	bindIP        string
+	advertiseHost string
+	scheme        string
+	useTLS        bool
+	artifacts     map[string]Artifact
+}
+
+// CheckLocalBindIP validates that bindIP is a specific unicast or loopback IP assigned to a local interface.
+func CheckLocalBindIP(bindIP string) error {
 	addr, err := netip.ParseAddr(strings.TrimSpace(bindIP))
 	if err != nil {
-		return nil, fmt.Errorf("staging: invalid bind IP %q: %w", bindIP, err)
+		return fmt.Errorf("staging: invalid bind IP %q: %w", bindIP, err)
 	}
 	if addr.IsUnspecified() || addr.IsMulticast() {
-		return nil, fmt.Errorf("staging: bind IP %q must be a specific unicast or loopback address (wildcard forbidden)", bindIP)
+		return fmt.Errorf("staging: bind IP %q must be a specific unicast or loopback address (wildcard forbidden)", bindIP)
+	}
+	target := addr.Unmap()
+
+	ifAddrs, err := listLocalInterfaceAddrs()
+	if err != nil {
+		return fmt.Errorf("staging: list local interface addresses: %w", err)
+	}
+	for _, ifAddr := range ifAddrs {
+		var ip net.IP
+		switch v := ifAddr.(type) {
+		case *net.IPNet:
+			ip = v.IP
+		case *net.IPAddr:
+			ip = v.IP
+		}
+		if ip == nil {
+			continue
+		}
+		local, ok := netip.AddrFromSlice(ip)
+		if !ok {
+			continue
+		}
+		local = local.Unmap()
+		if local == target {
+			return nil
+		}
+		if target.IsLoopback() && local.IsLoopback() && target.Is4() == local.Is4() {
+			return nil
+		}
+	}
+	return fmt.Errorf("%w: %s", ErrNonLocalBindIP, target.String())
+}
+
+// StartEphemeralServer binds an ephemeral HTTP staging server to bindIP (rejecting unspecified
+// addresses such as 0.0.0.0 or ::) and serves only the registered non-secret artifacts.
+func StartEphemeralServer(bindIP string, artifacts []Artifact) (*EphemeralServer, error) {
+	return StartEphemeralServerWithOptions(ServerOptions{BindIP: bindIP}, artifacts)
+}
+
+// StartEphemeralServerWithOptions binds an ephemeral staging server using opts, validating that
+// BindIP belongs to a local interface and enabling TLS 1.3 when opts.TLSConfig is provided.
+func StartEphemeralServerWithOptions(opts ServerOptions, artifacts []Artifact) (*EphemeralServer, error) {
+	addr, err := netip.ParseAddr(strings.TrimSpace(opts.BindIP))
+	if err != nil {
+		return nil, fmt.Errorf("staging: invalid bind IP %q: %w", opts.BindIP, err)
+	}
+	if addr.IsUnspecified() || addr.IsMulticast() {
+		return nil, fmt.Errorf("staging: bind IP %q must be a specific unicast or loopback address (wildcard forbidden)", opts.BindIP)
+	}
+	if err := CheckLocalBindIP(addr.Unmap().String()); err != nil {
+		return nil, err
+	}
+
+	advertiseHost := strings.TrimSpace(opts.AdvertiseAddr)
+	if advertiseHost == "" {
+		advertiseHost = addr.Unmap().String()
+	} else {
+		if strings.ContainsAny(advertiseHost, " \t\r\n/?#") || strings.Contains(advertiseHost, "://") {
+			return nil, fmt.Errorf("staging: invalid advertise address %q", opts.AdvertiseAddr)
+		}
+		if advIP, parseErr := netip.ParseAddr(advertiseHost); parseErr == nil {
+			if advIP.IsUnspecified() || advIP.IsMulticast() {
+				return nil, fmt.Errorf("staging: advertise IP %q must be a specific unicast or loopback address (wildcard forbidden)", opts.AdvertiseAddr)
+			}
+			advertiseHost = advIP.Unmap().String()
+		}
 	}
 
 	reg := make(map[string]Artifact, len(artifacts))
@@ -62,16 +144,31 @@ func StartEphemeralServer(bindIP string, artifacts []Artifact) (*EphemeralServer
 	}
 	token := hex.EncodeToString(tokenBytes)
 
-	ln, err := net.Listen("tcp", net.JoinHostPort(addr.String(), "0"))
+	ln, err := net.Listen("tcp", net.JoinHostPort(addr.Unmap().String(), "0"))
 	if err != nil {
-		return nil, fmt.Errorf("staging: listen on %s: %w", addr.String(), err)
+		return nil, fmt.Errorf("staging: listen on %s: %w", addr.Unmap().String(), err)
+	}
+
+	scheme := "http"
+	useTLS := false
+	if opts.TLSConfig != nil {
+		tlsCfg := opts.TLSConfig.Clone()
+		if tlsCfg.MinVersion < tls.VersionTLS13 {
+			tlsCfg.MinVersion = tls.VersionTLS13
+		}
+		ln = tls.NewListener(ln, tlsCfg)
+		scheme = "https"
+		useTLS = true
 	}
 
 	srv := &EphemeralServer{
-		listener:  ln,
-		token:     token,
-		bindIP:    addr.String(),
-		artifacts: reg,
+		listener:      ln,
+		token:         token,
+		bindIP:        addr.Unmap().String(),
+		advertiseHost: advertiseHost,
+		scheme:        scheme,
+		useTLS:        useTLS,
+		artifacts:     reg,
 	}
 
 	mux := http.NewServeMux()
@@ -97,9 +194,23 @@ func (s *EphemeralServer) Addr() string {
 	return s.listener.Addr().String()
 }
 
-// BaseURL returns the http://host:port base URL of the staging server.
+// AdvertiseAddr returns the host or IP advertised in generated artifact URLs.
+func (s *EphemeralServer) AdvertiseAddr() string {
+	return s.advertiseHost
+}
+
+// IsTLS reports whether the staging server is serving over TLS 1.3.
+func (s *EphemeralServer) IsTLS() bool {
+	return s.useTLS
+}
+
+// BaseURL returns the http(s)://host:port base URL of the staging server.
 func (s *EphemeralServer) BaseURL() string {
-	return "http://" + s.Addr()
+	_, port, err := net.SplitHostPort(s.Addr())
+	if err != nil {
+		return s.scheme + "://" + s.Addr()
+	}
+	return fmt.Sprintf("%s://%s", s.scheme, net.JoinHostPort(s.advertiseHost, port))
 }
 
 // Token returns the per-deploy bearer token required for artifact downloads.

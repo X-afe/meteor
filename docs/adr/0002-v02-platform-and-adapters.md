@@ -1,6 +1,6 @@
 # ADR 0002: v0.2 Platform Adapters, Fake Internet, Purple Scoring, Multi-User API & Web Dashboard
 
-- **Status**: Accepted
+- **Status**: Accepted (section 1 amended by [ADR 0003](./0003-remote-hypervisor-orchestrator-address.md))
 - **Date**: 2026-12-20
 
 ## Context

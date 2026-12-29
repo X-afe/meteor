@@ -1,6 +1,6 @@
 # ADR 0001: Initial Architecture & v0.1 Scope Freeze
 
-- **Status**: Accepted
+- **Status**: Accepted (section 4 amended by [ADR 0003](./0003-remote-hypervisor-orchestrator-address.md))
 - **Date**: 2026-12-02
 
 ## Context
