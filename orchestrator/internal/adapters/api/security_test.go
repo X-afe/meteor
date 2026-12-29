@@ -137,4 +137,93 @@ func TestSecurityMiddlewareBlocksCSRFAndDNSRebinding(t *testing.T) {
 	if rec := send(http.MethodPost, "/api/v1/auth/tokens", "127.0.0.1:8080", "", "application/json", "", `{"username":"cli-user","role":"viewer"}`); rec.Code != http.StatusCreated {
 		t.Fatalf("expected 201 for non-browser JSON POST, got %d body=%s", rec.Code, rec.Body.String())
 	}
+
+	// 7. Vite dev proxy aligned Host + Origin succeeds on loopback while mismatched Origin is rejected.
+	if rec := send(http.MethodPost, "/api/v1/auth/tokens", "localhost:5173", "http://localhost:5173", "application/json", "same-origin", `{"username":"vite-dev","role":"viewer"}`); rec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 for aligned Vite dev proxy POST, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	if rec := send(http.MethodPost, "/api/v1/auth/tokens", "127.0.0.1:8080", "http://localhost:5173", "application/json", "same-site", `{"username":"vite-mismatch","role":"viewer"}`); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for mismatched Vite Host/Origin, got %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 8. Malformed Host headers (bracketed non-IPv6, empty trailing ports, non-digit ports, bare IPv6) rejected.
+	malformedHosts := []string{
+		"[localhost]",
+		"[localhost]:8080",
+		"[127.0.0.1]",
+		"[127.0.0.1]:8080",
+		"127.0.0.1:",
+		"localhost:",
+		"[::1]:",
+		"127.0.0.1:+8080",
+		"127.0.0.1:0",
+		"127.0.0.1:70000",
+		"::1",
+		"*.internal",
+	}
+	for _, badHost := range malformedHosts {
+		if rec := send(http.MethodGet, "/api/v1/health", badHost, "", "", "", ""); rec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for malformed Host %q, got %d", badHost, rec.Code)
+		}
+	}
+}
+
+func TestNewServerRejectsInvalidAllowedHosts(t *testing.T) {
+	store, err := state.OpenSQLite(":memory:")
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	invalidCases := [][]string{
+		{"https://meteor.internal"},
+		{"*.internal"},
+		{""},
+		{"   "},
+		{"127.0.0.1:"},
+		{"[::1]:"},
+		{"[localhost]"},
+		{"[127.0.0.1]"},
+		{"fe80::1%eth0"},
+		{"meteor.internal", "https://bad.example"},
+	}
+	for _, hosts := range invalidCases {
+		_, err := NewServer(store, Config{
+			ListenAddr:   "0.0.0.0:8443",
+			AuthRequired: true,
+			AllowedHosts: hosts,
+		})
+		if err == nil {
+			t.Fatalf("expected NewServer to reject invalid AllowedHosts %v", hosts)
+		}
+	}
+
+	// Valid AllowedHosts on wildcard bind enforces the allowlist (including bare IPv6 entries).
+	srv, err := NewServer(store, Config{
+		ListenAddr:   "0.0.0.0:8443",
+		AuthRequired: true,
+		AllowedHosts: []string{"meteor.internal", "2001:db8::1", "10.10.0.5:8443"},
+	})
+	if err != nil {
+		t.Fatalf("expected valid AllowedHosts to succeed, got %v", err)
+	}
+	h := srv.Handler()
+
+	for _, host := range []string{"meteor.internal:8443", "[2001:db8::1]:8443", "10.10.0.5:8443"} {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/health", nil)
+		req.Host = host
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 for allowed wildcard-bind host %q, got %d", host, rec.Code)
+		}
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/health", nil)
+	req.Host = "evil.example:8443"
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for disallowed wildcard-bind host, got %d", rec.Code)
+	}
 }

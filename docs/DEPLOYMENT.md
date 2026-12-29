@@ -240,7 +240,7 @@ make build-web
 
 ### Production Multi-User Mode (PostgreSQL + TLS 1.3 + RBAC)
 
-`meteor serve` refuses to bind a non-loopback address without `--auth-required=true`, validates `Host` headers against the listen address (plus loopback aliases and optional `--allowed-hosts`), rejects disallowed cross-origin mutating requests, and requires `Content-Type: application/json` on mutating `/api/` routes.
+`meteor serve` refuses to bind a non-loopback address without `--auth-required=true`, validates `Host` headers against the listen address (plus loopback aliases when bound to loopback, and optional `--allowed-hosts`; wildcard binds such as `0.0.0.0` or `::` with `--auth-required=true` only enforce a `Host` allowlist when `--allowed-hosts` is explicitly configured), rejects disallowed cross-origin mutating requests, and requires `Content-Type: application/json` on mutating `/api/` routes.
 
 ```bash
 export METEOR_STATE_DSN="postgres://meteor:password@db.internal:5432/meteor?sslmode=require"
@@ -254,6 +254,7 @@ export METEOR_STATE_KEY_FILE="/etc/meteor/state.key"
   --web-dir ./web/dist \
   --tls-cert /etc/meteor/server.crt \
   --tls-key /etc/meteor/server.key \
+  --allowed-hosts "meteor.internal" \
   --cors-origins "https://meteor.internal"
 ```
 

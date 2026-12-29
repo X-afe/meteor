@@ -61,10 +61,12 @@ type Server struct {
 	rangeAccessCacheTTL time.Duration
 	rangeAccessCache    map[string]cachedRangeOwner
 
-	srvMu      sync.Mutex
-	httpServer *http.Server
-	listener   net.Listener
-	handler    http.Handler
+	srvMu        sync.Mutex
+	httpServer   *http.Server
+	listener     net.Listener
+	handler      http.Handler
+	allowedHosts map[string]struct{}
+	enforceHosts bool
 }
 
 // NewServer constructs a configured METEOR API Server backed by store.
@@ -87,6 +89,10 @@ func NewServer(store ports.StatePort, cfg Config) (*Server, error) {
 			return nil, fmt.Errorf("api: web-dir %q is not a directory", cfg.WebDir)
 		}
 	}
+	allowedHosts, enforceHosts, err := buildAllowedHosts(cfg)
+	if err != nil {
+		return nil, err
+	}
 
 	s := &Server{
 		store:               store,
@@ -95,6 +101,8 @@ func NewServer(store ports.StatePort, cfg Config) (*Server, error) {
 		c2Clients:           make(map[string]ports.AgentC2Port),
 		rangeAccessCacheTTL: defaultRangeAccessCacheTTL,
 		rangeAccessCache:    make(map[string]cachedRangeOwner),
+		allowedHosts:        allowedHosts,
+		enforceHosts:        enforceHosts,
 	}
 	s.hub.setRangeAccessChecker(s.checkHubRangeAccess)
 	s.handler = s.buildHandler()
@@ -338,24 +346,27 @@ func parseHostHeader(raw string) (hostname string, port string, ok bool) {
 	}
 	for i := 0; i < len(raw); i++ {
 		c := raw[i]
-		if c <= 0x20 || c >= 0x7f || c == '/' || c == '\\' || c == '@' || c == '?' || c == '#' {
+		if c <= 0x20 || c >= 0x7f || c == '/' || c == '\\' || c == '@' || c == '?' || c == '#' || c == '*' {
 			return "", "", false
 		}
 	}
 	host := raw
+	bracketed := false
 	if strings.HasPrefix(raw, "[") {
-		h, p, err := net.SplitHostPort(raw)
-		if err == nil {
-			host = h
-			port = p
-		} else if strings.HasSuffix(raw, "]") {
+		bracketed = true
+		if strings.HasSuffix(raw, "]") {
 			host = raw[1 : len(raw)-1]
 		} else {
-			return "", "", false
+			h, p, err := net.SplitHostPort(raw)
+			if err != nil || p == "" {
+				return "", "", false
+			}
+			host = h
+			port = p
 		}
 	} else if strings.Contains(raw, ":") {
 		h, p, err := net.SplitHostPort(raw)
-		if err != nil {
+		if err != nil || p == "" {
 			return "", "", false
 		}
 		host = h
@@ -365,12 +376,27 @@ func parseHostHeader(raw string) (hostname string, port string, ok bool) {
 		return "", "", false
 	}
 	if port != "" {
+		for i := 0; i < len(port); i++ {
+			if port[i] < '0' || port[i] > '9' {
+				return "", "", false
+			}
+		}
 		pNum, err := strconv.Atoi(port)
 		if err != nil || pNum < 1 || pNum > 65535 {
 			return "", "", false
 		}
 	}
+	if bracketed {
+		addr, err := netip.ParseAddr(host)
+		if err != nil || !addr.Is6() || addr.Zone() != "" {
+			return "", "", false
+		}
+		return addr.Unmap().String(), port, true
+	}
 	if addr, err := netip.ParseAddr(host); err == nil {
+		if addr.Is6() || addr.Zone() != "" {
+			return "", "", false
+		}
 		return addr.Unmap().String(), port, true
 	}
 	if strings.ContainsAny(host, ":[]") {
@@ -379,20 +405,29 @@ func parseHostHeader(raw string) (hostname string, port string, ok bool) {
 	return strings.ToLower(host), port, true
 }
 
-func buildAllowedHosts(cfg Config) (allowed map[string]struct{}, enforce bool) {
+func buildAllowedHosts(cfg Config) (allowed map[string]struct{}, enforce bool, err error) {
 	allowed = make(map[string]struct{})
 	for _, raw := range cfg.AllowedHosts {
 		trimmed := strings.TrimSpace(raw)
 		if trimmed == "" || strings.Contains(trimmed, "*") {
+			return nil, false, fmt.Errorf("api: invalid allowed host %q", raw)
+		}
+		if addr, parseErr := netip.ParseAddr(trimmed); parseErr == nil {
+			if addr.Zone() != "" {
+				return nil, false, fmt.Errorf("api: invalid allowed host %q", raw)
+			}
+			allowed[addr.Unmap().String()] = struct{}{}
 			continue
 		}
-		if h, _, ok := parseHostHeader(trimmed); ok {
-			allowed[h] = struct{}{}
+		h, _, ok := parseHostHeader(trimmed)
+		if !ok {
+			return nil, false, fmt.Errorf("api: invalid allowed host %q", raw)
 		}
+		allowed[h] = struct{}{}
 	}
 
 	listenHost := strings.TrimSpace(cfg.ListenAddr)
-	if h, _, err := net.SplitHostPort(listenHost); err == nil {
+	if h, _, splitErr := net.SplitHostPort(listenHost); splitErr == nil {
 		listenHost = h
 	}
 	listenHost = strings.Trim(listenHost, "[]")
@@ -406,34 +441,34 @@ func buildAllowedHosts(cfg Config) (allowed map[string]struct{}, enforce bool) {
 	if listenHost == "" {
 		if !cfg.AuthRequired {
 			addLoopback()
-			return allowed, true
+			return allowed, true, nil
 		}
-		return allowed, len(allowed) > 0
+		return allowed, len(allowed) > 0, nil
 	}
 
-	if addr, err := netip.ParseAddr(listenHost); err == nil {
+	if addr, parseErr := netip.ParseAddr(listenHost); parseErr == nil {
 		unmapped := addr.Unmap()
 		if unmapped.IsUnspecified() {
 			if !cfg.AuthRequired {
 				addLoopback()
-				return allowed, true
+				return allowed, true, nil
 			}
-			return allowed, len(allowed) > 0
+			return allowed, len(allowed) > 0, nil
 		}
 		if unmapped.IsLoopback() {
 			addLoopback()
 		}
 		allowed[unmapped.String()] = struct{}{}
-		return allowed, true
+		return allowed, true, nil
 	}
 
 	lower := strings.ToLower(listenHost)
 	if lower == "localhost" {
 		addLoopback()
-		return allowed, true
+		return allowed, true, nil
 	}
 	allowed[lower] = struct{}{}
-	return allowed, true
+	return allowed, true, nil
 }
 
 func (s *Server) isSameOrigin(origin string, r *http.Request) bool {
@@ -482,7 +517,7 @@ func (s *Server) securityAndCORSMiddleware(next http.Handler) http.Handler {
 		}
 		allowed[norm] = struct{}{}
 	}
-	allowedHosts, enforceHosts := buildAllowedHosts(s.cfg)
+	allowedHosts, enforceHosts := s.allowedHosts, s.enforceHosts
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
