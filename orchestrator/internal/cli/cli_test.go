@@ -1431,6 +1431,9 @@ func TestCLIExplicitConfigFlagAndEnv(t *testing.T) {
 	if _, err := executeCLI(t, "version"); err != nil {
 		t.Fatalf("malformed relative ./.meteor/.meteor.yaml must be ignored when HOME is unset, got err=%v", err)
 	}
+	if _, err := executeCLI(t, "--home-dir", "", "version"); err != nil {
+		t.Fatalf("malformed relative ./.meteor/.meteor.yaml must be ignored when HOME is unset and --home-dir is empty, got err=%v", err)
+	}
 }
 
 func TestCLIFakeInetDoesNotShadowGlobalConfigFlag(t *testing.T) {

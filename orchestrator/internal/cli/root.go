@@ -43,11 +43,12 @@ func NewRootCmd(version string) *cobra.Command {
 				}
 				return nil
 			}
-			homeDir := expandHome(strings.TrimSpace(v.GetString("home-dir")))
+			rawHome := strings.TrimSpace(v.GetString("home-dir"))
+			homeExplicit := rawHome != "" && (cmd.Flags().Changed("home-dir") || strings.TrimSpace(os.Getenv("METEOR_HOME_DIR")) != "")
+			homeDir := expandHome(rawHome)
 			if homeDir == "" {
 				homeDir = defaultHome
 			}
-			homeExplicit := cmd.Flags().Changed("home-dir") || strings.TrimSpace(os.Getenv("METEOR_HOME_DIR")) != ""
 			if homeDir == "" || (!filepath.IsAbs(homeDir) && !homeExplicit) {
 				return nil
 			}
