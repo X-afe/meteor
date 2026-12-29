@@ -154,14 +154,42 @@ func newDoctorCmd(v *viper.Viper) *cobra.Command {
 
 			if store != nil {
 				if latestRanges, listErr := store.ListRanges(cmd.Context()); listErr == nil {
+					now := time.Now().UTC()
 					for _, r := range latestRanges {
-						rangeSummaries = append(rangeSummaries, map[string]any{
+						summary := map[string]any{
 							"range_id": r.RangeID,
 							"name":     r.Name,
 							"status":   r.Status,
 							"vms":      len(r.Handles),
 							"networks": len(r.Topology.Networks),
-						})
+						}
+						health := inspectRangeCAHealth(cmd.Context(), store, r.RangeID, now)
+						summary["ca_status"] = health.Status
+						if !health.ExpiresAt.IsZero() {
+							summary["ca_expires_at"] = health.ExpiresAt.Format(time.RFC3339)
+						}
+						switch health.Status {
+						case "missing":
+							warnLine := fmt.Sprintf("[WARN] %-22s %s\n", "pki:"+r.RangeID, health.Detail)
+							_, _ = fmt.Fprint(out, warnLine)
+							reportBuf.WriteString(warnLine)
+						case "error", "invalid":
+							checkLine("pki:"+r.RangeID, false, health.Detail)
+						case "expired":
+							checkLine("pki:"+r.RangeID, false, fmt.Sprintf("CA expired at %s (run `meteor destroy --range %s`, then `meteor apply --cert-ttl ...`)", health.ExpiresAt.Format(time.RFC3339), r.RangeID))
+						case "expiring":
+							rem := health.ExpiresAt.Sub(now).Round(time.Second)
+							if rem < 0 {
+								rem = 0
+							}
+							warnLine := fmt.Sprintf("[WARN] %-22s CA expires at %s (%s remaining)\n", "pki:"+r.RangeID, health.ExpiresAt.Format(time.RFC3339), rem)
+							_, _ = fmt.Fprint(out, warnLine)
+							reportBuf.WriteString(warnLine)
+						case "valid":
+							rem := health.ExpiresAt.Sub(now).Round(time.Second)
+							checkLine("pki:"+r.RangeID, true, fmt.Sprintf("CA valid until %s (%s remaining)", health.ExpiresAt.Format(time.RFC3339), rem))
+						}
+						rangeSummaries = append(rangeSummaries, summary)
 					}
 				}
 			}

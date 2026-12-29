@@ -119,6 +119,10 @@ func newLoadCmd(v *viper.Viper) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			if remaining := rangePKI.RemainingTTL(time.Now().UTC()); remaining < timeout {
+				logWarn(cmd, "range %q CA expires at %s (%s remaining), which is shorter than --timeout %s",
+					rangeID, rangePKI.CANotAfter().Format(time.RFC3339), remaining.Round(time.Second), timeout)
+			}
 
 			c2Host, _, _ := net.SplitHostPort(c2Listen)
 			c2IPs, c2DNS := appendUniqueSANs(nil, []string{"meteor-core", "localhost"}, c2Host, rs.OrchestratorAddr)
@@ -746,8 +750,14 @@ func loadRangePKI(ctx context.Context, store ports.StatePort, rangeID string) (*
 	if len(secrets.CACertPEM) == 0 || len(secrets.CAKeyPEM) == 0 {
 		return nil, domain.RangeSecrets{}, fmt.Errorf("persisted CA certificate/key missing for range %q (run `meteor destroy --range %s`, then `meteor apply`)", rangeID, rangeID)
 	}
-	loaded, err := pki.LoadRangePKI(rangeID, 24*time.Hour, secrets.CACertPEM, secrets.CAKeyPEM)
+	loaded, err := pki.LoadRangePKI(rangeID, 0, secrets.CACertPEM, secrets.CAKeyPEM)
 	if err != nil {
+		if errors.Is(err, pki.ErrCAExpired) {
+			return nil, domain.RangeSecrets{}, fmt.Errorf(
+				"load range PKI for %q: %w; destroy and redeploy with a longer lifetime (`meteor destroy --range %s`, then `meteor apply --cert-ttl 168h`)",
+				rangeID, err, rangeID,
+			)
+		}
 		return nil, domain.RangeSecrets{}, fmt.Errorf("decode persisted CA for range %q: %w", rangeID, err)
 	}
 	return loaded, secrets, nil

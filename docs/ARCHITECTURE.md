@@ -7,6 +7,7 @@ For historical context and design tradeoffs, see:
 - [ADR 0001: Initial Architecture & v0.1 Scope Freeze](./adr/0001-initial-architecture.md)
 - [ADR 0002: v0.2 Platform Adapters, Fake Internet, Purple Scoring, Multi-User API & Web Dashboard](./adr/0002-v02-platform-and-adapters.md)
 - [ADR 0003: Remote Hypervisor Orchestrator Address and TLS 1.3 Staging](./adr/0003-remote-hypervisor-orchestrator-address.md)
+- [ADR 0004: Configurable Range Certificate Lifetime and Fail-Fast Expiry](./adr/0004-range-pki-lifetime.md)
 - [ROADMAP.md](./ROADMAP.md)
 - [AUDIT-DRIFT-REPORT.md](./AUDIT-DRIFT-REPORT.md)
 
@@ -144,7 +145,7 @@ Core also uses core-local composition interfaces (`AssetPreparer`, `RangeProvisi
 ## Security and Containment Model
 
 1. **Fail-Closed Network Isolation**: Every network in `topology.yaml` enforces `egress: deny`. On KVM/QEMU, `LinuxLinkManager` manages 802.1Q VLAN filtering/PVID and deterministic `vEth` pairs while libvirt `nwfilter` blocks outbound traffic by default. Proxmox, VMware, and OpenTofu adapters apply equivalent default-deny egress rules.
-2. **Ephemeral Per-Range PKI**: Each deployment generates a disposable x509 Root CA and node mTLS certificates (`internal/adapters/pki`). All `meteor-bot` C2 traffic runs over gRPC + TLS 1.3 mTLS.
+2. **Ephemeral Per-Range PKI**: Each deployment generates a disposable x509 Root CA and node mTLS certificates (`internal/adapters/pki`) with a configurable TTL (`--cert-ttl`, default `24h`, range `5m..720h`). `LoadRangePKI` and leaf signing fail fast with `pki.ErrCAExpired` after expiration, and `meteor status` / `meteor doctor` report CA expiry. All `meteor-bot` C2 traffic runs over gRPC + TLS 1.3 mTLS.
 3. **Staging vs Secret Split**:
    - Large non-secret installers and agent binaries are served from a short-lived HTTP or HTTPS (TLS 1.3 via `RangePKI` when off the local management bridge or with `--staging-tls`) server bound strictly to a verified local unicast/loopback IP on a random high port with a per-deploy bearer token, tracked via `manifest.json`, and SHA-256 verified on both host and guest.
    - mTLS certificates, private keys, and credentials travel strictly over encrypted SSH (`0600` SFTP) and WinRM (NTLM or Kerberos).

@@ -81,6 +81,7 @@ func NewRootCmd(version string) *cobra.Command {
 		newDestroyCmd(v),
 		newSnapshotCmd(v),
 		newDoctorCmd(v),
+		newStatusCmd(v),
 		newCleanupCmd(v),
 		newTUICmd(v),
 		newServeCmd(v),
