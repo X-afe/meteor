@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"os"
 	"os/signal"
 	"strings"
 	"syscall"
@@ -68,8 +69,12 @@ func newServeCmd(v *viper.Viper) *cobra.Command {
 			if !cmd.Flags().Changed("cors-origins") && v.IsSet("serve.cors-origins") {
 				corsOrigins = v.GetStringSlice("serve.cors-origins")
 			}
-			if !cmd.Flags().Changed("allowed-hosts") && v.IsSet("serve.allowed-hosts") {
-				allowedHosts = v.GetStringSlice("serve.allowed-hosts")
+			if !cmd.Flags().Changed("allowed-hosts") {
+				if rawEnv, ok := os.LookupEnv("METEOR_SERVE_ALLOWED_HOSTS"); ok && rawEnv != "" {
+					allowedHosts = splitEnvStringSlice(rawEnv)
+				} else if v.IsSet("serve.allowed-hosts") {
+					allowedHosts = v.GetStringSlice("serve.allowed-hosts")
+				}
 			}
 
 			if !authRequired && !isLoopbackListenAddr(listenAddr) {
@@ -171,6 +176,21 @@ func newServeCmd(v *viper.Viper) *cobra.Command {
 	_ = v.BindPFlag("serve.allowed-hosts", flags.Lookup("allowed-hosts"))
 
 	return cmd
+}
+
+func splitEnvStringSlice(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return []string{raw}
+	}
+	if strings.Contains(raw, ",") {
+		parts := strings.Split(raw, ",")
+		out := make([]string, 0, len(parts))
+		for _, part := range parts {
+			out = append(out, strings.TrimSpace(part))
+		}
+		return out
+	}
+	return strings.Fields(raw)
 }
 
 func isLoopbackListenAddr(addr string) bool {

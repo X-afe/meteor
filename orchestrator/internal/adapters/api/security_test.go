@@ -146,7 +146,7 @@ func TestSecurityMiddlewareBlocksCSRFAndDNSRebinding(t *testing.T) {
 		t.Fatalf("expected 403 for mismatched Vite Host/Origin, got %d body=%s", rec.Code, rec.Body.String())
 	}
 
-	// 8. Malformed Host headers (bracketed non-IPv6, empty trailing ports, non-digit ports, bare IPv6) rejected.
+	// 8. Malformed Host headers (bracketed non-IPv6, empty trailing ports, non-digit/leading-zero ports, bare IPv6, invalid DNS chars/labels) rejected.
 	malformedHosts := []string{
 		"[localhost]",
 		"[localhost]:8080",
@@ -157,9 +157,20 @@ func TestSecurityMiddlewareBlocksCSRFAndDNSRebinding(t *testing.T) {
 		"[::1]:",
 		"127.0.0.1:+8080",
 		"127.0.0.1:0",
+		"127.0.0.1:08080",
 		"127.0.0.1:70000",
 		"::1",
 		"*.internal",
+		"a.internal,b.internal",
+		"foo;bar",
+		"foo%20bar",
+		"foo<script>",
+		"..",
+		".localhost",
+		"localhost.",
+		"foo..bar",
+		"-bad.internal",
+		"bad-.internal",
 	}
 	for _, badHost := range malformedHosts {
 		if rec := send(http.MethodGet, "/api/v1/health", badHost, "", "", "", ""); rec.Code != http.StatusForbidden {
@@ -185,6 +196,14 @@ func TestNewServerRejectsInvalidAllowedHosts(t *testing.T) {
 		{"[localhost]"},
 		{"[127.0.0.1]"},
 		{"fe80::1%eth0"},
+		{"a.internal,b.internal"},
+		{"foo;bar"},
+		{"foo%20bar"},
+		{"foo<script>"},
+		{".."},
+		{"-bad.internal"},
+		{"bad-.internal"},
+		{"127.0.0.1:08080"},
 		{"meteor.internal", "https://bad.example"},
 	}
 	for _, hosts := range invalidCases {
@@ -195,6 +214,24 @@ func TestNewServerRejectsInvalidAllowedHosts(t *testing.T) {
 		})
 		if err == nil {
 			t.Fatalf("expected NewServer to reject invalid AllowedHosts %v", hosts)
+		}
+	}
+
+	// Wildcard bind without AllowedHosts still rejects syntactically malformed Host headers.
+	openWildcardSrv, err := NewServer(store, Config{
+		ListenAddr:   "0.0.0.0:8443",
+		AuthRequired: true,
+	})
+	if err != nil {
+		t.Fatalf("NewServer wildcard without AllowedHosts: %v", err)
+	}
+	for _, badHost := range []string{"foo;bar", "foo%20bar", "a.internal,b.internal", "..", "127.0.0.1:08080"} {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/health", nil)
+		req.Host = badHost
+		rec := httptest.NewRecorder()
+		openWildcardSrv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for malformed Host %q on wildcard bind, got %d", badHost, rec.Code)
 		}
 	}
 

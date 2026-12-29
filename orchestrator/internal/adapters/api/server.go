@@ -376,6 +376,9 @@ func parseHostHeader(raw string) (hostname string, port string, ok bool) {
 		return "", "", false
 	}
 	if port != "" {
+		if port[0] == '0' {
+			return "", "", false
+		}
 		for i := 0; i < len(port); i++ {
 			if port[i] < '0' || port[i] > '9' {
 				return "", "", false
@@ -399,10 +402,39 @@ func parseHostHeader(raw string) (hostname string, port string, ok bool) {
 		}
 		return addr.Unmap().String(), port, true
 	}
-	if strings.ContainsAny(host, ":[]") {
+	if !isValidDNSName(host) {
 		return "", "", false
 	}
 	return strings.ToLower(host), port, true
+}
+
+func isValidDNSName(host string) bool {
+	if len(host) == 0 || len(host) > 253 {
+		return false
+	}
+	labelLen := 0
+	for i := 0; i < len(host); i++ {
+		c := host[i]
+		if c == '.' {
+			if labelLen == 0 || host[i-1] == '-' {
+				return false
+			}
+			labelLen = 0
+			continue
+		}
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		if !isAlphaNum && c != '-' {
+			return false
+		}
+		if labelLen == 0 && c == '-' {
+			return false
+		}
+		labelLen++
+		if labelLen > 63 {
+			return false
+		}
+	}
+	return labelLen > 0 && host[len(host)-1] != '-'
 }
 
 func buildAllowedHosts(cfg Config) (allowed map[string]struct{}, enforce bool, err error) {
